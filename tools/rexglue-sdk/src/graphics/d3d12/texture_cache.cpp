@@ -43,6 +43,11 @@ REXCVAR_DEFINE_BOOL(d3d12_native_scaled_resolves, true, "GPU/D3D12",
                     "Keep scaled resolves in compact native GPU buffers")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
+REXCVAR_DEFINE_BOOL(d3d12_force_422_rgba8_fallback, false, "GPU/D3D12",
+                    "Force RGBA8 decompression fallback for 4:2:2 YCbCr textures instead of "
+                    "native G8R8_G8B8/R8G8_B8G8")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -402,6 +407,23 @@ bool D3D12TextureCache::Initialize() {
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   native_scaled_resolves_ = REXCVAR_GET(d3d12_native_scaled_resolves);
+
+  auto supports_2d_sample = [device](DXGI_FORMAT fmt) -> bool {
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+    support.Format = fmt;
+    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                           sizeof(support)))) {
+      return false;
+    }
+    constexpr D3D12_FORMAT_SUPPORT1 kRequired =
+        D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    return (support.Support1 & kRequired) == kRequired;
+  };
+  const bool force_422_fallback = REXCVAR_GET(d3d12_force_422_rgba8_fallback);
+  g8r8_g8b8_supported_ = !force_422_fallback && supports_2d_sample(DXGI_FORMAT_G8R8_G8B8_UNORM);
+  r8g8_b8g8_supported_ = !force_422_fallback && supports_2d_sample(DXGI_FORMAT_R8G8_B8G8_UNORM);
+  REXGPU_INFO("D3D12 4:2:2 format support: G8R8_G8B8={} R8G8_B8G8={} (force_fallback={})",
+              g8r8_g8b8_supported_, r8g8_b8g8_supported_, force_422_fallback);
 
   if (IsDrawResolutionScaled()) {
     // Buffers not used yet - no need aliasing barriers to change ownership of
@@ -1665,6 +1687,10 @@ bool D3D12TextureCache::IsDecompressionNeeded(xenos::TextureFormat format, uint3
   DXGI_FORMAT dxgi_format_uncompressed = host_formats_[uint32_t(format)].dxgi_format_uncompressed;
   if (dxgi_format_uncompressed == DXGI_FORMAT_UNKNOWN) {
     return false;
+  }
+  if ((format == xenos::TextureFormat::k_Cr_Y1_Cb_Y0_REP && !g8r8_g8b8_supported_) ||
+      (format == xenos::TextureFormat::k_Y1_Cr_Y0_Cb_REP && !r8g8_b8g8_supported_)) {
+    return true;
   }
   const FormatInfo* format_info = FormatInfo::Get(format);
   if (!(width & (format_info->block_width - 1)) && !(height & (format_info->block_height - 1))) {

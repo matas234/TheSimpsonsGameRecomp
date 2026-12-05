@@ -586,6 +586,8 @@ class D3D12TextureCache final : public TextureCache {
   // Replacing an overlapping range copies its contents and retires its old
   // allocation only after all commands referring to it have completed.
   bool native_scaled_resolves_ = false;
+  bool g8r8_g8b8_supported_ = false;
+  bool r8g8_b8g8_supported_ = false;
   std::map<uint64_t, std::unique_ptr<ScaledResolveVirtualBuffer>> native_scaled_resolve_buffers_;
   std::deque<std::pair<uint64_t, std::unique_ptr<ScaledResolveVirtualBuffer>>>
       native_scaled_resolve_retired_;
