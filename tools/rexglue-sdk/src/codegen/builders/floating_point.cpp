@@ -59,8 +59,8 @@ bool build_fcfid(BuilderContext& ctx) {
 bool build_fctid(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
   ctx.println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+      "\t{0}.s64 = (std::isnan({1}.f64) || {1}.f64 <= -9223372036854775808.0) ? "
+      "int64_t(0x8000000000000000ULL) : ({1}.f64 >= 9223372036854775808.0) ? LLONG_MAX : "
       "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
       ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
   return true;
@@ -69,8 +69,8 @@ bool build_fctid(BuilderContext& ctx) {
 bool build_fctidz(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
   ctx.println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+      "\t{0}.s64 = (std::isnan({1}.f64) || {1}.f64 <= -9223372036854775808.0) ? "
+      "int64_t(0x8000000000000000ULL) : ({1}.f64 >= 9223372036854775808.0) ? LLONG_MAX : "
       "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
       ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
   return true;
@@ -207,7 +207,7 @@ bool build_fmadd(BuilderContext& ctx) {
 
 bool build_fmadds(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, {}.f64)));",
+  ctx.println("\t{}.f64 = rex::ppc::ppc_fmadds({}.f64, {}.f64, {}.f64);",
               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
               ctx.f(ctx.insn.operands[3]));
   return true;
@@ -223,7 +223,7 @@ bool build_fmsub(BuilderContext& ctx) {
 
 bool build_fmsubs(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = double(float(std::fma({}.f64, {}.f64, -{}.f64)));",
+  ctx.println("\t{}.f64 = rex::ppc::ppc_fmadds({}.f64, {}.f64, -{}.f64);",
               ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
               ctx.f(ctx.insn.operands[3]));
   return true;
@@ -231,33 +231,35 @@ bool build_fmsubs(BuilderContext& ctx) {
 
 bool build_fnmadd(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, {}.f64);", ctx.f(ctx.insn.operands[0]),
-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+  ctx.println("\t{}.f64 = rex::ppc::ppc_neg_non_nan(std::fma({}.f64, {}.f64, {}.f64));",
+              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
               ctx.f(ctx.insn.operands[3]));
   return true;
 }
 
 bool build_fnmadds(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, {}.f64)));",
-              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
-              ctx.f(ctx.insn.operands[3]));
+  ctx.println(
+      "\t{}.f64 = rex::ppc::ppc_neg_non_nan(rex::ppc::ppc_fmadds({}.f64, {}.f64, {}.f64));",
+      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+      ctx.f(ctx.insn.operands[3]));
   return true;
 }
 
 bool build_fnmsub(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = -std::fma({}.f64, {}.f64, -{}.f64);", ctx.f(ctx.insn.operands[0]),
-              ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+  ctx.println("\t{}.f64 = rex::ppc::ppc_neg_non_nan(std::fma({}.f64, {}.f64, -{}.f64));",
+              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
               ctx.f(ctx.insn.operands[3]));
   return true;
 }
 
 bool build_fnmsubs(BuilderContext& ctx) {
   ctx.emit_set_flush_mode(false);
-  ctx.println("\t{}.f64 = double(float(-std::fma({}.f64, {}.f64, -{}.f64)));",
-              ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
-              ctx.f(ctx.insn.operands[3]));
+  ctx.println(
+      "\t{}.f64 = rex::ppc::ppc_neg_non_nan(rex::ppc::ppc_fmadds({}.f64, {}.f64, -{}.f64));",
+      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]), ctx.f(ctx.insn.operands[2]),
+      ctx.f(ctx.insn.operands[3]));
   return true;
 }
 
