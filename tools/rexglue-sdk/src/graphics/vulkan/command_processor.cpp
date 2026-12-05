@@ -110,11 +110,11 @@ REXCVAR_DEFINE_BOOL(vulkan_parallel_command_recording, true, "GPU/Vulkan",
                     "Record each submission's Vulkan command buffer on a separate thread while the "
                     "command processor issues its commands, instead of all at its end");
 
-REXCVAR_DEFINE_BOOL(native_index_buffers, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(native_index_buffers, true, "GPU/Vulkan",
                     "Snapshot CPU index streams into native Vulkan buffers for each draw")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_BOOL(native_vertex_buffers, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(native_vertex_buffers, true, "GPU/Vulkan",
                     "Snapshot proven vertex ranges into compact native Vulkan buffers")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
