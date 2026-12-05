@@ -17,6 +17,7 @@
 
 #include <fmt/format.h>
 
+#include <rex/kernel/stub_telemetry.h>
 #include <rex/logging.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/function.h>
@@ -48,24 +49,34 @@
 // Define a raw hook with direct ctx/base access.
 #define REX_HOOK_RAW(name) extern "C" REX_FUNC(name)
 
-// Stub: logs a warning when called.
-#define REX_STUB(subroutine)              \
-  extern "C" REX_FUNC(subroutine) {       \
-    (void)base;                           \
-    REXKRNL_WARN("{} STUB", #subroutine); \
+// Stub: records telemetry hit and rate-limits warning logs.
+#define REX_STUB(subroutine)                                                     \
+  extern "C" REX_FUNC(subroutine) {                                              \
+    (void)base;                                                                  \
+    const uint64_t _stub_hits = rex::kernel::RecordStubHit(#subroutine);         \
+    if (rex::kernel::ShouldLogStubHit(_stub_hits)) {                             \
+      REXKRNL_WARN("{} STUB (hit #{})", #subroutine, _stub_hits);                \
+    }                                                                            \
   }
 
-#define REX_STUB_LOG(subroutine, msg)               \
-  extern "C" REX_FUNC(subroutine) {                 \
-    (void)base;                                     \
-    REXKRNL_WARN("{} STUB - {}", #subroutine, msg); \
+#define REX_STUB_LOG(subroutine, msg)                                            \
+  extern "C" REX_FUNC(subroutine) {                                              \
+    (void)base;                                                                  \
+    const uint64_t _stub_hits = rex::kernel::RecordStubHit(#subroutine);         \
+    if (rex::kernel::ShouldLogStubHit(_stub_hits)) {                             \
+      REXKRNL_WARN("{} STUB - {} (hit #{})", #subroutine, msg, _stub_hits);      \
+    }                                                                            \
   }
 
-#define REX_STUB_RETURN(subroutine, value)                                                \
-  extern "C" REX_FUNC(subroutine) {                                                       \
-    (void)base;                                                                           \
-    REXKRNL_WARN("{} STUB - returning {:#x}", #subroutine, static_cast<uint32_t>(value)); \
-    ctx.r3.u64 = (value);                                                                 \
+#define REX_STUB_RETURN(subroutine, value)                                       \
+  extern "C" REX_FUNC(subroutine) {                                              \
+    (void)base;                                                                  \
+    const uint64_t _stub_hits = rex::kernel::RecordStubHit(#subroutine);         \
+    if (rex::kernel::ShouldLogStubHit(_stub_hits)) {                             \
+      REXKRNL_WARN("{} STUB - returning {:#x} (hit #{})", #subroutine,           \
+                   static_cast<uint32_t>(value), _stub_hits);                    \
+    }                                                                            \
+    ctx.r3.u64 = (value);                                                        \
   }
 
 // Export: hook + register in global registry for kernel ordinal lookup.

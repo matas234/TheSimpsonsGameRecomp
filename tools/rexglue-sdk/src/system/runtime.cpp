@@ -19,6 +19,7 @@
 #include <rex/ppc/context.h>          // PPCFuncMapping
 #include <rex/platform/exceptions.h>  // SEH exception support
 #include <rex/kernel/crt/heap.h>
+#include <rex/kernel/stub_telemetry.h>
 #include <algorithm>
 #include <cctype>
 
@@ -260,6 +261,7 @@ void Runtime::Shutdown() {
     input_system_.reset();
   }
   REXSYS_INFO("Shutdown: kernel and memory");
+  rex::kernel::WriteStubHitReportIfConfigured();
   kernel_state_.reset();
   function_dispatcher_.reset();
   export_resolver_.reset();

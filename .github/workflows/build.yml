@@ -74,6 +74,7 @@ jobs:
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[xex]"
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[graphics]"
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[filesystem]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[kernel]"
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[shutdown]"
           tools/rexglue-sdk/out/linux-amd64/ppc_tests
           tools/rexglue-sdk/out/linux-amd64/ppc_tests_O0
@@ -156,6 +157,7 @@ jobs:
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[xex]"
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[graphics]"
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[filesystem]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[kernel]"
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[shutdown]"
           tools/rexglue-sdk/out/win-amd64/ppc_tests.exe
           tools/rexglue-sdk/out/win-amd64/ppc_tests_O0.exe
