@@ -34,6 +34,7 @@ REQUIRED_RECOMP_FLAGS = (
 RECOMP_TU_RE = re.compile(r"simpsons_recomp\.\d+\.cpp$")
 HAND_PATCH_RE = re.compile(r"HandPatch|HAND PATCH")
 DECL_SUB_RE = re.compile(r"DECLARE_REX_FUNC\(\s*sub_([0-9A-Fa-f]{8})\s*\)")
+MAP_SUB_RE = re.compile(r"\{\s*0x([0-9A-Fa-f]{8})\s*,\s*sub_[0-9A-Fa-f]{8}\s*\}")
 TOML_ADDR_RE = re.compile(r'"0x([0-9A-Fa-f]{8})"\s*=')
 
 HARDCODED_PATH_EXCLUDES = (
@@ -81,7 +82,10 @@ def measure_ratchets(repo: pathlib.Path) -> dict[str, int]:
     toml_text = (repo / "simpsons" / "functions_patch.toml").read_text(
         encoding="utf-8", errors="replace"
     )
-    init_cpp_addrs = {m.upper() for m in DECL_SUB_RE.findall(init_cpp_text)}
+    # Any hand-appended DECLARE_REX_FUNC inside simpsons_init.cpp is drift vs TOML;
+    # every entry in functions_patch.toml must appear in PPCFuncMappings.
+    init_cpp_decls = {m.upper() for m in DECL_SUB_RE.findall(init_cpp_text)}
+    init_cpp_mapped = {m.upper() for m in MAP_SUB_RE.findall(init_cpp_text)}
     toml_addrs = {m.upper() for m in TOML_ADDR_RE.findall(toml_text)}
 
     return {
@@ -89,8 +93,8 @@ def measure_ratchets(repo: pathlib.Path) -> dict[str, int]:
         "hand_patch_occurrences": hand_patch_occurrences,
         "compat_win_files": compat_win_files,
         "hardcoded_author_paths": hardcoded_author_paths,
-        "init_cpp_missing_from_toml": len(init_cpp_addrs - toml_addrs),
-        "toml_missing_from_init_cpp": len(toml_addrs - init_cpp_addrs),
+        "init_cpp_missing_from_toml": len(init_cpp_decls - toml_addrs),
+        "toml_missing_from_init_cpp": len(toml_addrs - init_cpp_mapped),
     }
 
 
@@ -143,11 +147,23 @@ def _split_command(cmd: str) -> list[str]:
         return cmd.split()
 
 
-def check_compile_flags(build_dir: pathlib.Path, expected_min_tus: int = 90) -> list[str]:
+def check_compile_flags(
+    build_dir: pathlib.Path,
+    repo: pathlib.Path | None = None,
+    expected_min_tus: int | None = None,
+) -> list[str]:
     errors: list[str] = []
     cc_path = build_dir / "compile_commands.json"
     if not cc_path.is_file():
         return [f"Missing {cc_path} (configure with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)"]
+
+    if expected_min_tus is None:
+        if repo is not None:
+            gen_dir = repo / "simpsons" / "generated" / "default"
+            expected_min_tus = sum(1 for _ in gen_dir.glob("simpsons_recomp.*.cpp"))
+        else:
+            expected_min_tus = 80
+    expected_min_tus = max(1, expected_min_tus)
 
     entries = json.loads(cc_path.read_text(encoding="utf-8"))
     recomp_entries = [
@@ -276,7 +292,7 @@ def main() -> int:
             improvements.append(f"Ratchet improved: {key} = {actual} < baseline {limit}")
 
     if args.build is not None:
-        failures.extend(check_compile_flags(args.build.resolve()))
+        failures.extend(check_compile_flags(args.build.resolve(), repo=repo))
 
     if args.check_xex or args.xex is not None:
         xex_path = args.xex or (repo / "extracted" / "default.xex")

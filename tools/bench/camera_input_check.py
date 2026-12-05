@@ -11,13 +11,26 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def selected(path, names):
-    source = path.read_text()
+    path = Path(path)
+    candidates = [path] if path.is_file() else []
+    gen_dir = path if path.is_dir() else path.parent
     result = []
     for name in names:
-        matches = re.findall(r"^DEFINE_REX_FUNC\(" + re.escape(name) + r"\) \{.*?^\}",
-                             source, re.M | re.S)
+        pattern = re.compile(r"^DEFINE_REX_FUNC\(" + re.escape(name) + r"\) \{.*?^\}", re.M | re.S)
+        matches = []
+        for candidate in candidates:
+            matches = pattern.findall(candidate.read_text(errors="replace"))
+            if matches:
+                break
+        if not matches:
+            for tu in sorted(gen_dir.glob("simpsons_recomp.*.cpp")):
+                if tu in candidates:
+                    continue
+                matches = pattern.findall(tu.read_text(errors="replace"))
+                if matches:
+                    break
         if len(matches) != 1:
-            raise RuntimeError(f"Expected exactly one generated {name} in {path}")
+            raise RuntimeError(f"Expected exactly one generated {name} in {gen_dir}")
         result.append(matches[0])
     return "\n\n".join(result)
 

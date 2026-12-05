@@ -1,3 +1,5 @@
+#include "console_mode.h"
+#include "native_gpu_recomp_overrides.h"
 #include "native_gpu_state.h"
 #include "native_gpu_samplers.h"
 #include "native_gpu_conditional.h"
@@ -160,13 +162,21 @@ REX_FUNC(sub_8245F8C0) {
 }
 
 REX_FUNC(sub_8245F6B0) {
-  if (!ShaderLinkageEnabled() || !simpsons::native_gpu_calls::WriteInlineResourceShader(ctx, base))
+  if (simpsons::ConsoleAccurateMode()) {
     __imp__sub_8245F6B0(ctx, base);
+    return;
+  }
+  if (!ShaderLinkageEnabled() || !simpsons::native_gpu_calls::WriteInlineResourceShader(ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_8245F6B0(ctx, base);
 }
 
 REX_FUNC(sub_8245F810) {
-  if (!ShaderConstantsEnabled() || !simpsons::native_gpu_calls::LoadShaderConstants(ctx, base))
+  if (simpsons::ConsoleAccurateMode()) {
     __imp__sub_8245F810(ctx, base);
+    return;
+  }
+  if (!ShaderConstantsEnabled() || !simpsons::native_gpu_calls::LoadShaderConstants(ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_8245F810(ctx, base);
 }
 
 REX_FUNC(sub_8245E330) {
@@ -178,6 +188,10 @@ REX_FUNC(sub_8245E330) {
 }
 
 REX_FUNC(sub_8245FA00) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8245FA00(ctx, base);
+    return;
+  }
   constexpr uint32_t capabilities = rex::graphics::native_gpu_state::kCapability |
                                     rex::graphics::native_gpu_ports::kCapability |
                                     rex::graphics::native_gpu_program::kCapability |
@@ -187,7 +201,7 @@ REX_FUNC(sub_8245FA00) {
   if (!StateEnabled() ||
       (rex::graphics::native_gpu_calls::Capabilities() & capabilities) != capabilities ||
       !simpsons::native_gpu_calls::CoordinateShaders(ctx, base))
-    __imp__sub_8245FA00(ctx, base);
+    simpsons::native_gpu_overrides::Run_sub_8245FA00(ctx, base);
 }
 
 REX_FUNC(sub_82445278) {

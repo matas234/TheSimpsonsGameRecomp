@@ -3,12 +3,12 @@
   "baseline_commit": "542aec52",
   "baseline_version": "v0.0.7.1",
   "ratchets": {
-    "rex_fatal_live": 3854,
-    "hand_patch_occurrences": 283,
-    "compat_win_files": 2,
-    "hardcoded_author_paths": 7,
-    "init_cpp_missing_from_toml": 5488,
-    "toml_missing_from_init_cpp": 3
+    "rex_fatal_live": 0,
+    "hand_patch_occurrences": 0,
+    "compat_win_files": 0,
+    "hardcoded_author_paths": 0,
+    "init_cpp_missing_from_toml": 0,
+    "toml_missing_from_init_cpp": 0
   },
   "xex_identity": {
     "title_id": "45410809",

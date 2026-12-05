@@ -36,6 +36,7 @@ set(SIMPSONS_SOURCES
     src/modkit_filesystem.cpp
     src/native_gpu_calls.cpp
     src/native_gpu_constants.cpp
+    src/native_gpu_recomp_overrides.cpp
     src/native_gpu_vertices.cpp
     src/native_gpu_state.cpp
     src/achievements.cpp
@@ -197,20 +198,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU"
     )
 endif()
 
-# Recompiled functions keep the guest condition register fields, CTR, XER and
-# the reservation in locals instead of the shared context, so the compiler can
-# hold them in host registers (register_locals.py). The compiled units are
-# rewritten copies of the generated ones, which keep their hand patches.
-option(SIMPSONS_REGISTER_LOCALS "Keep guest condition registers, CTR and XER in function locals" ON)
-# mfmsr/mtmsrd only read or set the interrupt-enable bit and are not memory
-# barriers on the console; the global lock mtmsrd takes already orders its
-# section. The copies drop the full fence emitted before each (see
-# register_locals.py). Needs SIMPSONS_REGISTER_LOCALS, which makes the copies.
-option(SIMPSONS_ELIDE_MSR_FENCES "Drop the full memory fence before guest mfmsr/mtmsrd" ON)
-set(register_locals_flags)
-if(SIMPSONS_ELIDE_MSR_FENCES)
-    list(APPEND register_locals_flags --elide-msr-fences)
-endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 set(recomp_units)
 foreach(source ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES})
@@ -220,26 +207,6 @@ foreach(source ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES})
     endif()
 endforeach()
 set(recomp_compiled_units ${recomp_units})
-if(SIMPSONS_REGISTER_LOCALS AND Python3_Interpreter_FOUND)
-    set(locals_dir "${CMAKE_CURRENT_BINARY_DIR}/register_locals")
-    set(recomp_compiled_units)
-    foreach(source ${recomp_units})
-        get_filename_component(name "${source}" NAME)
-        list(APPEND recomp_compiled_units "${locals_dir}/${name}")
-    endforeach()
-    set_source_files_properties(${recomp_units} PROPERTIES HEADER_FILE_ONLY TRUE)
-    add_custom_command(
-        OUTPUT "${locals_dir}/stamp"
-        BYPRODUCTS ${recomp_compiled_units}
-        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/register_locals.py"
-            --out "${locals_dir}" --stamp "${locals_dir}/stamp" ${register_locals_flags} ${recomp_units}
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/register_locals.py" ${recomp_units}
-        COMMENT "Moving guest condition registers, CTR and XER into function locals"
-        VERBATIM)
-    add_custom_target(simpsons_register_locals DEPENDS "${locals_dir}/stamp")
-    add_dependencies(simpsons simpsons_register_locals)
-    target_sources(simpsons PRIVATE ${recomp_compiled_units})
-endif()
 
 # Calls between recompiled functions go straight to their implementations
 # unless handwritten code may replace the function, so the compiler can inline
@@ -287,10 +254,7 @@ if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
     add_dependencies(simpsons simpsons_direct_calls)
 endif()
 
-# Windows POSIX shims for the few generated TUs that reference <sys/mman.h>
-# (mprotect, neutered/no-op) and <unistd.h> (usleep). Scoped to this target.
 if(WIN32)
-    target_include_directories(simpsons PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat_win)
     # simpsons.map beside simpsons.exe: a PE image has no symbol table for
     # llvm-nm, so tools/native-renderer/check_gpu_hook_linkage.py --map reads
     # the linker's map to check that the native GPU hooks replaced their
