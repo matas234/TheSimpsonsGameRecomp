@@ -30,6 +30,10 @@ class D3D11CommandProcessor final : public CommandProcessor {
   void OnPrimaryBufferEnd() override;
   bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
+  bool SupportsVisibilityQueryDraw() const override;
+  bool BeginVisibilityQuery(uint32_t id) override;
+  std::optional<bool> EndVisibilityQuery(uint32_t id) override;
+  void WaitForBackendIdle() override;
 
  public:
   static uint64_t NormalizeOcclusionSamples(uint64_t samples, uint32_t scale_x,
@@ -56,9 +60,13 @@ class D3D11CommandProcessor final : public CommandProcessor {
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> fxaa_read_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> fxaa_write_;
   Microsoft::WRL::ComPtr<ID3D11Query> occlusion_query_;
+  Microsoft::WRL::ComPtr<ID3D11Query> viz_query_;
   uint32_t active_occlusion_query_addr_ = 0;
   bool active_occlusion_query_valid_ = false;
   bool occlusion_query_available_ = false;
+  uint32_t active_viz_query_id_ = 0;
+  bool active_viz_query_valid_ = false;
+  bool viz_query_available_ = false;
   uint32_t resolution_scale_x_ = 1;
   uint32_t resolution_scale_y_ = 1;
   std::string failure_;

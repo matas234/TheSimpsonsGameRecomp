@@ -350,6 +350,10 @@ class VulkanCommandProcessor : public CommandProcessor {
   void WriteRegistersFromMem(uint32_t start_index, uint32_t* base, uint32_t num_registers) override;
   bool ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader, uint32_t packet,
                                           uint32_t count) override;
+  bool SupportsVisibilityQueryDraw() const override;
+  bool BeginVisibilityQuery(uint32_t id) override;
+  std::optional<bool> EndVisibilityQuery(uint32_t id) override;
+  void WaitForBackendIdle() override;
 
   void OnGammaRamp256EntryTableValueWritten() override;
   void OnGammaRampPWLValueWritten() override;
@@ -1033,6 +1037,12 @@ class VulkanCommandProcessor : public CommandProcessor {
   VkDescriptorBufferInfo native_memexport_buffer_ = {};
   uint32_t native_memexport_base_ = 0;
   uint32_t native_vertex_index_address_ = UINT32_MAX;
+
+  struct ActiveVizQuery {
+    bool valid = false;
+    uint32_t viz_id = 0;
+    uint32_t host_index = 0;
+  } active_viz_query_;
 };
 
 }  // namespace rex::graphics::vulkan

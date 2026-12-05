@@ -67,6 +67,12 @@ bool D3D11CommandProcessor::SetupContext() {
   }
   active_occlusion_query_valid_ = false;
   active_occlusion_query_addr_ = 0;
+  D3D11_QUERY_DESC viz_desc = {};
+  viz_desc.Query = D3D11_QUERY_OCCLUSION_PREDICATE;
+  viz_query_available_ =
+      SUCCEEDED(Device().device()->CreateQuery(&viz_desc, viz_query_.GetAddressOf()));
+  active_viz_query_valid_ = false;
+  active_viz_query_id_ = 0;
   draws_ = std::make_unique<DrawContext>(Device());
   shared_memory_ = std::make_unique<D3D11SharedMemory>(Device(), *draws_, *memory_, trace_writer_);
   shared_memory_->SetNativeDiagnostics(&native_gpu_diagnostics_);
@@ -122,6 +128,8 @@ void D3D11CommandProcessor::ShutdownContext() {
   CancelActiveOcclusionQueryLocked();
   occlusion_query_.Reset();
   occlusion_query_available_ = false;
+  viz_query_.Reset();
+  viz_query_available_ = false;
   Device().context()->ClearState();
   Device().WaitForCompletion();
   g_gpu_profiler = nullptr;
@@ -433,6 +441,67 @@ void D3D11CommandProcessor::CancelActiveOcclusionQueryLocked() {
   }
   active_occlusion_query_valid_ = false;
   active_occlusion_query_addr_ = 0;
+  if (active_viz_query_valid_ && viz_query_) {
+    Device().context()->End(viz_query_.Get());
+  }
+  active_viz_query_valid_ = false;
+  active_viz_query_id_ = 0;
+}
+
+bool D3D11CommandProcessor::SupportsVisibilityQueryDraw() const {
+  return REXCVAR_GET(occlusion_query_enable) && viz_query_available_ && viz_query_ != nullptr &&
+         active_viz_query_valid_;
+}
+
+bool D3D11CommandProcessor::BeginVisibilityQuery(uint32_t id) {
+  if (!REXCVAR_GET(occlusion_query_enable) || !viz_query_available_ || !viz_query_) {
+    return false;
+  }
+  std::lock_guard lock(Device().context_mutex());
+  ID3D11DeviceContext* ctx = Device().context();
+  if (active_viz_query_valid_) {
+    ctx->End(viz_query_.Get());
+    active_viz_query_valid_ = false;
+  }
+  ctx->Begin(viz_query_.Get());
+  active_viz_query_id_ = id & 0x3Fu;
+  active_viz_query_valid_ = true;
+  return true;
+}
+
+std::optional<bool> D3D11CommandProcessor::EndVisibilityQuery(uint32_t id) {
+  if (!REXCVAR_GET(occlusion_query_enable) || !viz_query_available_ || !viz_query_) {
+    return std::nullopt;
+  }
+  std::lock_guard lock(Device().context_mutex());
+  if (!active_viz_query_valid_ || active_viz_query_id_ != (id & 0x3Fu)) {
+    return std::nullopt;
+  }
+  ID3D11DeviceContext* ctx = Device().context();
+  ctx->End(viz_query_.Get());
+  active_viz_query_valid_ = false;
+  active_viz_query_id_ = 0;
+  ctx->Flush();
+
+  BOOL visible = FALSE;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  HRESULT hr = S_FALSE;
+  while ((hr = ctx->GetData(viz_query_.Get(), &visible, sizeof(visible), 0)) == S_FALSE) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      REXGPU_WARN("D3D11CommandProcessor: Visibility query readback timed out");
+      return std::nullopt;
+    }
+    std::this_thread::yield();
+  }
+  if (FAILED(hr)) {
+    return std::nullopt;
+  }
+  return visible != FALSE;
+}
+
+void D3D11CommandProcessor::WaitForBackendIdle() {
+  std::lock_guard lock(Device().context_mutex());
+  Device().WaitForCompletion();
 }
 
 bool D3D11CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,

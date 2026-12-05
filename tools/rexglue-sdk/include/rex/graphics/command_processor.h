@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <unordered_map>
@@ -268,8 +269,20 @@ class CommandProcessor {
   virtual bool IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                          IndexBufferInfo* index_buffer_info, bool major_mode_explicit) = 0;
   virtual bool IssueCopy() = 0;
+  // Hardware visibility query & idle sync hooks overridden by backends that
+  // support host occlusion predicates / GPU idle waits.
+  virtual bool SupportsVisibilityQueryDraw() const { return false; }
+  virtual bool BeginVisibilityQuery(uint32_t /*id*/) { return false; }
+  virtual std::optional<bool> EndVisibilityQuery(uint32_t /*id*/) { return std::nullopt; }
+  virtual void WaitForBackendIdle() {}
+
   bool SubmitDrawToBackend(reg::VGT_DRAW_INITIATOR initiator, IndexBufferInfo* indices,
-                           const char* source);
+                           const char* source, uint32_t viz_query_condition = 0);
+  bool IsVisibilityQueryVisible(uint32_t id) const;
+  void SetVisibilityQueryResult(uint32_t id, bool visible);
+  void ResetScreenExtents();
+  bool ComputeCurrentDrawExtent(uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1,
+                                float& z_min, float& z_max) const;
 
   // "Actual" is for the command processor thread, to be read by the
   // implementations.
@@ -362,6 +375,22 @@ class CommandProcessor {
   mutable int8_t legacy_readback_memexport_overridden_ = -1;
 
  private:
+  struct ScreenExtentState {
+    bool initialized = false;
+    bool valid = false;
+    uint32_t min_x = UINT32_MAX;
+    uint32_t max_x = 0;
+    uint32_t min_y = UINT32_MAX;
+    uint32_t max_y = 0;
+    float min_z = 1.0f;
+    float max_z = 0.0f;
+  };
+  ScreenExtentState screen_extent_;
+  uint64_t viz_query_active_mask_ = 0;
+  uint64_t viz_query_saw_draw_mask_ = 0;
+  uint32_t immediate_index_scratch_phys_ = 0;
+  uint32_t immediate_index_scratch_size_ = 0;
+
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;

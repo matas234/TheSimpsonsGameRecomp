@@ -51,6 +51,7 @@
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/sampler_info.h>
+#include <rex/graphics/util/draw.h>
 #include <rex/graphics/xenos.h>
 #include <rex/hash.h>
 #include <rex/logging.h>
@@ -726,6 +727,13 @@ void CommandProcessor::Shutdown() {
   if (worker_thread_) {
     worker_thread_->Wait(0, 0, 0, nullptr);
     worker_thread_.reset();
+  }
+  if (immediate_index_scratch_phys_ && memory_) {
+    if (auto* heap = memory_->LookupHeapByType(true, 4096)) {
+      heap->Release(immediate_index_scratch_phys_);
+    }
+    immediate_index_scratch_phys_ = 0;
+    immediate_index_scratch_size_ = 0;
   }
 }
 
@@ -2285,10 +2293,14 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       break;
     }
     case PM4_WAIT_FOR_IDLE: {
-      // This opcode is used by 5454084E while going / being ingame.
+      // This opcode is used by titles to drain the GPU pipeline before reusing
+      // resources or reading back state.
       assert_true(count == 1);
       uint32_t value = reader->ReadAndSwap<uint32_t>();
-      REXGPU_INFO("GPU wait for idle = {:08X}", value);
+      REXGPU_TRACE("GPU wait for idle = {:08X}", value);
+      WaitForBackendIdle();
+      ++guest_progress_epoch_;
+      NotifyRingProgress();
       result = true;
       break;
     }
@@ -3012,10 +3024,14 @@ bool CommandProcessor::ExecutePacketType3_EVENT_WRITE(memory::RingBuffer* reader
                                                       uint32_t count) {
   // generate an event that creates a write to memory when completed
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+  uint32_t event = initiator & 0x3F;
   // Writeback initiator.
-  WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, event);
+  if (event == xenos::SCREEN_EXT_INIT) {
+    ResetScreenExtents();
+  }
   if (count == 1) {
-    // Just an event flag? Where does this write?
+    // Event trigger without memory write payload.
   } else {
     // Write to an address.
     assert_always();
@@ -3056,31 +3072,129 @@ void CommandProcessor::WriteShaderEvent(uint32_t initiator, uint32_t address, ui
   NotifyRingProgress();
 }
 
+void CommandProcessor::ResetScreenExtents() {
+  screen_extent_ = {};
+  screen_extent_.initialized = true;
+}
+
+bool CommandProcessor::ComputeCurrentDrawExtent(uint32_t& x0, uint32_t& y0, uint32_t& x1,
+                                                uint32_t& y1, float& z_min, float& z_max) const {
+  draw_util::Scissor scissor{};
+  draw_util::GetScissor(*register_file_, scissor, true);
+  if (scissor.extent[0] == 0 || scissor.extent[1] == 0) {
+    return false;
+  }
+
+  draw_util::ViewportInfo vp{};
+  const auto normalized_dc = draw_util::GetNormalizedDepthControl(*register_file_);
+  draw_util::GetHostViewportInfo(*register_file_, 1, 1, false,
+                                 xenos::kTexture2DCubeMaxWidthHeight,
+                                 xenos::kTexture2DCubeMaxWidthHeight, false, normalized_dc,
+                                 false, false, false, vp);
+  if (vp.xy_extent[0] == 0 || vp.xy_extent[1] == 0) {
+    return false;
+  }
+
+  const uint32_t sc_x0 = scissor.offset[0];
+  const uint32_t sc_y0 = scissor.offset[1];
+  const uint32_t sc_x1 =
+      std::min(xenos::kTexture2DCubeMaxWidthHeight, scissor.offset[0] + scissor.extent[0]);
+  const uint32_t sc_y1 =
+      std::min(xenos::kTexture2DCubeMaxWidthHeight, scissor.offset[1] + scissor.extent[1]);
+
+  const uint32_t vp_x0 = vp.xy_offset[0];
+  const uint32_t vp_y0 = vp.xy_offset[1];
+  const uint32_t vp_x1 =
+      std::min(xenos::kTexture2DCubeMaxWidthHeight, vp.xy_offset[0] + vp.xy_extent[0]);
+  const uint32_t vp_y1 =
+      std::min(xenos::kTexture2DCubeMaxWidthHeight, vp.xy_offset[1] + vp.xy_extent[1]);
+
+  x0 = std::max(sc_x0, vp_x0);
+  y0 = std::max(sc_y0, vp_y0);
+  x1 = std::min(sc_x1, vp_x1);
+  y1 = std::min(sc_y1, vp_y1);
+  if (x1 <= x0 || y1 <= y0) {
+    return false;
+  }
+  z_min = std::clamp(std::min(vp.z_min, vp.z_max), 0.0f, 1.0f);
+  z_max = std::clamp(std::max(vp.z_min, vp.z_max), 0.0f, 1.0f);
+  return true;
+}
+
 bool CommandProcessor::ExecutePacketType3_EVENT_WRITE_EXT(memory::RingBuffer* reader,
                                                           uint32_t packet, uint32_t count) {
-  // generate a screen extent event
+  // generate a screen extent event (US20060055701)
+  if (count < 2) {
+    REXGPU_ERROR("PM4_EVENT_WRITE_EXT: Packet too small ({})", count);
+    reader->AdvanceRead(count * sizeof(uint32_t));
+    return false;
+  }
   uint32_t initiator = reader->ReadAndSwap<uint32_t>();
   uint32_t address = reader->ReadAndSwap<uint32_t>();
-  // Writeback initiator.
-  WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+  if (count > 2) {
+    reader->AdvanceRead((count - 2) * sizeof(uint32_t));
+  }
+  uint32_t event = initiator & 0x3F;
+  WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, event);
   auto endianness = static_cast<xenos::Endian>(address & 0x3);
-  address &= ~0x3;
+  address &= ~0x3u;
 
-  // Let us hope we can fake this.
-  // This callback tells the driver the xy coordinates affected by a previous
-  // drawcall.
-  // https://www.google.com/patents/US20060055701
-  uint16_t extents[] = {
-      0 >> 3,                                    // min x
-      xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max x
-      0 >> 3,                                    // min y
-      xenos::kTexture2DCubeMaxWidthHeight >> 3,  // max y
-      0,                                         // min z
-      1,                                         // max z
-  };
-  assert_true(endianness == xenos::Endian::k8in16);
-  memory::copy_and_swap_16_unaligned(memory_->TranslatePhysical(address), extents,
-                                     rex::countof(extents));
+  uint8_t* dst = memory_->TranslatePhysical(address);
+  if (!dst) {
+    REXGPU_WARN("PM4_EVENT_WRITE_EXT: Invalid physical address {:08X}", address);
+    return true;
+  }
+
+  constexpr uint16_t kMaxTile = uint16_t(xenos::kTexture2DCubeMaxWidthHeight >> 3);
+  uint16_t extents[6] = {0, 0, 0, 0, 0, 0};
+
+  if (screen_extent_.valid) {
+    extents[0] = uint16_t(std::min<uint32_t>(screen_extent_.min_x >> 3, kMaxTile));
+    extents[1] = uint16_t(std::min<uint32_t>((screen_extent_.max_x + 7u) >> 3, kMaxTile));
+    extents[2] = uint16_t(std::min<uint32_t>(screen_extent_.min_y >> 3, kMaxTile));
+    extents[3] = uint16_t(std::min<uint32_t>((screen_extent_.max_y + 7u) >> 3, kMaxTile));
+    extents[4] = uint16_t(std::lround(std::clamp(screen_extent_.min_z, 0.0f, 1.0f) * 65535.0f));
+    extents[5] = uint16_t(std::lround(std::clamp(screen_extent_.max_z, 0.0f, 1.0f) * 65535.0f));
+  } else if (!screen_extent_.initialized) {
+    // No prior SCREEN_EXT_INIT was seen: bound by the current scissor/viewport
+    // rather than an unconditional 8192x8192 full-surface constant.
+    uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    float z_min = 0.0f, z_max = 1.0f;
+    if (ComputeCurrentDrawExtent(x0, y0, x1, y1, z_min, z_max)) {
+      extents[0] = uint16_t(std::min<uint32_t>(x0 >> 3, kMaxTile));
+      extents[1] = uint16_t(std::min<uint32_t>((x1 + 7u) >> 3, kMaxTile));
+      extents[2] = uint16_t(std::min<uint32_t>(y0 >> 3, kMaxTile));
+      extents[3] = uint16_t(std::min<uint32_t>((y1 + 7u) >> 3, kMaxTile));
+      extents[4] = uint16_t(std::lround(z_min * 65535.0f));
+      extents[5] = uint16_t(std::lround(z_max * 65535.0f));
+    }
+  }
+
+  switch (endianness) {
+    case xenos::Endian::k8in16:
+      memory::copy_and_swap_16_unaligned(dst, extents, rex::countof(extents));
+      break;
+    case xenos::Endian::k8in32: {
+      uint32_t packed[3] = {
+          uint32_t(extents[0]) | (uint32_t(extents[1]) << 16),
+          uint32_t(extents[2]) | (uint32_t(extents[3]) << 16),
+          uint32_t(extents[4]) | (uint32_t(extents[5]) << 16),
+      };
+      memory::copy_and_swap_32_unaligned(dst, packed, rex::countof(packed));
+      break;
+    }
+    case xenos::Endian::k16in32: {
+      uint16_t swapped_pairs[6] = {
+          extents[1], extents[0], extents[3], extents[2], extents[5], extents[4],
+      };
+      std::memcpy(dst, swapped_pairs, sizeof(swapped_pairs));
+      break;
+    }
+    case xenos::Endian::kNone:
+    default:
+      std::memcpy(dst, extents, sizeof(extents));
+      break;
+  }
   trace_writer_.WriteMemoryWrite(CpuToGpu(address), sizeof(extents));
   return true;
 }
@@ -3183,13 +3297,77 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
       index_buffer_info.count = vgt_draw_initiator.num_indices;
     } break;
     case xenos::SourceSelect::kImmediate: {
-      // TODO(Triang3l): VGT_IMMED_DATA.
-      REXGPU_ERROR(
-          "{}: Using immediate vertex indices, which are not supported yet. "
-          "Report the game to Xenia developers!",
-          opcode_name, uint32_t(vgt_draw_initiator.source_select));
-      draw_succeeded = false;
-      assert_always();
+      // Inline index data follows VGT_DRAW_INITIATOR directly in the PM4 packet.
+      const uint32_t index_size_bytes = vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16
+                                            ? sizeof(uint16_t)
+                                            : sizeof(uint32_t);
+      const uint32_t num_indices = vgt_draw_initiator.num_indices;
+      const size_t inline_bytes = size_t(num_indices) * index_size_bytes;
+      const uint32_t inline_dwords =
+          uint32_t((inline_bytes + sizeof(uint32_t) - 1) / sizeof(uint32_t));
+      if (count_remaining < inline_dwords) {
+        REXGPU_ERROR("{}: Packet too small for {} immediate indices (need {} dwords, have {})",
+                     opcode_name, num_indices, inline_dwords, count_remaining);
+        draw_succeeded = false;
+        break;
+      }
+      if (inline_bytes == 0) {
+        is_indexed = false;
+        index_buffer_info.guest_base = 0;
+        index_buffer_info.length = 0;
+        break;
+      }
+
+      is_indexed = true;
+      index_buffer_info.format = vgt_draw_initiator.index_size;
+      index_buffer_info.endianness = vgt_draw_initiator.index_size == xenos::IndexFormat::kInt16
+                                         ? xenos::Endian::k8in16
+                                         : xenos::Endian::k8in32;
+      index_buffer_info.length = inline_bytes;
+      index_buffer_info.count = num_indices;
+
+      const uintptr_t read_host = reader->read_ptr();
+      const uintptr_t phys_base = uintptr_t(memory_->physical_membase());
+      const bool contiguous =
+          size_t(reader->read_offset()) + size_t(inline_dwords) * sizeof(uint32_t) <=
+          size_t(reader->capacity());
+      if (contiguous && read_host >= phys_base && read_host + inline_bytes <= phys_base + 0x20000000ull) {
+        index_buffer_info.guest_base = uint32_t(read_host - phys_base);
+        reader->AdvanceRead(size_t(inline_dwords) * sizeof(uint32_t));
+      } else {
+        // Wrapped across ring buffer boundary or outside physical_membase: copy
+        // into a reusable guest physical scratch buffer so backends can fetch it.
+        const uint32_t needed = uint32_t(rex::round_up(inline_dwords * sizeof(uint32_t), size_t(4096)));
+        if (immediate_index_scratch_size_ < needed) {
+          auto* heap = memory_->LookupHeapByType(true, 4096);
+          if (heap) {
+            if (immediate_index_scratch_phys_) {
+              heap->Release(immediate_index_scratch_phys_);
+              immediate_index_scratch_phys_ = 0;
+              immediate_index_scratch_size_ = 0;
+            }
+            uint32_t out_addr = 0;
+            if (heap->Alloc(needed, 4096,
+                            memory::kMemoryAllocationReserve | memory::kMemoryAllocationCommit,
+                            memory::kMemoryProtectRead | memory::kMemoryProtectWrite, false,
+                            &out_addr)) {
+              immediate_index_scratch_phys_ = out_addr;
+              immediate_index_scratch_size_ = needed;
+            }
+          }
+        }
+        uint8_t* dst = immediate_index_scratch_phys_
+                           ? memory_->TranslatePhysical(immediate_index_scratch_phys_)
+                           : nullptr;
+        if (dst) {
+          reader->Read(dst, size_t(inline_dwords) * sizeof(uint32_t));
+          index_buffer_info.guest_base = immediate_index_scratch_phys_;
+        } else {
+          reader->AdvanceRead(size_t(inline_dwords) * sizeof(uint32_t));
+          draw_succeeded = false;
+        }
+      }
+      count_remaining -= inline_dwords;
     } break;
     case xenos::SourceSelect::kAutoIndex: {
       // Auto draw.
@@ -3210,39 +3388,113 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
   native_gpu_diagnostics_.RecordOperation(NativeGpuDiagnostics::Operation::kLegacyDrawPacket);
   if (draw_succeeded)
     return SubmitDrawToBackend(vgt_draw_initiator, is_indexed ? &index_buffer_info : nullptr,
-                               opcode_name);
+                               opcode_name, viz_query_condition);
   return true;
 }
 
+bool CommandProcessor::IsVisibilityQueryVisible(uint32_t id) const {
+  id &= 0x3Fu;
+  if (id < 32) {
+    return (register_file_->values[XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0] & (uint32_t(1) << id)) != 0;
+  }
+  return (register_file_->values[XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_1] &
+          (uint32_t(1) << (id - 32))) != 0;
+}
+
+void CommandProcessor::SetVisibilityQueryResult(uint32_t id, bool visible) {
+  id &= 0x3Fu;
+  const uint32_t reg_idx =
+      id < 32 ? XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0 : XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_1;
+  const uint32_t bit = uint32_t(1) << (id < 32 ? id : (id - 32));
+  if (visible) {
+    register_file_->values[reg_idx] |= bit;
+  } else {
+    register_file_->values[reg_idx] &= ~bit;
+  }
+}
+
 bool CommandProcessor::SubmitDrawToBackend(reg::VGT_DRAW_INITIATOR vgt_draw_initiator,
-                                           IndexBufferInfo* indices, const char* source) {
+                                           IndexBufferInfo* indices, const char* source,
+                                           uint32_t viz_query_condition) {
+  // Conditional rendering based on PM4_VIZ_QUERY result:
+  // bit 8 (0x100) enables conditional execution against viz_id (bits 0..5).
+  if ((viz_query_condition & 0x100u) != 0) {
+    const uint32_t viz_id = viz_query_condition & 0x3Fu;
+    if (!IsVisibilityQueryVisible(viz_id)) {
+      return true;
+    }
+  }
+
   bool draw_succeeded = true;
   auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
-  if (!(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
-    // TODO(Triang3l): Don't drop the draw call completely if the vertex
-    // shader has memexport.
-    // TODO(Triang3l || JoelLinn): Handle this properly in the render
-    // backends.
+  const bool is_copy =
+      register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy;
+
+  uint32_t ext_x0 = 0, ext_y0 = 0, ext_x1 = 0, ext_y1 = 0;
+  float ext_z_min = 0.0f, ext_z_max = 1.0f;
+  const bool has_nonempty_extent =
+      !is_copy && vgt_draw_initiator.num_indices > 0 &&
+      ComputeCurrentDrawExtent(ext_x0, ext_y0, ext_x1, ext_y1, ext_z_min, ext_z_max);
+
+  if (viz_query.viz_query_ena && has_nonempty_extent) {
+    viz_query_saw_draw_mask_ |= (uint64_t(1) << viz_query.viz_query_id);
+  }
+  if (has_nonempty_extent && !(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
+    screen_extent_.valid = true;
+    screen_extent_.min_x = std::min(screen_extent_.min_x, ext_x0);
+    screen_extent_.max_x = std::max(screen_extent_.max_x, ext_x1);
+    screen_extent_.min_y = std::min(screen_extent_.min_y, ext_y0);
+    screen_extent_.max_y = std::max(screen_extent_.max_y, ext_y1);
+    screen_extent_.min_z = std::min(screen_extent_.min_z, ext_z_min);
+    screen_extent_.max_z = std::max(screen_extent_.max_z, ext_z_max);
+  }
+
+  const bool is_kill_post_hiz_test = viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z;
+  const bool run_backend_draw = !is_kill_post_hiz_test || SupportsVisibilityQueryDraw();
+
+  if (run_backend_draw) {
+    // When kill_pix_post_hi_z is set for a visibility-query bounding volume,
+    // Xenos tests depth/Hi-Z without writing color, depth, or stencil. Mask
+    // write enables off for the duration of IssueDraw and restore immediately.
+    uint32_t saved_color_mask = 0;
+    uint32_t saved_depth_control = 0;
+    uint32_t saved_stencil_refmask = 0;
+    if (is_kill_post_hiz_test) {
+      saved_color_mask = register_file_->values[XE_GPU_REG_RB_COLOR_MASK];
+      saved_depth_control = register_file_->values[XE_GPU_REG_RB_DEPTHCONTROL];
+      saved_stencil_refmask = register_file_->values[XE_GPU_REG_RB_STENCILREFMASK];
+      register_file_->values[XE_GPU_REG_RB_COLOR_MASK] = 0;
+      auto dc = register_file_->Get<reg::RB_DEPTHCONTROL>();
+      dc.z_write_enable = 0;
+      register_file_->values[XE_GPU_REG_RB_DEPTHCONTROL] = dc.value;
+      auto srm = register_file_->Get<reg::RB_STENCILREFMASK>();
+      srm.stencilwritemask = 0;
+      register_file_->values[XE_GPU_REG_RB_STENCILREFMASK] = srm.value;
+    }
 
     bool major_mode_explicit =
         xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
     uint64_t census_draw_start_tick =
         g_pm4_replay_depth ? rex::chrono::Clock::QueryHostTickCount() : 0;
     // Resolves write guest memory.
-    if (register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy) {
+    if (is_copy) {
       ++guest_progress_epoch_;
     }
     draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                indices, major_mode_explicit);
+
+    if (is_kill_post_hiz_test) {
+      register_file_->values[XE_GPU_REG_RB_COLOR_MASK] = saved_color_mask;
+      register_file_->values[XE_GPU_REG_RB_DEPTHCONTROL] = saved_depth_control;
+      register_file_->values[XE_GPU_REG_RB_STENCILREFMASK] = saved_stencil_refmask;
+    }
+
     if (g_pm4_replay_depth) {
       g_pm4_census.replay_draw_ticks +=
           rex::chrono::Clock::QueryHostTickCount() - census_draw_start_tick;
     }
     if (!draw_succeeded) {
-      // HAND PATCH: rate-limit this log. This game rejects hundreds of draws
-      // per frame while streaming (invalid vertex fetch constants during
-      // entity load), producing tens of thousands of identical lines in
-      // seconds -- enough I/O to rotate away the useful log context.
+      // Rate-limit draw rejection logs while streaming assets.
       static std::atomic<uint64_t> draw_failed_count{0};
       uint64_t n = draw_failed_count.fetch_add(1, std::memory_order_relaxed);
       if (n < 20 || (n & 1023) == 0) {
@@ -3468,29 +3720,39 @@ bool CommandProcessor::ExecutePacketType3_VIZ_QUERY(memory::RingBuffer* reader, 
                                                     uint32_t count) {
   // begin/end initiator for viz query extent processing
   // https://www.google.com/patents/US20050195186
-  assert_true(count == 1);
+  if (count < 1) {
+    REXGPU_ERROR("PM4_VIZ_QUERY: Packet too small ({})", count);
+    return false;
+  }
 
   uint32_t dword0 = reader->ReadAndSwap<uint32_t>();
+  if (count > 1) {
+    reader->AdvanceRead((count - 1) * sizeof(uint32_t));
+  }
 
-  uint32_t id = dword0 & 0x3F;
-  uint32_t end = dword0 & 0x100;
+  const uint32_t id = dword0 & 0x3Fu;
+  const bool end = (dword0 & 0x100u) != 0;
+  const uint64_t bit = uint64_t(1) << id;
   if (!end) {
-    // begin a new viz query @ id
-    // On hardware this clears the internal state of the scan converter (which
-    // is different to the register)
-    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, VIZQUERY_START);
-    REXGPU_INFO("Begin viz query ID {:02X}", id);
+    // Begin a new viz query @ id: clear per-query draw tracking and kick off
+    // a host hardware occlusion query when supported by the backend.
+    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, xenos::VIZQUERY_START);
+    viz_query_active_mask_ |= bit;
+    viz_query_saw_draw_mask_ &= ~bit;
+    BeginVisibilityQuery(id);
+    REXGPU_TRACE("Begin viz query ID {:02X}", id);
   } else {
-    // end the viz query
-    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, VIZQUERY_END);
-    REXGPU_INFO("End viz query ID {:02X}", id);
-    // The scan converter writes the internal result back to the register here.
-    // We just fake it and say it was visible in case it is read back.
-    if (id < 32) {
-      register_file_->values[XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_0] |= uint32_t(1) << id;
-    } else {
-      register_file_->values[XE_GPU_REG_PA_SC_VIZ_QUERY_STATUS_1] |= uint32_t(1) << (id - 32);
-    }
+    // End the viz query and commit the real visibility result (either from
+    // the backend's host occlusion query or whether any non-empty draw hit
+    // the rasterizer while the query was open).
+    WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, xenos::VIZQUERY_END);
+    const std::optional<bool> backend_visible = EndVisibilityQuery(id);
+    const bool visible =
+        backend_visible.has_value() ? *backend_visible : ((viz_query_saw_draw_mask_ & bit) != 0);
+    SetVisibilityQueryResult(id, visible);
+    viz_query_active_mask_ &= ~bit;
+    viz_query_saw_draw_mask_ &= ~bit;
+    REXGPU_TRACE("End viz query ID {:02X} -> visible={}", id, visible);
   }
 
   return true;
