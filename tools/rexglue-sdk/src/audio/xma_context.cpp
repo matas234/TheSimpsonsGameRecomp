@@ -510,17 +510,6 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
   sample_rate = GetSampleRate(sample_rate);
-  // HAND PATCH DIAGNOSTIC: in-game audio is crunchy/slowed while menu audio
-  // is fine -- log per-context rates to see if low-rate voices are involved.
-  {
-    static std::atomic<uint32_t> hp_counts[4]{};
-    int hp_idx = sample_rate == 24000 ? 0 : sample_rate == 32000 ? 1 : sample_rate == 44100 ? 2 : 3;
-    uint32_t hp_n = ++hp_counts[hp_idx];
-    if ((hp_n & (hp_n - 1)) == 0) {  // powers of two only
-      REXAPU_WARN("[XMA-DIAG] PrepareDecoder rate={} (count {}) two_ch={}", sample_rate, hp_n,
-                  is_two_channel);
-    }
-  }
 
   uint32_t channels = is_two_channel ? 2 : 1;
   if (av_context_->sample_rate != sample_rate ||
