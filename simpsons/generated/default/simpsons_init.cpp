@@ -12,7 +12,9 @@ const rex::PPCImageInfo PPCImageConfig = {
     .image_size = REX_IMAGE_SIZE,
     .func_mappings = PPCFuncMappings,
     .rexcrt_heap = REXCRT_HEAP,
-
+    .xex_sha256 = REX_XEX_SHA256,
+    .expected_title_id = REX_TITLE_ID,
+    .expected_entry_point = REX_ENTRY_POINT,
 };
 
 // HAND PATCH: see simpsons_register.cpp note.

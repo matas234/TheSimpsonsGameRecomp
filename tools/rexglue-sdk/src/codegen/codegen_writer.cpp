@@ -22,9 +22,11 @@
 
 #include <rex/codegen/function_graph.h>
 #include <rex/codegen/template_registry.h>
+#include <rex/crypto/sha256.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/export_resolver.h>
+#include <rex/system/user_module.h>
 
 #include "codegen_logging.h"
 #include "template_registry_internal.h"
@@ -34,6 +36,7 @@
 namespace {
 
 nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
+                                 rex::Runtime* runtime,
                                  const std::vector<const rex::codegen::FunctionNode*>& functions,
                                  const std::unordered_map<uint32_t, std::string>& rexcrtByAddr) {
   const auto& cfg = ctx.Config();
@@ -89,12 +92,33 @@ nlohmann::json buildTemplateData(const rex::codegen::CodegenContext& ctx,
       {"non_volatile_as_local", cfg.nonVolatileRegistersAsLocalVariables},
   };
 
+  std::string xexSha256;
+  uint32_t titleId = 0;
+  if (runtime && runtime->kernel_state()) {
+    if (auto exe = runtime->kernel_state()->GetExecutableModule()) {
+      xexSha256 = exe->sha256();
+      titleId = exe->title_id();
+    }
+  }
+  if (xexSha256.empty() && !cfg.filePath.empty()) {
+    std::filesystem::path xexPath = cfg.filePath;
+    if (xexPath.is_relative()) {
+      xexPath = ctx.configDir() / xexPath;
+    }
+    if (std::filesystem::exists(xexPath)) {
+      xexSha256 = rex::crypto::sha256_file(xexPath);
+    }
+  }
+
   return {
       {"project", cfg.projectName},
       {"image_base", fmt::format("0x{:X}", ctx.binary().baseAddress())},
       {"image_size", fmt::format("0x{:X}", ctx.binary().imageSize())},
       {"code_base", fmt::format("0x{:X}", codeMin)},
       {"code_size", fmt::format("0x{:X}", codeMax - codeMin)},
+      {"xex_sha256", xexSha256},
+      {"title_id", fmt::format("0x{:08X}", titleId)},
+      {"entry_point", fmt::format("0x{:08X}", static_cast<uint32_t>(ctx.analysisState().entryPoint))},
       {"rexcrt_heap", cfg.rexcrtFunctions.contains("RtlAllocateHeap") ? 1 : 0},
       {"thunk_reserve_size", fmt::format("0x{:X}", 0x10000u)},
       {"has_dll_modules", ctx.hasDllModules()},
@@ -194,7 +218,7 @@ bool CodegenWriter::write(bool force) {
   if (!config().templateDir.empty())
     registry.loadOverrides(config().templateDir);
 
-  auto tmplData = buildTemplateData(ctx_, functions, rexcrtByAddr);
+  auto tmplData = buildTemplateData(ctx_, runtime_, functions, rexcrtByAddr);
 
   // Generate {project}_init.h (self-contained: config + declarations + macros)
   REXCODEGEN_TRACE("Recompile: generating {}_init.h", projectName);

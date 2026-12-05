@@ -35,6 +35,9 @@ struct PPCImageInfo {
   const PPCFuncMapping* func_mappings;
   bool rexcrt_heap = false;  ///< Set by codegen when [rexcrt] has heap functions
   RegisterModulesFunc register_modules = nullptr;  ///< Set by codegen for multi-binary projects
+  const char* xex_sha256 = nullptr;  ///< Expected lowercase hex SHA-256 of default.xex (optional)
+  u32 expected_title_id = 0;         ///< Expected XEX Title ID (optional)
+  u32 expected_entry_point = 0;      ///< Expected XEX entry point (optional)
 };
 
 }  // namespace rex
