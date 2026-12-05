@@ -26,6 +26,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
         run: python3 tools/bench/launcher_patch_check.py
+      - name: Check launcher XEX verification
+        run: python3 tools/bench/xex_verify_check.py
       - name: Check updating from an older launcher and the example mods
         run: python3 tools/bench/launcher_update_check.py
       - name: Check installing with the launcher's own ISO extractor
@@ -69,6 +71,7 @@ jobs:
         run: |
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[ppc]"
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[dispatcher]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[xex]"
           tools/rexglue-sdk/out/linux-amd64/ppc_tests
           tools/rexglue-sdk/out/linux-amd64/ppc_tests_O0
           tools/rexglue-sdk/out/linux-amd64/ppc_tests_ubsan
@@ -103,6 +106,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
         run: python tools/bench/launcher_patch_check.py
+      - name: Check launcher XEX verification
+        run: python tools/bench/xex_verify_check.py
       - name: Check installing with the launcher's own ISO extractor
         run: python tools/bench/xiso_extract_check.py
       - name: Install LLVM/Clang ${{ env.LLVM_VERSION }}
@@ -137,6 +142,7 @@ jobs:
         run: |
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[ppc]"
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[dispatcher]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[xex]"
           tools/rexglue-sdk/out/win-amd64/ppc_tests.exe
           tools/rexglue-sdk/out/win-amd64/ppc_tests_O0.exe
           tools/rexglue-sdk/out/win-amd64/ppc_tests_ubsan.exe
