@@ -1,5 +1,6 @@
 #pragma once
 
+#include "guest_jump.h"
 #include "guest_memory.h"
 
 #include <initializer_list>
@@ -7,23 +8,36 @@
 
 namespace simpsons {
 
-// Native adapters may call routines that change flush/rounding mode or throw.
-// Restore the actual host FP state as well as the guest's saved register copy.
+// Native adapters may call routines that change flush/rounding mode, throw, or
+// ppc_longjmp across this frame. Restore both the actual host FP state and the
+// guest's saved register copy on normal exit and on longjmp unwind.
 class GuestContextScope {
  public:
   explicit GuestContextScope(PPCContext& context)
-      : context_(context), saved_(context), host_csr_(context.fpscr.getcsr()) {}
-  ~GuestContextScope() {
-    context_ = saved_;
-    context_.fpscr.setcsr(host_csr_);
-  }
+      : context_(context),
+        saved_(context),
+        host_csr_(context.fpscr.getcsr()),
+        jump_cleanup_(&RestoreOnLongjmp, this) {}
+  ~GuestContextScope() { Restore(); }
   GuestContextScope(const GuestContextScope&) = delete;
   GuestContextScope& operator=(const GuestContextScope&) = delete;
 
  private:
+  static void RestoreOnLongjmp(void* self) { static_cast<GuestContextScope*>(self)->Restore(); }
+
+  void Restore() {
+    if (!restored_) {
+      restored_ = true;
+      context_ = saved_;
+      context_.fpscr.setcsr(host_csr_);
+    }
+  }
+
   PPCContext& context_;
   PPCContext saved_;
   uint32_t host_csr_;
+  bool restored_ = false;
+  PPCJumpCleanupGuard jump_cleanup_;
 };
 
 template <typename Function>
