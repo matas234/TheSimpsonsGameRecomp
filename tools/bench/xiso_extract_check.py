@@ -193,23 +193,38 @@ class InstallFallback(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp.cleanup()
 
-    def install(self, image, extractor_exists, popen_error=None):
+    def install(self, image, extractor_exists, popen_error=None, stub_xex_verify=True):
         root = Path(tempfile.mkdtemp(prefix="install ", dir=self.temp.name))
         iso = write_image(root / "The Simpsons Game.iso", image)
         extractor = root / "extract-xiso.exe"
         if extractor_exists:
             extractor.write_bytes(b"stand-in")
         popen = mock.Mock(side_effect=popen_error or AssertionError("extract-xiso must not run"))
+        verify_patch = (
+            mock.patch.object(self.app, "verify_xex_file", return_value=(True, ""))
+            if stub_xex_verify
+            else mock.DEFAULT
+        )
         with mock.patch.object(self.app, "ROOT", root), \
                 mock.patch.object(self.app, "GAMEDATA", root / "gamedata"), \
                 mock.patch.object(self.app, "EXTRACT_XISO", extractor), \
                 mock.patch.object(self.app, "FROZEN", False), \
                 mock.patch.object(self.app, "generate_art", lambda force=False: None), \
                 mock.patch.object(self.app.subprocess, "Popen", popen):
-            self.app.run_install(str(iso))
+            if stub_xex_verify:
+                with verify_patch:
+                    self.app.run_install(str(iso))
+            else:
+                self.app.run_install(str(iso))
         self.assertFalse(self.app.install_state["running"])
         self.assertEqual(popen.call_count, 1 if extractor_exists else 0)
         return root, list(self.app.install_state["log"]), self.app.install_state["ok"]
+
+    def test_corrupted_xex_rejected_during_install(self):
+        root, log, ok = self.install(build_image(GAME), False, stub_xex_verify=False)
+        self.assertFalse(ok)
+        self.assertIn("corrupted or truncated", log[-1])
+        self.assertFalse((root / "gamedata").exists())
 
     def test_blocked_extractor_falls_back(self):
         blocked = OSError(4551, "An Application Control policy has blocked this file")
