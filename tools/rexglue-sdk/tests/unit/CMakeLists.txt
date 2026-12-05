@@ -19,6 +19,7 @@ add_executable(unit_tests
     system/function_dispatcher_test.cpp
     system/xex_verification_test.cpp
     graphics/dxbc_parity_test.cpp
+    graphics/d3d11_occlusion_query_test.cpp
     codegen/manifest_test.cpp
     rexglue/migration_scan_test.cpp
     rexglue/ui_test.cpp
@@ -33,6 +34,7 @@ target_sources(unit_tests PRIVATE
 target_include_directories(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/include
     ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/thirdparty/xxHash
 )
 
 target_link_libraries(unit_tests PRIVATE

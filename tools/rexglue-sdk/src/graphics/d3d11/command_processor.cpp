@@ -11,7 +11,13 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstring>
+#include <thread>
 #include <vector>
+
+REXCVAR_DECLARE(bool, occlusion_query_enable);
+REXCVAR_DECLARE(int32_t, query_occlusion_fake_sample_count);
 
 REXCVAR_DEFINE_INT32(d3d11_buffer_cache_mb, 32, "GPU/D3D11",
                      "Retained vertex and index buffer budget in MiB, including CPU snapshots "
@@ -48,6 +54,19 @@ bool D3D11CommandProcessor::SetupContext() {
   native_gpu_diagnostics_.BindRegisterFile(register_file_);
   uint32_t scale_x, scale_y;
   TextureCache::GetConfigDrawResolutionScale(scale_x, scale_y);
+  resolution_scale_x_ = std::max(uint32_t(1), scale_x);
+  resolution_scale_y_ = std::max(uint32_t(1), scale_y);
+  D3D11_QUERY_DESC occlusion_desc = {};
+  occlusion_desc.Query = D3D11_QUERY_OCCLUSION;
+  occlusion_query_available_ =
+      SUCCEEDED(Device().device()->CreateQuery(&occlusion_desc, occlusion_query_.GetAddressOf()));
+  if (!occlusion_query_available_) {
+    REXGPU_WARN(
+        "D3D11CommandProcessor: Failed to create D3D11_QUERY_OCCLUSION, falling back to fake "
+        "sample counts");
+  }
+  active_occlusion_query_valid_ = false;
+  active_occlusion_query_addr_ = 0;
   draws_ = std::make_unique<DrawContext>(Device());
   shared_memory_ = std::make_unique<D3D11SharedMemory>(Device(), *draws_, *memory_, trace_writer_);
   shared_memory_->SetNativeDiagnostics(&native_gpu_diagnostics_);
@@ -100,6 +119,9 @@ bool D3D11CommandProcessor::SetupContext() {
 }
 void D3D11CommandProcessor::ShutdownContext() {
   std::lock_guard lock(Device().context_mutex());
+  CancelActiveOcclusionQueryLocked();
+  occlusion_query_.Reset();
+  occlusion_query_available_ = false;
   Device().context()->ClearState();
   Device().WaitForCompletion();
   g_gpu_profiler = nullptr;
@@ -273,6 +295,7 @@ void D3D11CommandProcessor::IssueSwap(uint32_t pointer, uint32_t width, uint32_t
   std::string error;
   {
     std::lock_guard lock(Device().context_mutex());
+    CancelActiveOcclusionQueryLocked();
     draws_->Invalidate();
     GpuSwitch(GpuCategory::kSwap);
     source = textures_->RequestSwapTexture(format, swizzle, source_width, source_height, scaled);
@@ -330,6 +353,7 @@ void D3D11CommandProcessor::IssueSwap(uint32_t pointer, uint32_t width, uint32_t
   }
   {
     std::lock_guard lock(Device().context_mutex());
+    CancelActiveOcclusionQueryLocked();
     draws_->Invalidate();
     primitives_->EndFrame();
     shared_memory_->OnGuestFrameEnd();
@@ -371,6 +395,133 @@ bool D3D11CommandProcessor::PrepareFxaaImage(uint32_t width, uint32_t height, st
   fxaa_image_ = std::move(image);
   fxaa_read_ = std::move(read);
   fxaa_write_ = std::move(write);
+  return true;
+}
+
+uint64_t D3D11CommandProcessor::NormalizeOcclusionSamples(uint64_t samples, uint32_t scale_x,
+                                                          uint32_t scale_y) noexcept {
+  if (samples == 0) {
+    return 0;
+  }
+  const uint64_t scale = uint64_t(std::max(uint32_t(1), scale_x)) *
+                         uint64_t(std::max(uint32_t(1), scale_y));
+  if (scale <= 1) {
+    return samples;
+  }
+  return (samples + (scale >> 1)) / scale;
+}
+
+void D3D11CommandProcessor::WriteGuestOcclusionResult(
+    xenos::xe_gpu_depth_sample_counts* sample_counts, uint64_t samples) noexcept {
+  if (!sample_counts) {
+    return;
+  }
+  const uint32_t clamped = samples > uint64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(samples);
+  sample_counts->Total_A = clamped;
+  sample_counts->Total_B = 0;
+  sample_counts->ZPass_A = clamped;
+  sample_counts->ZPass_B = 0;
+  sample_counts->ZFail_A = 0;
+  sample_counts->ZFail_B = 0;
+  sample_counts->StencilFail_A = 0;
+  sample_counts->StencilFail_B = 0;
+}
+
+void D3D11CommandProcessor::CancelActiveOcclusionQueryLocked() {
+  if (active_occlusion_query_valid_ && occlusion_query_) {
+    Device().context()->End(occlusion_query_.Get());
+  }
+  active_occlusion_query_valid_ = false;
+  active_occlusion_query_addr_ = 0;
+}
+
+bool D3D11CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
+                                                               uint32_t packet, uint32_t count) {
+  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_available_ || !occlusion_query_) {
+    return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
+  }
+
+  const uint32_t kQueryFinished = rex::byte_swap(0xFFFFFEEDu);
+  assert_true(count == 1);
+  const uint32_t initiator = reader->ReadAndSwap<uint32_t>();
+  WriteRegister(XE_GPU_REG_VGT_EVENT_INITIATOR, initiator & 0x3F);
+
+  const uint32_t sample_count_addr = register_file_->values[XE_GPU_REG_RB_SAMPLE_COUNT_ADDR];
+  auto* sample_counts =
+      memory_->TranslatePhysical<xenos::xe_gpu_depth_sample_counts*>(sample_count_addr);
+  if (!sample_counts) {
+    std::lock_guard lock(Device().context_mutex());
+    CancelActiveOcclusionQueryLocked();
+    return true;
+  }
+
+  auto write_fallback_result = [sample_counts]() -> bool {
+    const uint32_t kFallbackFinished = rex::byte_swap(0xFFFFFEEDu);
+    const auto fake_sample_count = REXCVAR_GET(query_occlusion_fake_sample_count);
+    if (fake_sample_count < 0) {
+      return true;
+    }
+    const bool is_end_via_z_pass = sample_counts->ZPass_A == kFallbackFinished &&
+                                   sample_counts->ZPass_B == kFallbackFinished;
+    const bool is_end_via_z_fail = sample_counts->ZFail_A == kFallbackFinished &&
+                                   sample_counts->ZFail_B == kFallbackFinished;
+    std::memset(sample_counts, 0, sizeof(xenos::xe_gpu_depth_sample_counts));
+    if (is_end_via_z_pass || is_end_via_z_fail) {
+      sample_counts->ZPass_A = fake_sample_count;
+      sample_counts->Total_A = fake_sample_count;
+    }
+    return true;
+  };
+
+  const bool is_end_via_z_pass =
+      sample_counts->ZPass_A == kQueryFinished && sample_counts->ZPass_B == kQueryFinished;
+  const bool is_end_via_z_fail =
+      sample_counts->ZFail_A == kQueryFinished && sample_counts->ZFail_B == kQueryFinished;
+  const bool is_end = is_end_via_z_pass || is_end_via_z_fail;
+
+  std::lock_guard lock(Device().context_mutex());
+  ID3D11DeviceContext* ctx = Device().context();
+  if (!is_end) {
+    if (active_occlusion_query_valid_ && active_occlusion_query_addr_ != sample_count_addr) {
+      CancelActiveOcclusionQueryLocked();
+      return write_fallback_result();
+    }
+    if (!active_occlusion_query_valid_) {
+      ctx->Begin(occlusion_query_.Get());
+      active_occlusion_query_addr_ = sample_count_addr;
+      active_occlusion_query_valid_ = true;
+    }
+    return true;
+  }
+
+  if (!active_occlusion_query_valid_ || active_occlusion_query_addr_ != sample_count_addr) {
+    CancelActiveOcclusionQueryLocked();
+    return write_fallback_result();
+  }
+
+  ctx->End(occlusion_query_.Get());
+  active_occlusion_query_valid_ = false;
+  active_occlusion_query_addr_ = 0;
+  ctx->Flush();
+
+  uint64_t samples = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+  HRESULT hr = S_FALSE;
+  while ((hr = ctx->GetData(occlusion_query_.Get(), &samples, sizeof(samples), 0)) == S_FALSE) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      REXGPU_WARN("D3D11CommandProcessor: Occlusion query readback timed out, falling back");
+      return write_fallback_result();
+    }
+    std::this_thread::yield();
+  }
+  if (FAILED(hr)) {
+    REXGPU_WARN("D3D11CommandProcessor: Occlusion query GetData failed (0x{:08X}), falling back",
+                uint32_t(hr));
+    return write_fallback_result();
+  }
+
+  samples = NormalizeOcclusionSamples(samples, resolution_scale_x_, resolution_scale_y_);
+  WriteGuestOcclusionResult(sample_counts, samples);
   return true;
 }
 }  // namespace rex::graphics::d3d11
