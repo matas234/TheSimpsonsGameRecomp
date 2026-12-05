@@ -13,6 +13,9 @@
  *              role as a function dispatch table rather than a CPU emulator.
  */
 
+#include <algorithm>
+#include <bit>
+
 #include <rex/assert.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -30,6 +33,70 @@ namespace {
 FunctionDispatcher* GetBoundFunctionDispatcher() {
   Runtime* runtime = Runtime::instance();
   return runtime ? runtime->function_dispatcher() : nullptr;
+}
+
+uint32_t ComputeExecuteStackPad(size_t total_slots) {
+  constexpr uint32_t kMinPad = 64 + 112;
+  const size_t stack_slots = total_slots > 8 ? (total_slots - 8) : 0;
+  const size_t required = 0x50u + stack_slots * 8u;
+  const size_t aligned = (required + 15u) & ~size_t(15u);
+  return static_cast<uint32_t>(std::max<size_t>(kMinPad, aligned));
+}
+
+PPCRegister* IntegerArgRegister(PPCContext* ctx, size_t slot) {
+  switch (slot) {
+    case 0:
+      return &ctx->r3;
+    case 1:
+      return &ctx->r4;
+    case 2:
+      return &ctx->r5;
+    case 3:
+      return &ctx->r6;
+    case 4:
+      return &ctx->r7;
+    case 5:
+      return &ctx->r8;
+    case 6:
+      return &ctx->r9;
+    case 7:
+      return &ctx->r10;
+    default:
+      return nullptr;
+  }
+}
+
+PPCRegister* FloatArgRegister(PPCContext* ctx, size_t fp_index) {
+  switch (fp_index) {
+    case 0:
+      return &ctx->f1;
+    case 1:
+      return &ctx->f2;
+    case 2:
+      return &ctx->f3;
+    case 3:
+      return &ctx->f4;
+    case 4:
+      return &ctx->f5;
+    case 5:
+      return &ctx->f6;
+    case 6:
+      return &ctx->f7;
+    case 7:
+      return &ctx->f8;
+    case 8:
+      return &ctx->f9;
+    case 9:
+      return &ctx->f10;
+    case 10:
+      return &ctx->f11;
+    case 11:
+      return &ctx->f12;
+    case 12:
+      return &ctx->f13;
+    default:
+      return nullptr;
+  }
 }
 
 }  // namespace
@@ -57,7 +124,7 @@ FunctionDispatcher::FunctionDispatcher(rex::memory::Memory* memory, ExportResolv
 
 FunctionDispatcher::~FunctionDispatcher() = default;
 
-bool FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address) {
+bool FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address, uint32_t stack_pad) {
   SCOPE_profile_cpu_f("cpu");
   PROFILE_FUNCTION_DISPATCHED();
 
@@ -74,15 +141,18 @@ bool FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address) {
   ThreadState::Bind(thread_state);
 
   // Pad out stack a bit, as some games seem to overwrite the caller by about 16 to 32b.
-  ctx->r1.u64 -= 64 + 112;
+  ctx->r1.u64 -= stack_pad;
 
   uint64_t previous_lr = ctx->lr;
   ctx->lr = 0xBCBCBCBC;
 
+  // Save/restore host FP control register so guest rounding/FTZ changes cannot leak to host code.
+  const uint32_t saved_csr = ctx->fpscr.getcsr();
   fn(*ctx, memory_->virtual_membase());
+  ctx->fpscr.setcsr(saved_csr);
 
   ctx->lr = previous_lr;
-  ctx->r1.u64 += 64 + 112;
+  ctx->r1.u64 += stack_pad;
   ThreadState::Bind(previous_thread_state);
 
   return true;
@@ -94,34 +164,83 @@ uint64_t FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address
 
   auto* ctx = thread_state->context();
 
-  if (arg_count > 0)
-    ctx->r3.u64 = args[0];
-  if (arg_count > 1)
-    ctx->r4.u64 = args[1];
-  if (arg_count > 2)
-    ctx->r5.u64 = args[2];
-  if (arg_count > 3)
-    ctx->r6.u64 = args[3];
-  if (arg_count > 4)
-    ctx->r7.u64 = args[4];
-  if (arg_count > 5)
-    ctx->r8.u64 = args[5];
-  if (arg_count > 6)
-    ctx->r9.u64 = args[6];
-  if (arg_count > 7)
-    ctx->r10.u64 = args[7];
+  const size_t reg_args = std::min<size_t>(arg_count, 8);
+  for (size_t i = 0; i < reg_args; ++i) {
+    IntegerArgRegister(ctx, i)->u64 = args[i];
+  }
 
-  // FIXME: stack-arg path assumes 32-bit values; 64-bit and float args are wrong.
+  const uint32_t stack_pad = ComputeExecuteStackPad(arg_count);
   if (arg_count > 8) {
-    auto stack_arg_base =
-        memory_->TranslateVirtual(static_cast<uint32_t>(ctx->r1.u64) + 0x54 - (64 + 112));
-    for (size_t i = 8; i < arg_count; i++) {
-      memory::store_and_swap<uint32_t>(stack_arg_base + ((i - 8) * 8),
-                                       static_cast<uint32_t>(args[i]));
+    // Xbox 360 PPC64 ABI: stack parameter slots are 8-byte big-endian doublewords
+    // starting at callee_sp + 0x50. Storing full 64-bit values places the low 32 bits
+    // at +0x54, so both 64-bit (ld) and 32-bit (lwz) guest loads read the right value.
+    const uint32_t callee_sp = static_cast<uint32_t>(ctx->r1.u64) - stack_pad;
+    for (size_t i = 8; i < arg_count; ++i) {
+      const uint32_t slot_addr = callee_sp + 0x50u + static_cast<uint32_t>((i - 8) * 8);
+      memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(slot_addr), args[i]);
     }
   }
 
-  if (!Execute(thread_state, address)) {
+  if (!Execute(thread_state, address, stack_pad)) {
+    return 0xDEADBABE;
+  }
+  return ctx->r3.u64;
+}
+
+uint64_t FunctionDispatcher::Execute(ThreadState* thread_state, uint32_t address,
+                                     std::span<const CallArg> args) {
+  SCOPE_profile_cpu_f("cpu");
+
+  auto* ctx = thread_state->context();
+  const uint32_t stack_pad = ComputeExecuteStackPad(args.size());
+  const uint32_t callee_sp = static_cast<uint32_t>(ctx->r1.u64) - stack_pad;
+
+  size_t slot = 0;
+  size_t fp_index = 0;
+  for (const CallArg& arg : args) {
+    switch (arg.kind) {
+      case CallArg::Kind::kInt: {
+        if (slot < 8) {
+          IntegerArgRegister(ctx, slot)->u64 = arg.raw;
+        } else {
+          const uint32_t slot_addr = callee_sp + 0x50u + static_cast<uint32_t>((slot - 8) * 8);
+          memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(slot_addr), arg.raw);
+        }
+        ++slot;
+        break;
+      }
+      case CallArg::Kind::kFloat: {
+        const float value = std::bit_cast<float>(static_cast<uint32_t>(arg.raw));
+        if (fp_index < 13) {
+          FloatArgRegister(ctx, fp_index)->f64 = static_cast<double>(value);
+          ++fp_index;
+        }
+        if (slot >= 8) {
+          // Big-endian right-justified 32-bit float at slot_addr + 4 (upper 32 bits zeroed).
+          const uint32_t slot_addr = callee_sp + 0x50u + static_cast<uint32_t>((slot - 8) * 8);
+          memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(slot_addr),
+                                           static_cast<uint64_t>(static_cast<uint32_t>(arg.raw)));
+        }
+        ++slot;
+        break;
+      }
+      case CallArg::Kind::kDouble: {
+        const double value = std::bit_cast<double>(arg.raw);
+        if (fp_index < 13) {
+          FloatArgRegister(ctx, fp_index)->f64 = value;
+          ++fp_index;
+        }
+        if (slot >= 8) {
+          const uint32_t slot_addr = callee_sp + 0x50u + static_cast<uint32_t>((slot - 8) * 8);
+          memory::store_and_swap<uint64_t>(memory_->TranslateVirtual(slot_addr), arg.raw);
+        }
+        ++slot;
+        break;
+      }
+    }
+  }
+
+  if (!Execute(thread_state, address, stack_pad)) {
     return 0xDEADBABE;
   }
   return ctx->r3.u64;
