@@ -22,8 +22,10 @@ import json
 import pathlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 
 REQUIRED_RECOMP_FLAGS = (
     "-fno-strict-aliasing",
@@ -240,6 +242,101 @@ def check_xex_identity(xex_path: pathlib.Path, expected: dict) -> list[str]:
     return errors
 
 
+def check_codegen_reproducibility(
+    repo: pathlib.Path,
+    rexglue_bin: pathlib.Path | None = None,
+    xex_path: pathlib.Path | None = None,
+) -> list[str]:
+    """Re-run rexglue codegen into a temp directory and assert byte-identical output."""
+    errors: list[str] = []
+    xex = (xex_path or (repo / "extracted" / "default.xex")).resolve()
+    if not xex.is_file():
+        return [f"Codegen repro skipped/failed: XEX not found at {xex}"]
+
+    exe_name = "rexglue.exe" if sys.platform == "win32" else "rexglue"
+    candidates = []
+    if rexglue_bin is not None:
+        candidates.append(rexglue_bin)
+    candidates.extend([
+        repo / "tools" / "rexglue-sdk" / "out" / "win-amd64" / exe_name,
+        repo / "tools" / "rexglue-sdk" / "out" / "linux-amd64" / exe_name,
+    ])
+    tool = next((c for c in candidates if c.is_file()), None)
+    if tool is None:
+        return ["Codegen repro failed: rexglue binary not found (pass --rexglue)"]
+
+    manifest_src = repo / "simpsons" / "simpsons_manifest.toml"
+    gen_committed = repo / "simpsons" / "generated" / "default"
+    with tempfile.TemporaryDirectory(prefix="simpsons_codegen_repro_") as tmp:
+        tmp_dir = pathlib.Path(tmp)
+        out_dir = tmp_dir / "generated"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest_text = manifest_src.read_text(encoding="utf-8")
+        manifest_text = re.sub(
+            r'game_root\s*=\s*"[^"]+"',
+            f'game_root = "{xex.parent.as_posix()}"',
+            manifest_text,
+        )
+        manifest_text = re.sub(
+            r'file_path\s*=\s*"[^"]+"',
+            f'file_path = "{xex.as_posix()}"',
+            manifest_text,
+        )
+        manifest_text = re.sub(
+            r'out_directory_path\s*=\s*"[^"]+"',
+            f'out_directory_path = "{out_dir.as_posix()}"',
+            manifest_text,
+        )
+        manifest_text = re.sub(
+            r'includes\s*=\s*\[\s*"[^"]+"\s*\]',
+            f'includes = ["{(repo / "simpsons" / "functions_patch.toml").as_posix()}"]',
+            manifest_text,
+        )
+        tmp_manifest = tmp_dir / "simpsons_manifest.toml"
+        tmp_manifest.write_text(manifest_text, encoding="utf-8")
+
+        proc = subprocess.run(
+            [str(tool), "codegen", str(tmp_manifest), "--force"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return [
+                f"Codegen repro failed (exit {proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[-400:]}"
+            ]
+
+        committed_files = sorted(
+            p.relative_to(gen_committed).as_posix()
+            for p in gen_committed.rglob("*")
+            if p.is_file()
+        )
+        repro_files = sorted(
+            p.relative_to(out_dir).as_posix()
+            for p in out_dir.rglob("*")
+            if p.is_file() and p.name != "rexglue.cmake"
+        )
+        if committed_files != repro_files:
+            only_c = sorted(set(committed_files) - set(repro_files))
+            only_r = sorted(set(repro_files) - set(committed_files))
+            errors.append(
+                f"Codegen repro file set differs: only_committed={only_c[:5]}, only_repro={only_r[:5]}"
+            )
+            return errors
+
+        mismatches = [
+            rel
+            for rel in committed_files
+            if (gen_committed / rel).read_bytes() != (out_dir / rel).read_bytes()
+        ]
+        if mismatches:
+            errors.append(
+                f"Codegen repro byte mismatch in {len(mismatches)}/{len(committed_files)} files: "
+                f"{', '.join(mismatches[:5])}"
+            )
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="T0 static & build accuracy gates")
     default_repo = pathlib.Path(__file__).resolve().parents[2]
@@ -265,6 +362,17 @@ def main() -> int:
         type=pathlib.Path,
         default=None,
         help="Override path to default.xex (implies --check-xex)",
+    )
+    parser.add_argument(
+        "--check-repro",
+        action="store_true",
+        help="Re-run rexglue codegen on default.xex and verify byte-identical generated/default/",
+    )
+    parser.add_argument(
+        "--rexglue",
+        type=pathlib.Path,
+        default=None,
+        help="Override path to rexglue executable (for --check-repro)",
     )
     parser.add_argument(
         "--print-metrics",
@@ -298,6 +406,9 @@ def main() -> int:
         xex_path = args.xex or (repo / "extracted" / "default.xex")
         failures.extend(check_xex_identity(xex_path, metrics_data["xex_identity"]))
 
+    if args.check_repro:
+        failures.extend(check_codegen_reproducibility(repo, args.rexglue, args.xex))
+
     print("T0 Accuracy Gates:")
     for key, actual in measured.items():
         limit = ratchets[key]
@@ -309,6 +420,9 @@ def main() -> int:
     if args.check_xex or args.xex is not None:
         xex_ok = not any("xex" in f.lower() for f in failures)
         print(f"  [{'OK' if xex_ok else 'FAIL'}] XEX identity")
+    if args.check_repro:
+        repro_ok = not any("repro" in f.lower() for f in failures)
+        print(f"  [{'OK' if repro_ok else 'FAIL'}] codegen byte-identical reproducibility")
 
     for note in improvements:
         print(f"  NOTE: {note} (update {args.metrics.name} in this PR)")
