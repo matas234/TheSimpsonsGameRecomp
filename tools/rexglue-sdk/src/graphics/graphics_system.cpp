@@ -192,6 +192,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
                                  reinterpret_cast<runtime::MMIOWriteCallback>(WriteRegisterThunk));
 
   // Guest vblank timer based on the configured guest video mode.
+  interrupts_enabled_.store(true, std::memory_order_release);
   vsync_worker_running_ = true;
   vsync_worker_thread_ = system::object_ref<system::XHostThread>(
       new system::XHostThread(kernel_state_, 128 * 1024, 0, [this]() {
@@ -339,19 +340,32 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   return X_STATUS_SUCCESS;
 }
 
-void GraphicsSystem::Shutdown() {
+void GraphicsSystem::StopGuestCallbacks() {
+  // Prevent any new guest interrupt callbacks from starting while allowing any
+  // currently executing callback to finish cleanly before guest threads are
+  // terminated. Stop VSync first so it can never race with CommandProcessor
+  // teardown or call MarkVblank() on a destroyed command processor.
+  interrupts_enabled_.store(false, std::memory_order_release);
+  vsync_worker_running_.store(false, std::memory_order_release);
   if (command_processor_) {
-    EndTracing();
-    command_processor_->Shutdown();
-    command_processor_.reset();
+    command_processor_->RequestStop();
   }
 
   if (vsync_worker_thread_) {
     REXGPU_INFO("Shutdown: vsync thread");
-    vsync_worker_running_ = false;
     vsync_worker_thread_->Wait(0, 0, 0, nullptr);
     vsync_worker_thread_.reset();
   }
+
+  if (command_processor_) {
+    EndTracing();
+    command_processor_->Shutdown();
+  }
+}
+
+void GraphicsSystem::Shutdown() {
+  StopGuestCallbacks();
+  command_processor_.reset();
 
   if (presenter_) {
     REXGPU_INFO("Shutdown: presenter");
@@ -459,7 +473,7 @@ void GraphicsSystem::SetInterruptCallback(uint32_t callback, uint32_t user_data)
 }
 
 void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
-  if (!interrupt_callback_) {
+  if (!interrupts_enabled_.load(std::memory_order_acquire) || !interrupt_callback_) {
     return;
   }
 
@@ -503,6 +517,10 @@ void GraphicsSystem::DispatchInterruptCallback(uint32_t source, uint32_t cpu) {
 }
 
 void GraphicsSystem::DeliverDueVblanks() {
+  if (!vsync_worker_running_.load(std::memory_order_acquire) ||
+      !interrupts_enabled_.load(std::memory_order_acquire)) {
+    return;
+  }
   std::unique_lock<std::mutex> lock(g_vblank_mutex, std::try_to_lock);
   if (!lock.owns_lock()) {
     return;

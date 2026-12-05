@@ -96,6 +96,9 @@ class CommandProcessor {
   Shader* active_pixel_shader() const { return active_pixel_shader_; }
 
   virtual bool Initialize();
+  // Signals the GPU worker thread to stop draining packets and wakes it from
+  // idle or paused states without joining it yet. Safe to call multiple times.
+  void RequestStop();
   virtual void Shutdown();
 
   void CallInThread(std::function<void()> fn);

@@ -109,7 +109,8 @@ extern PPCFuncMapping PPCFuncMappings[];
 #if REX_PLATFORM_WIN32
 #define REX_PHYS_HOST_OFFSET(addr) (((u32)(addr) >= 0xE0000000u) ? 0x1000u : 0u)
 #else
-#define REX_PHYS_HOST_OFFSET(addr) 0u
+#define REX_PHYS_HOST_OFFSET(addr) \
+  (((u32)(addr) >= 0xE0000000u) ? ::rex::ppc::phys_e000_host_offset() : 0u)
 #endif
 
 #define REX_RAW_ADDR(x) (base + (u32)(x) + REX_PHYS_HOST_OFFSET(x))

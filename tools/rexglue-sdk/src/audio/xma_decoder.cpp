@@ -173,6 +173,13 @@ void XmaDecoder::WorkerThreadMain() {
     if (paused_) {
       pause_fence_.Signal();
       resume_fence_.Wait();
+      if (!worker_running_) {
+        break;
+      }
+    }
+
+    if (!worker_running_) {
+      break;
     }
 
     if (did_work) {
@@ -196,6 +203,12 @@ void XmaDecoder::Shutdown() {
 
   if (paused_) {
     Resume();
+  }
+
+  // Signal again after Resume() in case WorkerThreadMain raced through pause
+  // teardown before observing worker_running_ == false.
+  if (work_event_) {
+    work_event_->Set();
   }
 
   // Wait up to 2 seconds for worker thread to exit gracefully.
@@ -364,7 +377,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 }
 
 void XmaDecoder::Pause() {
-  if (paused_) {
+  if (paused_ || !worker_running_) {
     return;
   }
   paused_ = true;

@@ -5,16 +5,21 @@
 #include <cstring>
 
 #include <rex/platform.h>
+#if !REX_PLATFORM_WIN32
+#include <unistd.h>
+#endif
 
 namespace simpsons {
 
-// Match REX_PHYS_HOST_OFFSET in the generated code. Windows reserves an
-// extra page before the physical heaps; ordinary virtual addresses do not.
+// Match REX_PHYS_HOST_OFFSET in the generated code. Hosts whose allocation
+// granularity exceeds 4 KiB (Windows 64 KiB, Android 15+ 16 KiB, etc.) offset
+// the 0xE0000000 physical alias by +0x1000 bytes; ordinary virtual addresses do not.
 inline const uint8_t* GuestToHost(const uint8_t* base, uint32_t address) {
 #if REX_PLATFORM_WIN32
   return base + address + (address >= 0xE0000000u ? 0x1000u : 0u);
 #else
-  return base + address;
+  static const uint32_t e000_offset = (::getpagesize() > 0x1000) ? 0x1000u : 0u;
+  return base + address + (address >= 0xE0000000u ? e000_offset : 0u);
 #endif
 }
 
