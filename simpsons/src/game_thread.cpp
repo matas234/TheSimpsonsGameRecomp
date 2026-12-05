@@ -107,37 +107,31 @@ bool Ready(const uint8_t* base) {
 float Get(PPCContext& ctx, uint8_t* base, std::string_view name) {
   if (!Ready(base))
     return 0;
-  const PPCContext saved = ctx;
-  ctx.r3.u64 = simpsons::LoadGuestU32(base, kScoreKeeper);
-  ctx.r4.u64 = Hash(name);
-  ctx.r5.u64 = kGlobalContext;
-  sub_828A3100(ctx, base);
-  const float value = float(ctx.f1.f64);
-  ctx = saved;
-  return value;
+  double value = 0;
+  const uint32_t keeper = simpsons::LoadGuestU32(base, kScoreKeeper);
+  if (!simpsons::InvokeGuestFrame(ctx, base, {keeper, Hash(name), kGlobalContext},
+                                  sub_828A3100, nullptr, &value))
+    return 0;
+  return float(value);
 }
 
 void Set(PPCContext& ctx, uint8_t* base, std::string_view name, float value) {
   if (!Ready(base))
     return;
-  const PPCContext saved = ctx;
-  ctx.r3.u64 = simpsons::LoadGuestU32(base, kScoreKeeper);
-  ctx.r4.u64 = Hash(name);
-  ctx.f1.f64 = value;
-  ctx.r6.u64 = kGlobalContext;
-  sub_828A31A8(ctx, base);
-  ctx = saved;
+  const uint32_t keeper = simpsons::LoadGuestU32(base, kScoreKeeper);
+  simpsons::InvokeGuestFrame(
+      ctx, base, {keeper, Hash(name), 0, kGlobalContext},
+      [value](PPCContext& call, uint8_t* memory) {
+        call.f1.f64 = value;
+        sub_828A31A8(call, memory);
+      });
 }
 
 void Issue(PPCContext& ctx, uint8_t* base, std::string_view event) {
   if (!Ready(base))
     return;
-  const PPCContext saved = ctx;
-  ctx.r3.u64 = simpsons::LoadGuestU32(base, kScoreKeeper);
-  ctx.r4.u64 = Hash(event);
-  ctx.r5.u64 = kGlobalContext;
-  sub_828A3420(ctx, base);
-  ctx = saved;
+  const uint32_t keeper = simpsons::LoadGuestU32(base, kScoreKeeper);
+  simpsons::InvokeGuestFrame(ctx, base, {keeper, Hash(event), kGlobalContext}, sub_828A3420);
 }
 
 }  // namespace scores

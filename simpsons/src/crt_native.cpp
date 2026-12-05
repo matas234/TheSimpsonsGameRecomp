@@ -73,7 +73,8 @@ REX_FUNC(sub_82A3CD80) {
   const uint32_t destination = ctx.r3.u32;
   const uint32_t source = ctx.r4.u32;
   const uint32_t size = ctx.r5.u32;
-  if (!ForwardCopyIsPlain(destination, source, size) || !OneHostRange(destination, size) ||
+  if (ctx.r1.u32 < sizeof(uint64_t) || !OneHostRange(ctx.r1.u32 - 8, sizeof(uint64_t)) ||
+      !ForwardCopyIsPlain(destination, source, size) || !OneHostRange(destination, size) ||
       !OneHostRange(source, size)) {
     __imp__sub_82A3CD80(ctx, base);
     return;
