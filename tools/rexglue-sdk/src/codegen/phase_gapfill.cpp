@@ -11,7 +11,9 @@
 
 #include "ppc/instruction.h"
 
+#include <algorithm>
 #include <unordered_set>
+#include <vector>
 
 #include <rex/codegen/phases.h>
 #include "phase_helpers.h"
@@ -180,22 +182,55 @@ void cleanupAbsorbedGapFills(CodegenContext& ctx) {
   auto& graph = ctx.graph;
   std::vector<uint32_t> toRemove;
 
+  struct FuncSpan {
+    uint32_t base;
+    uint32_t end;
+    const FunctionNode* node;
+  };
+  std::vector<FuncSpan> spans;
+  spans.reserve(graph.functions().size());
+  for (const auto& [addr, node] : graph.functions()) {
+    spans.push_back({addr, addr + node->size(), node.get()});
+  }
+  std::sort(spans.begin(), spans.end(),
+            [](const FuncSpan& a, const FuncSpan& b) { return a.base < b.base; });
+
+  // Prefix maximum of span ends so backward scan stops as soon as no earlier
+  // interval can possibly reach `addr`.
+  std::vector<uint32_t> prefixMaxEnd(spans.size(), 0);
+  uint32_t runningMax = 0;
+  for (size_t i = 0; i < spans.size(); ++i) {
+    runningMax = std::max(runningMax, spans[i].end);
+    prefixMaxEnd[i] = runningMax;
+  }
+
   for (const auto& [addr, node] : graph.functions()) {
     if (node->authority() != FunctionAuthority::GAP_FILL)
       continue;
 
-    for (const auto& [otherAddr, otherNode] : graph.functions()) {
-      if (otherAddr == addr)
+    auto upper = std::upper_bound(
+        spans.begin(), spans.end(), addr,
+        [](uint32_t target, const FuncSpan& s) { return target < s.base; });
+    size_t idx = static_cast<size_t>(upper - spans.begin());
+    while (idx > 0) {
+      --idx;
+      if (prefixMaxEnd[idx] <= addr) {
+        break;
+      }
+      const auto& other = spans[idx];
+      if (other.base == addr || other.end <= addr) {
         continue;
-      if (!otherNode->containsAddress(addr))
+      }
+      if (!other.node->containsAddress(addr)) {
         continue;
+      }
 
       // This GAP_FILL is inside another function's blocks
-      if (otherNode->authority() != FunctionAuthority::GAP_FILL) {
+      if (other.node->authority() != FunctionAuthority::GAP_FILL) {
         // Absorbed by higher authority - remove
         toRemove.push_back(addr);
         break;
-      } else if (otherAddr < addr) {
+      } else if (other.base < addr) {
         // Both GAP_FILL, other has lower address - it survives
         toRemove.push_back(addr);
         break;
