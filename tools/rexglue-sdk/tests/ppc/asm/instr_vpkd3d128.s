@@ -248,6 +248,7 @@ test_vpkd3d128_float16_4_invalid_0:
   blr
   #_ REGISTER_OUT v3 [3FC00000, BFC00000, 3FC00000, BFC00000]
   #_ REGISTER_OUT v4 [CDCDCDCD, CDCDCDCD, 3E00BE00, 3E00BE00]
+
 test_vpkd3d128_float16_4_0:
   #_ REGISTER_IN v3 [3F000000, BF000000, 3F800000, BF800000]
   #_ REGISTER_IN v4 [CDCDCDCD, CDCDCDCD, CDCDCDCD, CDCDCDCD]
@@ -256,3 +257,27 @@ test_vpkd3d128_float16_4_0:
   blr
   #_ REGISTER_OUT v3 [3F000000, BF000000, 3F800000, BF800000]
   #_ REGISTER_OUT v4 [CDCDCDCD, CDCDCDCD, 3800B800, 3C00BC00]
+
+test_vpkd3d128_float16_4_alias_shift0:
+  # vD == vA aliasing test (case 5, mask=2, shift=0)
+  #_ REGISTER_IN v3 [3F000000, BF000000, 3F800000, BF800000]
+  # vpkd3d128 v3, v3, 5, 2, 0
+  .long 0x18761E10
+  blr
+  #_ REGISTER_OUT v3 [3F000000, BF000000, 3800B800, 3C00BC00]
+
+test_vpkd3d128_float16_4_alias_shift2:
+  # vD == vA aliasing test (case 5, mask=2, shift=2 - used by The Simpsons Game)
+  #_ REGISTER_IN v3 [BF800000, 3F800000, BF000000, 3F000000]
+  # vpkd3d128 v3, v3, 5, 2, 2
+  .long 0x18761E90
+  blr
+  #_ REGISTER_OUT v3 [BC003C00, B8003800, BF000000, 3F000000]
+
+test_vpkd3d128_normshort4_alias:
+  # vD == vA aliasing test (case 4 NORMSHORT4, mask=2, shift=0)
+  #_ REGISTER_IN v3 [40400001, 40400002, 40400003, 40400004]
+  # vpkd3d128 v3, v3, 4, 2, 0
+  .long 0x18721E10
+  blr
+  #_ REGISTER_OUT v3 [40400001, 40400002, 00010002, 00030004]

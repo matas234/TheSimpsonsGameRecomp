@@ -139,32 +139,9 @@ bool build_vrsqrtefp(BuilderContext& ctx) {
 }
 
 bool build_vexptefp(BuilderContext& ctx) {
-  // SIMD exp2 estimate (~12-bit precision, matching PPC vexptefp spec)
-  // Algorithm: exp2(x) = 2^n * poly(f), where n = floor(x), f = x - n
-  auto vD = ctx.v(ctx.insn.operands[0]);
-  auto vA = ctx.v(ctx.insn.operands[1]);
   ctx.emit_set_flush_mode(true);
-  ctx.println("\t{{");
-  ctx.println("\t\tsimde__m128 x = simde_mm_load_ps({}.f32);", vA);
-  ctx.println(
-      "\t\tsimde__m128 n = simde_mm_round_ps(x, "
-      "SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);");
-  ctx.println("\t\tsimde__m128 f = simde_mm_sub_ps(x, n);");
-  // 4th-order minimax polynomial for 2^f, f in [0,1), ~12-bit accuracy
-  ctx.println("\t\tsimde__m128 p = simde_mm_set1_ps(1.8775767e-3f);");
-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(8.9893397e-3f));");
-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(5.5826318e-2f));");
-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(2.4015361e-1f));");
-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(6.9315308e-1f));");
-  ctx.println("\t\tp = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(1.0f));");
-  // Construct 2^n by adding n to the IEEE 754 exponent bias and shifting into place
-  ctx.println("\t\tsimde__m128i exp_bits = simde_mm_slli_epi32(");
-  ctx.println("\t\t\tsimde_mm_add_epi32(simde_mm_cvttps_epi32(n), simde_mm_set1_epi32(127)), 23);");
-  ctx.println(
-      "\t\tsimde_mm_store_ps({}.f32, "
-      "simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits)));",
-      vD);
-  ctx.println("\t}}");
+  ctx.println("\tsimde_mm_store_ps({}.f32, rex::ppc::simde_mm_vexptefp(simde_mm_load_ps({}.f32)));",
+              ctx.v(ctx.insn.operands[0]), ctx.v(ctx.insn.operands[1]));
   return true;
 }
 
@@ -1287,108 +1264,87 @@ bool build_vpkd3d128(BuilderContext& ctx) {
 
     case 3:  // FLOAT16_2 - pack 2 floats to 2 float16s
     {
-      // Pack 2 elements into 32 bits (1 word)
-      // Guest element 0 goes to high 16 bits, element 1 to low 16 bits
-      // Output u16 index = (1-i) + 2*shift for element i
+      // Snapshot source before writing vD so vD == vA aliasing cannot clobber unread lanes/sign bits.
+      ctx.println("\t{{");
+      ctx.println("\t\tPPCVRegister vSrc_ = {};", ctx.v(ctx.insn.operands[1]));
       for (size_t i = 0; i < 2; i++) {
         size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
         size_t dstIdx =
             (1 - i) + (2 * ctx.insn.operands[4]);  // Output reversed: elem 0 to high, elem 1 to low
-        ctx.println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", ctx.temp(), ctx.v(ctx.insn.operands[1]),
-                    srcIdx);
+        ctx.println("\t\t{}.u32 = (vSrc_.u32[{}]&0x7FFFFFFF);", ctx.temp(), srcIdx);
         ctx.println(
-            "\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
-            "(({2}.u32[{3}]&0x7f800000)>>23);",
-            ctx.v_temp(), ctx.temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
-        ctx.println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", ctx.temp(),
-                    ctx.v_temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+            "\t\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
+            "((vSrc_.u32[{2}]&0x7f800000)>>23);",
+            ctx.v_temp(), ctx.temp(), srcIdx);
+        ctx.println("\t\t{}.u16 = {}.u8[0] != 0xFF ? ((vSrc_.u32[{}]&0x7FE000)>>13) : 0x0;",
+                    ctx.temp(), ctx.v_temp(), srcIdx);
         ctx.println(
-            "\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
+            "\t\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
             "((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : "
             "((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;",
             ctx.v(ctx.insn.operands[0]), dstIdx, ctx.v_temp(), ctx.temp());
-        ctx.println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", ctx.v(ctx.insn.operands[0]),
-                    dstIdx, ctx.v(ctx.insn.operands[1]), srcIdx);
+        ctx.println("\t\t{}.u16[{}] |= ((vSrc_.u32[{}]&0x80000000)>>16);",
+                    ctx.v(ctx.insn.operands[0]), dstIdx, srcIdx);
       }
+      ctx.println("\t}}");
       break;
     }
 
     case 4:  // NORMSHORT4 - pack 4 floats (in 3.0+X form) to 4 signed shorts
     {
-      // Pack 4 elements into 64 bits (2 words)
-      // Guest element 0 goes to highest 16-bit position, element 3 to lowest
-      // Output u16 index = (3-i) + 2*shift for element i
+      // Pack 4 elements into 64 bits (2 words); snapshot source for vD == vA safety.
+      ctx.println("\t{{");
+      ctx.println("\t\tPPCVRegister vSrc_ = {};", ctx.v(ctx.insn.operands[1]));
       for (size_t i = 0; i < 4; i++) {
         size_t srcIdx = 3 - i;  // Guest element i is at host array index 3-i
         size_t dstIdx = (3 - i) + (2 * ctx.insn.operands[4]);  // Output also reversed
-        ctx.println("\t{}.s32 = {}.s32[{}] - 0x40400000;", ctx.temp(), ctx.v(ctx.insn.operands[1]),
-                    srcIdx);
-        ctx.println("\t{}.s32 = {}.s32 > 32767 ? 32767 : ({}.s32 < -32767 ? -32767 : {}.s32);",
+        ctx.println("\t\t{}.s32 = vSrc_.s32[{}] - 0x40400000;", ctx.temp(), srcIdx);
+        ctx.println("\t\t{}.s32 = {}.s32 > 32767 ? 32767 : ({}.s32 < -32767 ? -32767 : {}.s32);",
                     ctx.temp(), ctx.temp(), ctx.temp(), ctx.temp());
-        ctx.println("\t{}.u16[{}] = uint16_t({}.s32);", ctx.v(ctx.insn.operands[0]), dstIdx,
+        ctx.println("\t\t{}.u16[{}] = uint16_t({}.s32);", ctx.v(ctx.insn.operands[0]), dstIdx,
                     ctx.temp());
       }
+      ctx.println("\t}}");
       break;
     }
 
     case 5:  // float16_4
     {
-      // NOTE: These combinations come from game traces (heuristic handling), not the official spec.
-      // The spec only defines the encoding, not the exact semantics of y (mask) and z (shift) here.
-      // Anyone reading this later should know it may need extending if new combos turn up in other
-      // games. Combinations observed so far: mask=2, shift=0 → write u16[3..0], zero u16[4..7]
-      // mask=2, shift=2 → write u16[7..4], zero u16[3..0] (first pass)
-      // mask=3, shift=0 → write u16[3..0] without zeroing (second pass, preserves the upper half)
-
       uint32_t mask = ctx.insn.operands[3];
       uint32_t shift = ctx.insn.operands[4];
 
-      // Guard fix: The shift bound was too loose (shift=3 would cause dstIdx to reach 9, an OOB
-      // store). We also explicitly reject shift == 1 since the clear block below only handles 0
-      // and 2. Furthermore, we explicitly warn on unexpected mask values (e.g., 0, 1) to avoid
-      // silent fallthroughs and silently generating miscompiled code.
       if ((shift != 0 && shift != 2) || (mask != 2 && mask != 3)) {
         REXCODEGEN_WARN("Unexpected float16_4 pack instruction at {:X} (mask={}, shift={})",
                         ctx.base, mask, shift);
-        // Emits a debug trap in the generated code to catch this at runtime.
         ctx.println("\t__builtin_debugtrap();");
         return true;
       }
 
-      // mask=2: before writing, clear the half that will NOT be written.
-      // Shift is guaranteed to be 0 or 2 at this point due to the guard above.
-      if (mask == 2) {
-        // Optimization: Emit a single u64 write instead of two u32 writes.
-        // shift=0 → clears upper half u64[1]
-        // shift=2 → clears lower half u64[0]
-        size_t clearU64Start = (shift == 0) ? 1 : 0;
-        ctx.println("\t{}.u64[{}] = 0;", ctx.v(ctx.insn.operands[0]), clearU64Start);
-      }
-
-      // Invariant: dstIdx must stay under 8 (valid u16 lanes are 0..7).
-      // Capping the shift to 0 or 2 in the guard check above ensures this is safe:
-      // it restricts the max dstIdx to (3 - 0) + (2 * 2) = 7.
-      // Do not widen the shift bounds without adjusting this logic.
+      // mask=2 and mask=3 both write the 2-word (64-bit) destination half selected by
+      // shift (0 -> u16[0..3], 2 -> u16[4..7]) and preserve the unmasked 64-bit half.
+      // Snapshot source first so vD == vA aliasing cannot clobber unread lanes/sign bits.
+      ctx.println("\t{{");
+      ctx.println("\t\tPPCVRegister vSrc_ = {};", ctx.v(ctx.insn.operands[1]));
       for (size_t i = 0; i < 4; i++) {
         size_t srcIdx = 3 - i;
         size_t dstIdx = (3 - i) + (2 * shift);
 
-        ctx.println("\t{}.u32 = ({}.u32[{}]&0x7FFFFFFF);", ctx.temp(), ctx.v(ctx.insn.operands[1]),
-                    srcIdx);
+        ctx.println("\t\t{}.u32 = (vSrc_.u32[{}]&0x7FFFFFFF);", ctx.temp(), srcIdx);
         ctx.println(
-            "\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
-            "(({2}.u32[{3}]&0x7f800000)>>23);",
-            ctx.v_temp(), ctx.temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
-        ctx.println("\t{}.u16 = {}.u8[0] != 0xFF ? (({}.u32[{}]&0x7FE000)>>13) : 0x0;", ctx.temp(),
-                    ctx.v_temp(), ctx.v(ctx.insn.operands[1]), srcIdx);
+            "\t\t{0}.u8[0] = ({1}.f32 != {1}.f32) || ({1}.f32 > 65504.0f) ? 0xFF : "
+            "((vSrc_.u32[{2}]&0x7f800000)>>23);",
+            ctx.v_temp(), ctx.temp(), srcIdx);
+        ctx.println("\t\t{}.u16 = {}.u8[0] != 0xFF ? ((vSrc_.u32[{}]&0x7FE000)>>13) : 0x0;",
+                    ctx.temp(), ctx.v_temp(), srcIdx);
         ctx.println(
-            "\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
+            "\t\t{0}.u16[{1}] = {2}.u8[0] != 0xFF ? ({2}.u8[0] > 0x70 ? "
             "((({2}.u8[0]-0x70)<<10)+{3}.u16) : (0x71-{2}.u8[0] > 31 ? 0x0 : "
             "((0x400+{3}.u16)>>(0x71-{2}.u8[0])))) : 0x7FFF;",
             ctx.v(ctx.insn.operands[0]), dstIdx, ctx.v_temp(), ctx.temp());
-        ctx.println("\t{}.u16[{}] |= (({}.u32[{}]&0x80000000)>>16);", ctx.v(ctx.insn.operands[0]),
-                    dstIdx, ctx.v(ctx.insn.operands[1]), srcIdx);
+        ctx.println("\t\t{}.u16[{}] |= ((vSrc_.u32[{}]&0x80000000)>>16);",
+                    ctx.v(ctx.insn.operands[0]), dstIdx, srcIdx);
       }
+      ctx.println("\t}}");
       break;
     }
 
@@ -1544,14 +1500,14 @@ bool build_vupkd3d128(BuilderContext& ctx) {
       // Format: w(4 bits):z(20 bits):y(20 bits):x(20 bits) in 64 bits
       // x, y, z --> floats, w --> float
       ctx.println("\t{}.u64[0] = {}.u64[1];", ctx.v_temp(), vSrc);
-      // x (bits 0-19) - sign extend from 20 bits
-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 44) >> 44);", ctx.temp(), ctx.v_temp());
+      // x (bits 0-19) - sign extend from 20 bits in 64-bit arithmetic (avoids int32_t << 44 UB)
+      ctx.println("\t{}.s32 = int32_t(int64_t({}.u64[0] << 44) >> 44);", ctx.temp(), ctx.v_temp());
       ctx.println("\t{}.f32[0] = float({}.s32);", vDst, ctx.temp());
       // y (bits 20-39) - sign extend from 20 bits
-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 24) >> 44);", ctx.temp(), ctx.v_temp());
+      ctx.println("\t{}.s32 = int32_t(int64_t({}.u64[0] << 24) >> 44);", ctx.temp(), ctx.v_temp());
       ctx.println("\t{}.f32[1] = float({}.s32);", vDst, ctx.temp());
       // z (bits 40-59) - sign extend from 20 bits
-      ctx.println("\t{}.s32 = (int32_t({}.u64[0] << 4) >> 44);", ctx.temp(), ctx.v_temp());
+      ctx.println("\t{}.s32 = int32_t(int64_t({}.u64[0] << 4) >> 44);", ctx.temp(), ctx.v_temp());
       ctx.println("\t{}.f32[2] = float({}.s32);", vDst, ctx.temp());
       // w (bits 60-63) - 4 bits
       ctx.println("\t{}.f32[3] = float({}.u64[0] >> 60);", vDst, ctx.v_temp());

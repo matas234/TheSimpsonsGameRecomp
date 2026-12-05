@@ -78,3 +78,20 @@ test_vupkd3d128_uint_2101010_2:
   .long 0x18681FF0
   blr
   #_ REGISTER_OUT v3 [7FC00000, 40400000, 40400000, 3F800001]
+
+test_vupkd3d128_normpacked64_sign_bounds:
+  # Case 6 (4:20:20:20) sign-extension boundary test (catches int32_t << 44 UB under UBSan)
+  # u64[1] = 0x5_FFFFF_80000_7FFFF => w=5, z=-1, y=-524288, x=+524287
+  #_ REGISTER_IN v3 [5FFFFF80, 0007FFFF, 00000000, 00000000]
+  # vupkd3d128 v3, v3, 6
+  .long 0x18781FF0
+  blr
+  #_ REGISTER_OUT v3 [40A00000, BF800000, C9000000, 48FFFFE0]
+
+test_vupkd3d128_normpacked64_neg_x:
+  # u64[1] = 0x0_7FFFF_FFFFF_80000 => w=0, z=+524287, y=-1, x=-524288
+  #_ REGISTER_IN v3 [07FFFFFF, FFF80000, 00000000, 00000000]
+  # vupkd3d128 v3, v3, 6
+  .long 0x18781FF0
+  blr
+  #_ REGISTER_OUT v3 [00000000, 48FFFFE0, BF800000, C9000000]
