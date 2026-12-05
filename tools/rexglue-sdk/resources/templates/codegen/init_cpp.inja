@@ -17,6 +17,9 @@ const rex::PPCImageInfo PPCImageConfig = {
 {% if has_dll_modules and not is_dll %}
     .register_modules = RegisterRecompiledModules,
 {% endif %}
+    .xex_sha256 = REX_XEX_SHA256,
+    .expected_title_id = REX_TITLE_ID,
+    .expected_entry_point = REX_ENTRY_POINT,
 };
 
 PPCFuncMapping PPCFuncMappings[] = {

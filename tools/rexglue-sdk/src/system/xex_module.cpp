@@ -863,6 +863,13 @@ void XexModule::ReadSecurityInfo() {
 
 bool XexModule::Load(const std::string_view name, const std::string_view path, const void* xex_addr,
                      size_t xex_length) {
+  constexpr size_t kMinHeaderBytes = offsetof(xex2_header, headers);
+  if (!xex_addr || xex_length < kMinHeaderBytes) {
+    REXSYS_ERROR("XexModule::Load: XEX image is truncated ({} bytes < {})", xex_length,
+                 kMinHeaderBytes);
+    return false;
+  }
+
   auto src_header = reinterpret_cast<const xex2_header*>(xex_addr);
 
   if (src_header->magic == kXEX1Signature) {
@@ -873,12 +880,26 @@ bool XexModule::Load(const std::string_view name, const std::string_view path, c
     return false;
   }
 
+  const uint32_t header_size = src_header->header_size;
+  const uint32_t header_count = src_header->header_count;
+  const uint32_t security_offset = src_header->security_offset;
+  if (header_size < kMinHeaderBytes || header_size > xex_length ||
+      kMinHeaderBytes + uint64_t(header_count) * sizeof(xex2_opt_header) > header_size ||
+      security_offset < kMinHeaderBytes ||
+      uint64_t(security_offset) + sizeof(xex2_security_info) > header_size) {
+    REXSYS_ERROR(
+        "XexModule::Load: corrupt/truncated XEX header (length={}, header_size=0x{:X}, "
+        "header_count={}, security_offset=0x{:X})",
+        xex_length, header_size, header_count, security_offset);
+    return false;
+  }
+
   assert_false(loaded_);
   loaded_ = true;
 
   // Read in XEX headers
-  xex_header_mem_.resize(src_header->header_size);
-  std::memcpy(xex_header_mem_.data(), src_header, src_header->header_size);
+  xex_header_mem_.resize(header_size);
+  std::memcpy(xex_header_mem_.data(), src_header, header_size);
 
   // Read/convert XEX1/XEX2 security info to a common format
   ReadSecurityInfo();

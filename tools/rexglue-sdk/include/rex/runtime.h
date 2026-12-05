@@ -148,6 +148,18 @@ class Runtime {
   // Load XEX image into guest memory
   X_STATUS LoadXexImage(const std::string_view module_path);
 
+  struct XexValidationInfo {
+    uint32_t image_base = 0;
+    uint32_t image_size = 0;
+    uint32_t title_id = 0;
+    uint32_t entry_point = 0;
+    std::string sha256;
+  };
+
+  // Validate a loaded XEX image's identity and memory layout against PPCImageInfo.
+  static X_STATUS VerifyXexIdentity(const PPCImageInfo& expected, const XexValidationInfo& actual,
+                                    std::string* error_out = nullptr);
+
   // Launch XEX module and return main thread
   // Call after LoadXexImage to start execution
   system::object_ref<system::XThread> LaunchModule();
@@ -173,6 +185,8 @@ class Runtime {
   ui::ImGuiDrawer* imgui_drawer_ = nullptr;
   bool tool_mode_ = false;
   bool setup_complete_ = false;
+  bool has_image_info_ = false;
+  PPCImageInfo image_info_{};
 
   std::unique_ptr<memory::Memory> memory_;
   std::unique_ptr<runtime::FunctionDispatcher> function_dispatcher_;

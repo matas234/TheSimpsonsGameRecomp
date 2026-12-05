@@ -11,6 +11,7 @@
 
 #include <vector>
 
+#include <rex/crypto/sha256.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -136,6 +137,13 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
 
 X_STATUS UserModule::LoadFromMemory(const void* addr, const size_t length) {
   auto* dispatcher = kernel_state_->function_dispatcher();
+
+  if (!addr || length < sizeof(memory::fourcc_t)) {
+    REXSYS_ERROR("Module buffer is empty or truncated ({} bytes)", length);
+    return X_STATUS_INVALID_IMAGE_FORMAT;
+  }
+
+  sha256_ = rex::crypto::sha256(std::string_view(static_cast<const char*>(addr), length));
 
   // Detect format by magic bytes
   be<memory::fourcc_t> magic;
