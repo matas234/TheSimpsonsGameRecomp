@@ -111,7 +111,7 @@ class DxbcShaderTranslator : public ShaderTranslator {
     // If anything in this is structure is changed in a way not compatible with
     // the previous layout, invalidate the pipeline storages by increasing this
     // version number (0xYYYYMMDD)!
-    static constexpr uint32_t kVersion = 0x20261012;
+    static constexpr uint32_t kVersion = 0x20261205;
 
     enum class DepthStencilMode : uint32_t {
       kNoModifiers,
@@ -1112,6 +1112,10 @@ class DxbcShaderTranslator : public ShaderTranslator {
   // .w stores `base + index * stride` in bytes from the last vfetch_full as it
   // may be needed by vfetch_mini.
   uint32_t system_temp_grad_v_vfetch_address_;
+  // Optional main control-flow loop iteration guard (.x), allocated when
+  // gpu_shader_max_cf_iterations > 0.
+  uint32_t system_temp_cf_iteration_guard_ = UINT32_MAX;
+  uint32_t main_cf_iteration_budget_ = 0;
 
   // The bool constant number containing the condition for the currently
   // processed exec (or the last - unless a label has reset this), or

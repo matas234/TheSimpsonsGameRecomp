@@ -18,6 +18,7 @@ add_executable(unit_tests
     system/guest_path_test.cpp
     system/function_dispatcher_test.cpp
     system/xex_verification_test.cpp
+    graphics/dxbc_parity_test.cpp
     codegen/manifest_test.cpp
     rexglue/migration_scan_test.cpp
     rexglue/ui_test.cpp

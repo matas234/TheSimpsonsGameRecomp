@@ -137,7 +137,7 @@ REXCVAR_DEFINE_BOOL(native_resolve_single_pass, true, "GPU/Vulkan",
                     "instead of dumping the render target to the EDRAM buffer and resolving it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_BOOL(native_resolve_buffers, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(native_resolve_buffers, true, "GPU/Vulkan",
                     "Native renderer: write resolves into compact GPU buffers, then "
                     "copy the results to the guest memory mirror for existing consumers")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
