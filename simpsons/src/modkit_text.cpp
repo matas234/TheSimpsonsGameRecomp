@@ -1,5 +1,6 @@
 // Language packs use the original text tables and lookup paths. Only the
 // returned string changes; graphics resources and dialogue IDs stay intact.
+#include "console_mode.h"
 #include "modkit_text.h"
 #include "guest_memory.h"
 #include "host_memory.h"
@@ -168,6 +169,10 @@ void Shutdown() {
 }  // namespace modkit_text
 
 REX_FUNC(sub_8282D5B8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8282D5B8(ctx, base);
+    return;
+  }
   const auto table = ctx.r3.u32, key = ctx.r4.u32, out = ctx.r5.u32;
   __imp__sub_8282D5B8(ctx, base);
   if ((ctx.r3.u32 & 0xFF) && out) {
@@ -178,6 +183,10 @@ REX_FUNC(sub_8282D5B8) {
   }
 }
 REX_FUNC(sub_8282D618) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8282D618(ctx, base);
+    return;
+  }
   modkit_text::Forget(ctx.r3.u32);
   __imp__sub_8282D618(ctx, base);
 }

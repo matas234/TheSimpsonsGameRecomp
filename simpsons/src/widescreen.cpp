@@ -12,6 +12,7 @@
 // Keep this development option off until that work is qualified. Stretching
 // presentation does not change the camera raster and does not enable it.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <algorithm>
@@ -59,7 +60,7 @@ REX_FUNC(sub_82714588) {
   const uint32_t output = ctx.r7.u32;
   const bool wide = (ctx.r5.u32 & 0xFF) != 0;
   const bool vertical_fov = (ctx.r6.u32 & 0xFF) != 0;
-  const bool enabled = REXCVAR_GET(widescreen_camera);
+  const bool enabled = !simpsons::ConsoleAccurateMode() && REXCVAR_GET(widescreen_camera);
 
   __imp__sub_82714588(ctx, base);
 

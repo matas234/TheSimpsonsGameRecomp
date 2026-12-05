@@ -6,6 +6,7 @@
 // that even a fully held stick is discarded. Scale the cutoff on short
 // frames, leaving the game's turn speeds, limits and 30/60 FPS input intact.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <cmath>
@@ -43,11 +44,19 @@ class FrameInputCutoff {
 // The input handlers run on the simulation thread. Restore the shared tuning
 // word before returning so the next camera keeps its own frame factor.
 REX_FUNC(sub_8295C9C0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8295C9C0(ctx, base);
+    return;
+  }
   const FrameInputCutoff cutoff(base, ctx.r3.u32, 0x82CF8EDC);
   __imp__sub_8295C9C0(ctx, base);
 }
 
 REX_FUNC(sub_82960870) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82960870(ctx, base);
+    return;
+  }
   const FrameInputCutoff cutoff(base, ctx.r3.u32, 0x82CF8F80);
   __imp__sub_82960870(ctx, base);
 }

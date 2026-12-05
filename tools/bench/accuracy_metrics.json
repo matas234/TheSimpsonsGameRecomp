@@ -4,7 +4,7 @@
   "baseline_version": "v0.0.7.1",
   "ratchets": {
     "rex_fatal_live": 3854,
-    "hand_patch_occurrences": 284,
+    "hand_patch_occurrences": 283,
     "compat_win_files": 2,
     "hardcoded_author_paths": 7,
     "init_cpp_missing_from_toml": 5488,
