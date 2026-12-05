@@ -29,3 +29,19 @@ test_vsl_4:
   blr
   #_ REGISTER_OUT v3 [089119A2, 2AB33BC4, 4CD55DE6, 6EF77F80]
   #_ REGISTER_OUT v4 [FFFFFFFF, FFFFFFFF, FFFFFFFF, FFFFFFFF]
+
+test_vsl_cross_lane_1:
+  # Shift by 1 crossing the 64-bit lane boundary (catches ARM64 NEON carry direction bug)
+  #_ REGISTER_IN v3 [00000000, 00000000, 80000000, 00000001]
+  #_ REGISTER_IN v4 [00000000, 00000000, 00000000, 00000001]
+  vsl v3, v3, v4
+  blr
+  #_ REGISTER_OUT v3 [00000000, 00000001, 00000000, 00000002]
+
+test_vsl_byte15_count:
+  # Verify shift count comes from BE byte 15 (bits 125:127, host byte 0), not BE byte 0
+  #_ REGISTER_IN v3 [00112233, 44556677, 8899AABB, CCDDEEFF]
+  #_ REGISTER_IN v4 [00000000, 00000000, 00000000, 00000004]
+  vsl v3, v3, v4
+  blr
+  #_ REGISTER_OUT v3 [01122334, 45566778, 899AABBC, CDDEEFF0]
