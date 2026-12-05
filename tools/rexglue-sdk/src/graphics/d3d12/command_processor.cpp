@@ -51,6 +51,11 @@ REXCVAR_DEFINE_BOOL(d3d12_submit_on_primary_buffer_end, true, "GPU/D3D12",
                     "Submit command list when PM4 primary buffer ends")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_async_skip_incomplete_frames, true, "GPU/D3D12",
+                    "When async shader compilation is enabled, skip presenting frames that "
+                    "dropped draws waiting on pipelines to avoid visible flashing")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_native_vertex_buffers, true, "GPU/D3D12",
                     "Read proven CPU/GPU-owned vertex streams from compact native buffers");
 REXCVAR_DEFINE_BOOL(d3d12_native_index_buffers, true, "GPU/D3D12",
@@ -2004,6 +2009,22 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
     return;
   }
 
+  bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
+                                            REXCVAR_GET(d3d12_async_skip_incomplete_frames) &&
+                                            frame_used_async_placeholder_pipeline_;
+  frame_used_async_placeholder_pipeline_ = false;
+  if (skip_present_due_async_placeholder) {
+    static bool skipped_incomplete_frame_logged = false;
+    if (!skipped_incomplete_frame_logged) {
+      skipped_incomplete_frame_logged = true;
+      REXGPU_WARN(
+          "Skipping D3D12 frame presentation due to async pipeline compilation "
+          "in this frame");
+    }
+    EndSubmission(true);
+    return;
+  }
+
   // Obtain the actual swap source texture size (resolution-scaled if it's a
   // resolve destination, or not otherwise).
   D3D12_SHADER_RESOURCE_VIEW_DESC swap_texture_srv_desc;
@@ -2797,6 +2818,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   }
   if (REXCVAR_GET(async_shader_compilation) &&
       pipeline_cache_->GetD3D12PipelineByHandle(pipeline_handle) == nullptr) {
+    frame_used_async_placeholder_pipeline_ = true;
     return true;
   }
 
