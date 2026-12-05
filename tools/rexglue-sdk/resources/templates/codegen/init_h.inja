@@ -246,11 +246,60 @@ extern PPCFuncMapping PPCFuncMappings[];
 // Setjmp/Longjmp
 //=============================================================================
 
+#ifndef REX_PPC_GUEST_JUMP_DEFINED
+#define REX_PPC_GUEST_JUMP_DEFINED
+
+struct PPCJumpCleanupNode {
+  void (*fn)(void*) = nullptr;
+  void* arg = nullptr;
+  PPCJumpCleanupNode* prev = nullptr;
+};
+
+inline PPCJumpCleanupNode*& ppc_jmp_cleanup_head() {
+  static thread_local PPCJumpCleanupNode* head = nullptr;
+  return head;
+}
+
+struct PPCJumpLockHooks {
+  i32 (*get_depth)() = nullptr;
+  void (*release_one)() = nullptr;
+};
+
+inline PPCJumpLockHooks& ppc_jmp_lock_hooks() {
+  static thread_local PPCJumpLockHooks hooks{};
+  return hooks;
+}
+
+inline void ppc_register_jmp_lock_hooks(i32 (*get_depth)(), void (*release_one)()) {
+  auto& hooks = ppc_jmp_lock_hooks();
+  hooks.get_depth = get_depth;
+  hooks.release_one = release_one;
+}
+
+class PPCJumpCleanupGuard {
+ public:
+  PPCJumpCleanupGuard(void (*fn)(void*), void* arg) : node_{fn, arg, ppc_jmp_cleanup_head()} {
+    ppc_jmp_cleanup_head() = &node_;
+  }
+  ~PPCJumpCleanupGuard() {
+    if (ppc_jmp_cleanup_head() == &node_) {
+      ppc_jmp_cleanup_head() = node_.prev;
+    }
+  }
+  PPCJumpCleanupGuard(const PPCJumpCleanupGuard&) = delete;
+  PPCJumpCleanupGuard& operator=(const PPCJumpCleanupGuard&) = delete;
+
+ private:
+  PPCJumpCleanupNode node_;
+};
+
 // Windows setjmp saves XMM registers with aligned stores. Some toolchains
 // give jmp_buf only 8-byte type alignment, so a map value needs an explicit
 // 16-byte boundary regardless of the guest key that precedes it.
 struct alignas(16) PPCJumpBuffer {
   jmp_buf value;
+  i32 saved_lock_depth = 0;
+  PPCJumpCleanupNode* saved_cleanup_head = nullptr;
 };
 
 inline std::unordered_map<u32, PPCJumpBuffer>& get_jmp_buf_map() {
@@ -258,16 +307,41 @@ inline std::unordered_map<u32, PPCJumpBuffer>& get_jmp_buf_map() {
   return map;
 }
 
-#define ppc_setjmp(guest_buf_addr) (setjmp(::get_jmp_buf_map()[(guest_buf_addr)].value))
+inline PPCJumpBuffer& ppc_prepare_jmp_buf(u32 guest_buf_addr) {
+  auto& buf = get_jmp_buf_map()[guest_buf_addr];
+  const auto& hooks = ppc_jmp_lock_hooks();
+  buf.saved_lock_depth = hooks.get_depth ? hooks.get_depth() : 0;
+  buf.saved_cleanup_head = ppc_jmp_cleanup_head();
+  return buf;
+}
+
+#define ppc_setjmp(guest_buf_addr) (setjmp(::ppc_prepare_jmp_buf((guest_buf_addr)).value))
 
 [[noreturn]] inline void ppc_longjmp(u32 guest_buf_addr, int val) {
   auto& map = get_jmp_buf_map();
   auto it = map.find(guest_buf_addr);
   if (it != map.end()) {
-    longjmp(it->second.value, val);
+    auto& buf = it->second;
+    auto& head = ppc_jmp_cleanup_head();
+    while (head && head != buf.saved_cleanup_head) {
+      PPCJumpCleanupNode* node = head;
+      head = node->prev;
+      if (node->fn) {
+        node->fn(node->arg);
+      }
+    }
+    const auto& hooks = ppc_jmp_lock_hooks();
+    if (hooks.get_depth && hooks.release_one) {
+      while (hooks.get_depth() > buf.saved_lock_depth) {
+        hooks.release_one();
+      }
+    }
+    longjmp(buf.value, val);
   }
   std::abort();
 }
+
+#endif  // REX_PPC_GUEST_JUMP_DEFINED
 
 //=============================================================================
 // Trap Handling
@@ -309,20 +383,31 @@ inline i32& ppc_global_lock_depth_() {
 
 #define REX_CHECK_GLOBAL_LOCK() (ppc_global_lock_depth_() ? u64(0) : u64(0x8000))
 
-#define REX_ENTER_GLOBAL_LOCK()                          \
-  do {                                                   \
-    rex::thread::global_critical_region::mutex().lock(); \
-    ppc_global_lock_count_().fetch_add(1);               \
-    ++ppc_global_lock_depth_();                          \
+inline i32 ppc_jmp_get_global_lock_depth_() {
+  return ppc_global_lock_depth_();
+}
+
+inline void ppc_jmp_release_global_lock_() {
+  --ppc_global_lock_depth_();
+  auto old_count_ = ppc_global_lock_count_().fetch_sub(1);
+  (void)old_count_;
+  assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock");
+  rex::thread::global_critical_region::mutex().unlock();
+}
+
+#define REX_ENTER_GLOBAL_LOCK()                                                                    \
+  do {                                                                                             \
+    if (!ppc_jmp_lock_hooks().get_depth) {                                                         \
+      ppc_register_jmp_lock_hooks(&ppc_jmp_get_global_lock_depth_, &ppc_jmp_release_global_lock_); \
+    }                                                                                              \
+    rex::thread::global_critical_region::mutex().lock();                                           \
+    ppc_global_lock_count_().fetch_add(1);                                                         \
+    ++ppc_global_lock_depth_();                                                                    \
   } while (0)
 
-#define REX_LEAVE_GLOBAL_LOCK()                                                           \
-  do {                                                                                    \
-    --ppc_global_lock_depth_();                                                           \
-    auto old_count_ = ppc_global_lock_count_().fetch_sub(1);                              \
-    (void)old_count_;                                                                     \
-    assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
-    rex::thread::global_critical_region::mutex().unlock();                                \
+#define REX_LEAVE_GLOBAL_LOCK()      \
+  do {                               \
+    ppc_jmp_release_global_lock_();  \
   } while (0)
 
 #define REX_SET_MSR_EE(val)                                \

@@ -327,20 +327,31 @@ inline i32& ppc_global_lock_depth_() {
 
 #define REX_CHECK_GLOBAL_LOCK() (ppc_global_lock_depth_() ? u64(0) : u64(0x8000))
 
-#define REX_ENTER_GLOBAL_LOCK()                          \
-  do {                                                   \
-    rex::thread::global_critical_region::mutex().lock(); \
-    ppc_global_lock_count_().fetch_add(1);               \
-    ++ppc_global_lock_depth_();                          \
+inline i32 ppc_jmp_get_global_lock_depth_() {
+  return ppc_global_lock_depth_();
+}
+
+inline void ppc_jmp_release_global_lock_() {
+  --ppc_global_lock_depth_();
+  auto old_count_ = ppc_global_lock_count_().fetch_sub(1);
+  (void)old_count_;
+  assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock");
+  rex::thread::global_critical_region::mutex().unlock();
+}
+
+#define REX_ENTER_GLOBAL_LOCK()                                                                   \
+  do {                                                                                            \
+    if (!ppc_jmp_lock_hooks().get_depth) {                                                        \
+      ppc_register_jmp_lock_hooks(&ppc_jmp_get_global_lock_depth_, &ppc_jmp_release_global_lock_); \
+    }                                                                                             \
+    rex::thread::global_critical_region::mutex().lock();                                          \
+    ppc_global_lock_count_().fetch_add(1);                                                        \
+    ++ppc_global_lock_depth_();                                                                   \
   } while (0)
 
 #define REX_LEAVE_GLOBAL_LOCK()                                                           \
   do {                                                                                    \
-    --ppc_global_lock_depth_();                                                           \
-    auto old_count_ = ppc_global_lock_count_().fetch_sub(1);                              \
-    (void)old_count_;                                                                     \
-    assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
-    rex::thread::global_critical_region::mutex().unlock();                                \
+    ppc_jmp_release_global_lock_();                                                       \
   } while (0)
 
 #define REX_SET_MSR_EE(val)                                \
