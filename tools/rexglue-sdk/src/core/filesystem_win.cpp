@@ -124,6 +124,12 @@ bool TruncateStdioFile(FILE* file, uint64_t length) {
   return true;
 }
 
+bool AtomicReplaceFile(const std::filesystem::path& temp_path,
+                       const std::filesystem::path& target_path) {
+  return MoveFileExW(temp_path.c_str(), target_path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
 class Win32FileHandle : public FileHandle {
  public:
   Win32FileHandle(const std::filesystem::path& path, HANDLE handle)

@@ -11,14 +11,35 @@
 
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
+#include <rex/logging.h>
 
 namespace rex::filesystem {
 
 HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
-                           std::unique_ptr<rex::filesystem::FileHandle> file_handle)
-    : File(file_access, entry), file_handle_(std::move(file_handle)) {}
+                           std::unique_ptr<rex::filesystem::FileHandle> file_handle,
+                           std::filesystem::path staging_temp_path,
+                           std::filesystem::path commit_target_path)
+    : File(file_access, entry),
+      file_handle_(std::move(file_handle)),
+      staging_temp_path_(std::move(staging_temp_path)),
+      commit_target_path_(std::move(commit_target_path)) {}
 
-HostPathFile::~HostPathFile() = default;
+HostPathFile::~HostPathFile() {
+  if (!staging_temp_path_.empty() && !commit_target_path_.empty()) {
+    if (file_handle_) {
+      file_handle_->Flush();
+      file_handle_.reset();
+    }
+    if (!rex::filesystem::AtomicReplaceFile(staging_temp_path_, commit_target_path_)) {
+      REXFS_ERROR("HostPathFile: atomic replace '{}' -> '{}' failed",
+                  rex::path_to_utf8(staging_temp_path_), rex::path_to_utf8(commit_target_path_));
+      std::error_code ec;
+      std::filesystem::remove(staging_temp_path_, ec);
+    } else if (entry_) {
+      entry_->update();
+    }
+  }
+}
 
 void HostPathFile::Destroy() {
   delete this;

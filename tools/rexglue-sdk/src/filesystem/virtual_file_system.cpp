@@ -292,7 +292,20 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
         assert_always();
         return X_STATUS_ACCESS_DENIED;
       case FileDisposition::kSuperscede:
-        // Replace (by delete + recreate).
+        // Prefer atomic staged overwrite on host-backed files so a crash mid-write
+        // never leaves an existing save slot deleted or zero-length.
+        if (!is_directory) {
+          auto atomic_res = entry->OpenAtomicOverwrite(desired_access, out_file);
+          if (XSUCCEEDED(atomic_res)) {
+            *out_action = FileAction::kSuperseded;
+            return atomic_res;
+          }
+          if (atomic_res != X_STATUS_NOT_SUPPORTED) {
+            *out_action = FileAction::kDoesNotExist;
+            return atomic_res;
+          }
+        }
+        // Fallback: replace by delete + recreate.
         if (!entry->Delete()) {
           return X_STATUS_ACCESS_DENIED;
         }
@@ -306,8 +319,20 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
         break;
       case FileDisposition::kOverwrite:
       case FileDisposition::kOverwriteIf:
-        // Overwrite by delete + recreate, or truncate if delete fails
-        // (host file may be briefly locked by cloud sync, AV, etc.).
+        // Prefer atomic staged overwrite on host-backed files so an abrupt crash
+        // preserves the last complete save on disk.
+        if (!is_directory) {
+          auto atomic_res = entry->OpenAtomicOverwrite(desired_access, out_file);
+          if (XSUCCEEDED(atomic_res)) {
+            *out_action = FileAction::kOverwritten;
+            return atomic_res;
+          }
+          if (atomic_res != X_STATUS_NOT_SUPPORTED) {
+            *out_action = FileAction::kDoesNotExist;
+            return atomic_res;
+          }
+        }
+        // Fallback: overwrite by delete + recreate, or truncate if delete fails.
         if (entry->Delete()) {
           entry = nullptr;
         } else if (!entry->Truncate()) {
