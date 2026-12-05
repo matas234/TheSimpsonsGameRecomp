@@ -338,8 +338,22 @@ inline i32& ppc_global_lock_depth_() {
   do {                                                                                    \
     --ppc_global_lock_depth_();                                                           \
     auto old_count_ = ppc_global_lock_count_().fetch_sub(1);                              \
+    (void)old_count_;                                                                     \
     assert(old_count_ >= 1 && "LeaveGlobalLock called without matching EnterGlobalLock"); \
     rex::thread::global_critical_region::mutex().unlock();                                \
+  } while (0)
+
+#define REX_SET_MSR_EE(val)                                \
+  do {                                                     \
+    if (((u32)(val) & 0x8000u) == 0) {                     \
+      if (ppc_global_lock_depth_() == 0) {                 \
+        REX_ENTER_GLOBAL_LOCK();                           \
+      }                                                    \
+    } else {                                               \
+      if (ppc_global_lock_depth_() > 0) {                  \
+        REX_LEAVE_GLOBAL_LOCK();                           \
+      }                                                    \
+    }                                                      \
   } while (0)
 
 //=============================================================================

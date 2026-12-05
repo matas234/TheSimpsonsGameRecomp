@@ -327,15 +327,9 @@ bool build_mtmsrd(BuilderContext& ctx) {
     // Update MSR bits
     ctx.println("\tctx.msr = ({}.u32 & 0x8020) | (ctx.msr & ~0x8020);",
                 ctx.r(ctx.insn.operands[0]));
-    // Global lock mechanism:
-    // R13 = enter lock (disable interrupts)
-    // Other = leave lock (enable interrupts)
-    uint32_t src_reg = ctx.insn.operands[0];
-    if (src_reg == 13) {
-      ctx.println("\tREX_ENTER_GLOBAL_LOCK();");
-    } else {
-      ctx.println("\tREX_LEAVE_GLOBAL_LOCK();");
-    }
+    // Inspect runtime MSR[EE] (bit 15 = 0x8000): 0 disables interrupts (acquires
+    // global lock if not already held), 1 enables interrupts (releases lock if held).
+    ctx.println("\tREX_SET_MSR_EE({}.u32);", ctx.r(ctx.insn.operands[0]));
   }
   return true;
 }
@@ -343,15 +337,17 @@ bool build_mtmsrd(BuilderContext& ctx) {
 bool build_mtfsf(BuilderContext& ctx) {
   uint32_t fm = ctx.insn.operands[0];
   uint32_t mask = 0;
+  // FM bit 0 (0x80) selects FPSCR field 0 (host bits 28..31);
+  // FM bit 7 (0x01) selects FPSCR field 7 (host bits 0..3, RN).
   for (int j = 0; j < 8; j++) {
-    if (fm & (1 << (7 - j)))
-      mask |= 0xF << (4 * j);
+    if (fm & (1u << j))
+      mask |= 0xFu << (4 * j);
   }
   if (mask == 0xFFFFFFFF) {
     ctx.println("\tctx.fpscr.storeFromGuest({}.u32);", ctx.f(ctx.insn.operands[1]));
   } else {
     ctx.println(
-        "\tctx.fpscr.storeFromGuest((ctx.fpscr.loadFromHost() & 0x{:08X}) | ({}.u32 & 0x{:08X}));",
+        "\tctx.fpscr.storeFromGuest((ctx.fpscr.loadFromHost() & 0x{:08X}u) | ({}.u32 & 0x{:08X}u));",
         ~mask, ctx.f(ctx.insn.operands[1]), mask);
   }
   return true;
@@ -369,8 +365,10 @@ bool build_mtxer(BuilderContext& ctx) {
 //=============================================================================
 
 bool build_clrldi(BuilderContext& ctx) {
-  ctx.println("\t{}.u64 = {}.u64 & 0x{:X};", ctx.r(ctx.insn.operands[0]),
-              ctx.r(ctx.insn.operands[1]), (1ull << (64 - ctx.insn.operands[2])) - 1);
+  uint32_t n = ctx.insn.operands[2];
+  uint64_t mask = (n == 0) ? ~0ull : ((1ull << (64 - n)) - 1);
+  ctx.println("\t{}.u64 = {}.u64 & 0x{:X}ull;", ctx.r(ctx.insn.operands[0]),
+              ctx.r(ctx.insn.operands[1]), mask);
   emitRecordFormCompare(ctx);
   return true;
 }
