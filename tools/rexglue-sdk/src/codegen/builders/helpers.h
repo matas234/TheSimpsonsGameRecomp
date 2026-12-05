@@ -78,6 +78,9 @@ inline bool isRecordForm(const ppc_insn& insn) {
  */
 inline void emitRecordFormCompare(BuilderContext& ctx) {
   if (isRecordForm(ctx.insn)) {
+    // Xbox 360 runs user code in 32-bit mode (MSR[SF]=0). Per PowerISA 2.02
+    // Book I §3.3.1, when MSR[SF]=0 all record-form instructions compare the
+    // low 32 bits (signed int32_t) against 0 to set CR0. See oracle_disputes.md.
     ctx.println("\t{}.compare<int32_t>({}.s32, 0, {});", ctx.cr(0), ctx.r(ctx.insn.operands[0]),
                 ctx.xer());
   }
@@ -280,8 +283,11 @@ inline void emitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, con
   if (ctx.insn.operands[1] != 0)
     ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[1]));
   ctx.println("{}.u32;", ctx.r(ctx.insn.operands[2]));
-  ctx.println("\t{}.{} = *({}*)REX_RAW_ADDR({});", ctx.reserved(), reserved_field, ptr_type,
-              ctx.ea());
+  ctx.println("\tctx.reserved_ea = uint64_t({}) | (1ull << 63);", ctx.ea());
+  ctx.println(
+      "\t{}.{} = std::atomic_ref<{}>(*reinterpret_cast<{}*>(REX_RAW_ADDR({})))"
+      ".load(std::memory_order_acquire);",
+      ctx.reserved(), reserved_field, ptr_type, ptr_type, ctx.ea());
   ctx.println("\t{}.u64 = {}({}.{});", ctx.r(ctx.insn.operands[0]), bswap_func, ctx.reserved(),
               reserved_field);
 }
@@ -289,12 +295,13 @@ inline void emitAtomicLoadReserve(BuilderContext& ctx, const char* ptr_type, con
 /**
  * Emit atomic store-conditional instruction (stwcx./stdcx. pattern).
  *
- * Pattern: EA = rA + rB; cr0 = CAS(EA, reserved, bswap(rS))
+ * Pattern: EA = rA + rB; cr0 = (reserved_ea matches EA) && CAS(EA, reserved, bswap(rS));
+ * clears reservation unconditionally.
  *
  * @param ctx The builder context
  * @param ptr_type The pointer type (e.g., "uint32_t", "uint64_t")
  * @param bswap_func The byte-swap builtin (e.g., "__builtin_bswap32")
- * @param field The register field (e.g., "s32", "s64")
+ * @param field The unsigned register field (e.g., "u32", "u64")
  */
 inline void emitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type,
                                        const char* bswap_func, const char* field) {
@@ -304,11 +311,17 @@ inline void emitAtomicStoreConditional(BuilderContext& ctx, const char* ptr_type
   ctx.println("{}.u32;", ctx.r(ctx.insn.operands[2]));
   ctx.println("\t{}.lt = 0;", ctx.cr(0));
   ctx.println("\t{}.gt = 0;", ctx.cr(0));
+  ctx.println("\tif (ctx.reserved_ea == (uint64_t({}) | (1ull << 63))) {{", ctx.ea());
+  ctx.println("\t\t{} expected_ = {}.{};", ptr_type, ctx.reserved(), field);
   ctx.println(
-      "\t{}.eq = __sync_bool_compare_and_swap(reinterpret_cast<{}*>(REX_RAW_ADDR({})), "
-      "{}.{}, {}({}.{}));",
-      ctx.cr(0), ptr_type, ctx.ea(), ctx.reserved(), field, bswap_func, ctx.r(ctx.insn.operands[0]),
-      field);
+      "\t\t{}.eq = std::atomic_ref<{}>(*reinterpret_cast<{}*>(REX_RAW_ADDR({})))"
+      ".compare_exchange_strong(expected_, {}({}.{}), std::memory_order_acq_rel, "
+      "std::memory_order_acquire);",
+      ctx.cr(0), ptr_type, ptr_type, ctx.ea(), bswap_func, ctx.r(ctx.insn.operands[0]), field);
+  ctx.println("\t}} else {{");
+  ctx.println("\t\t{}.eq = 0;", ctx.cr(0));
+  ctx.println("\t}}");
+  ctx.println("\tctx.reserved_ea = 0;");
   ctx.println("\t{}.so = {}.so;", ctx.cr(0), ctx.xer());
 }
 

@@ -184,9 +184,8 @@ constexpr uint32_t kRoundMask = 0x03;
 struct FPSCRRegister {
   uint32_t csr;
 
-  static constexpr size_t HostToGuest[] = {kRoundNearest, kRoundDown, kRoundUp, kRoundTowardZero};
-
   using Platform = platform::FPSCRPlatform;
+  static constexpr auto& HostToGuest = Platform::HostToGuest;
   static constexpr size_t RoundShift = Platform::RoundShift;
   static constexpr size_t RoundMaskVal = Platform::RoundMaskVal;
   static constexpr size_t FlushMask = Platform::FlushMask;
@@ -302,6 +301,8 @@ struct alignas(0x40) PPCContext {
 #if !defined(REX_CONFIG_RESERVED_AS_LOCAL)
   PPCRegister reserved;
 #endif
+  // Active lwarx/ldarx reservation address (bit 63 = valid, low 32 bits = EA).
+  uint64_t reserved_ea = 0;
 #if !defined(REX_CONFIG_SKIP_MSR)
   uint32_t msr = 0x200A000;
 #endif

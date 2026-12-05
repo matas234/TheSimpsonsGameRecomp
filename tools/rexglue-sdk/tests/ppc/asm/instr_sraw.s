@@ -195,3 +195,29 @@ test_sraw_9_constant:
   #_ REGISTER_OUT r4 0xFFFFFFFFFFFFFFFF
   #_ REGISTER_OUT r5 32
   #_ REGISTER_OUT r6 1
+
+test_sraw_int32_min_31:
+  # INT32_MIN >> 31: no 1-bits shifted out of bits 0..30 -> CA = 0
+  #_ REGISTER_IN r4 0x0000000080000000
+  #_ REGISTER_IN r5 31
+  sraw r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x00000000
+
+test_sraw_int32_min_32:
+  # INT32_MIN >> 32: bit 31 (1) shifted out -> CA = 1 (0x20000000)
+  #_ REGISTER_IN r4 0x0000000080000000
+  #_ REGISTER_IN r5 32
+  sraw r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x20000000
+
+test_sraw_int32_min_63:
+  #_ REGISTER_IN r4 0x0000000080000000
+  #_ REGISTER_IN r5 63
+  sraw r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x20000000

@@ -347,12 +347,17 @@ bool build_slw(BuilderContext& ctx) {
 
 bool build_srad(BuilderContext& ctx) {
   ctx.println("\t{}.u64 = {}.u64 & 0x7F;", ctx.temp(), ctx.r(ctx.insn.operands[2]));
-  ctx.println("\tif ({}.u64 > 0x3F) {}.u64 = 0x3F;", ctx.temp(), ctx.temp());
-  ctx.println("\t{}.ca = ({}.s64 < 0) & ((({}.s64 >> {}.u64) << {}.u64) != {}.s64);", ctx.xer(),
-              ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(), ctx.temp(),
+  ctx.println("\tif ({}.u64 >= 64) {{", ctx.temp());
+  ctx.println("\t\t{}.ca = ({}.s64 < 0);", ctx.xer(), ctx.r(ctx.insn.operands[1]));
+  ctx.println("\t\t{}.s64 = {}.s64 >> 63;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]));
-  ctx.println("\t{}.s64 = {}.s64 >> {}.u64;", ctx.r(ctx.insn.operands[0]),
+  ctx.println("\t}} else {{");
+  ctx.println("\t\t{}.ca = ({}.s64 < 0) && ((uint64_t({}.s64 >> {}.u64) << {}.u64) != {}.u64);",
+              ctx.xer(), ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(),
+              ctx.temp(), ctx.r(ctx.insn.operands[1]));
+  ctx.println("\t\t{}.s64 = {}.s64 >> {}.u64;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]), ctx.temp());
+  ctx.println("\t}}");
   emitRecordFormCompare(ctx);
   return true;
 }
@@ -374,12 +379,17 @@ bool build_sradi(BuilderContext& ctx) {
 
 bool build_sraw(BuilderContext& ctx) {
   ctx.println("\t{}.u32 = {}.u32 & 0x3F;", ctx.temp(), ctx.r(ctx.insn.operands[2]));
-  ctx.println("\tif ({}.u32 > 0x1F) {}.u32 = 0x1F;", ctx.temp(), ctx.temp());
-  ctx.println("\t{}.ca = ({}.s32 < 0) & ((({}.s32 >> {}.u32) << {}.u32) != {}.s32);", ctx.xer(),
-              ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(), ctx.temp(),
+  ctx.println("\tif ({}.u32 >= 32) {{", ctx.temp());
+  ctx.println("\t\t{}.ca = ({}.s32 < 0);", ctx.xer(), ctx.r(ctx.insn.operands[1]));
+  ctx.println("\t\t{}.s64 = {}.s32 >> 31;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]));
-  ctx.println("\t{}.s64 = {}.s32 >> {}.u32;", ctx.r(ctx.insn.operands[0]),
+  ctx.println("\t}} else {{");
+  ctx.println("\t\t{}.ca = ({}.s32 < 0) && ((uint32_t({}.s32 >> {}.u32) << {}.u32) != {}.u32);",
+              ctx.xer(), ctx.r(ctx.insn.operands[1]), ctx.r(ctx.insn.operands[1]), ctx.temp(),
+              ctx.temp(), ctx.r(ctx.insn.operands[1]));
+  ctx.println("\t\t{}.s64 = {}.s32 >> {}.u32;", ctx.r(ctx.insn.operands[0]),
               ctx.r(ctx.insn.operands[1]), ctx.temp());
+  ctx.println("\t}}");
   emitRecordFormCompare(ctx);
   return true;
 }

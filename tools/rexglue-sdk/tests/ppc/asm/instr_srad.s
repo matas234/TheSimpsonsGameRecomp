@@ -151,3 +151,29 @@ test_srad_7_constant:
   #_ REGISTER_OUT r4 0xFFFFFFFFFFFFFFFF
   #_ REGISTER_OUT r5 100
   #_ REGISTER_OUT r6 1
+
+test_srad_int64_min_63:
+  # INT64_MIN >> 63: no 1-bits shifted out of bits 0..62 -> CA = 0
+  #_ REGISTER_IN r4 0x8000000000000000
+  #_ REGISTER_IN r5 63
+  srad r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x00000000
+
+test_srad_int64_min_64:
+  # INT64_MIN >> 64: sign bit (1) shifted out -> CA = 1 (0x20000000)
+  #_ REGISTER_IN r4 0x8000000000000000
+  #_ REGISTER_IN r5 64
+  srad r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x20000000
+
+test_srad_int64_min_100:
+  #_ REGISTER_IN r4 0x8000000000000000
+  #_ REGISTER_IN r5 100
+  srad r3, r4, r5
+  blr
+  #_ REGISTER_OUT r3 0xFFFFFFFFFFFFFFFF
+  #_ REGISTER_OUT xer 0x20000000
