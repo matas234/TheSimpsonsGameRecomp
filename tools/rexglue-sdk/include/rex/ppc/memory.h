@@ -5,9 +5,26 @@
 
 #pragma once
 
+#include <rex/platform.h>
 #include <rex/types.h>
+#if !REX_PLATFORM_WIN32
+#include <unistd.h>
+#endif
 
 namespace rex::ppc {
+
+// Host offset for the 0xE0000000 physical 4 KiB view when the host OS
+// allocation granularity exceeds 4 KiB (Windows 64 KiB, Android 15+ 16 KiB,
+// Apple Silicon 16 KiB, 64 KiB ARM64 Linux). Matches Memory::MapViews and
+// PhysicalHeap::Initialize.
+inline u32 phys_e000_host_offset() noexcept {
+#if REX_PLATFORM_WIN32
+  return 0x1000u;
+#else
+  static const u32 offset = (::getpagesize() > 0x1000) ? 0x1000u : 0u;
+  return offset;
+#endif
+}
 
 // 1-byte aligned, aliasing-safe integer types for guest memory accesses.
 // Guest PowerPC loads/stores can target arbitrary byte offsets and may poll

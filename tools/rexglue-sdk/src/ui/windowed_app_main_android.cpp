@@ -14,16 +14,20 @@
 #include <unistd.h>
 
 extern "C" int SDL_main(int argc, char** argv) {
-  // Guest allocations and GPU write watches still require independently
-  // protected 4 KiB pages. Rounding them to a larger host page would change
-  // neighboring allocations and the physical E-heap alias.
+  // Guest allocations use 4 KiB pages; on 16 KiB / 64 KiB host kernels
+  // BaseHeap and PhysicalHeap align host protection/watch ranges to
+  // rex::memory::page_size() while preserving per-4 KiB guest metadata and
+  // the 0xE0000000 +0x1000 physical alias offset.
   const size_t host_page_size = rex::memory::page_size();
-  if (host_page_size != 4096) {
-    SDL_Log("This Android development build requires 4 KiB memory pages; "
-            "the device uses %zu-byte pages. Guest memory protection and "
-            "physical aliases are not supported on this page size yet.",
+  if (host_page_size < 4096 || (host_page_size & (host_page_size - 1)) != 0) {
+    SDL_Log("Unsupported Android host page size %zu (expected power-of-two >= 4096).",
             host_page_size);
     return EXIT_FAILURE;
+  }
+  if (host_page_size != 4096) {
+    SDL_Log("Android host page size is %zu bytes; running with host-page-aligned "
+            "4 KiB guest page emulation.",
+            host_page_size);
   }
   if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
     SDL_Log("Failed to initialize Android video: %s", SDL_GetError());

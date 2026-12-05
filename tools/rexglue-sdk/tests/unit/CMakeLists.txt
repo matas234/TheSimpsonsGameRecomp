@@ -17,6 +17,7 @@ add_executable(unit_tests
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/function_dispatcher_test.cpp
+    system/shutdown_and_page_size_test.cpp
     system/xex_verification_test.cpp
     graphics/dxbc_parity_test.cpp
     graphics/d3d11_occlusion_query_test.cpp

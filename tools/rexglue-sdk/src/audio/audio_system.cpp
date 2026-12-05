@@ -448,7 +448,9 @@ void AudioSystem::WorkerThreadMain() {
 
     if (!pumped) {
       SCOPE_profile_cpu_i("apu", "Sleep");
-      rex::thread::Sleep(std::chrono::milliseconds(500));
+      // Wait on shutdown_event_ rather than an uninterruptible Sleep so idle
+      // pause/shutdown wakes immediately.
+      rex::thread::Wait(shutdown_event_.get(), false, std::chrono::milliseconds(500));
     }
   }
   worker_running_ = false;
@@ -475,6 +477,7 @@ void AudioSystem::Shutdown() {
   }
 
   worker_running_ = false;
+  paused_ = false;
   shutdown_event_->Set();
   // A paused mixer may already be waiting here instead of on shutdown_event_.
   resume_event_->Set();

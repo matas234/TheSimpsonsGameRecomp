@@ -62,6 +62,11 @@ class GraphicsSystem : public system::IGraphicsSystem {
   X_STATUS SetupGuestGpu(runtime::FunctionDispatcher* function_dispatcher,
                          system::KernelState* kernel_state) override;
   bool has_presentation() const override { return presenter_ != nullptr; }
+  // Stops VSync and CommandProcessor worker threads and disables guest
+  // interrupt callbacks while guest threads are still alive, preventing
+  // shutdown deadlocks when TerminateTitle() subsequently stops guest threads.
+  // Safe to call before Shutdown(); Shutdown() calls this idempotently.
+  void StopGuestCallbacks();
   void Shutdown() override;
 
   // May be called from any thread any number of times, even during recovery
@@ -129,7 +134,8 @@ class GraphicsSystem : public system::IGraphicsSystem {
   uint32_t interrupt_callback_ = 0;
   uint32_t interrupt_callback_data_ = 0;
 
-  std::atomic<bool> vsync_worker_running_;
+  std::atomic<bool> interrupts_enabled_{true};
+  std::atomic<bool> vsync_worker_running_{false};
   system::object_ref<system::XHostThread> vsync_worker_thread_;
 
   RegisterFile register_file_;

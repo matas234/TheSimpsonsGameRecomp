@@ -707,15 +707,26 @@ bool CommandProcessor::Initialize() {
   return true;
 }
 
+void CommandProcessor::RequestStop() {
+  worker_running_.store(false, std::memory_order_release);
+  if (paused_) {
+    Resume();
+  }
+  if (write_ptr_index_event_) {
+    write_ptr_index_event_->Set();
+  }
+}
+
 void CommandProcessor::Shutdown() {
   native_gpu_calls::SetEnabled(false);
   native_records::SetEnabled(false);
   EndTracing();
 
-  worker_running_ = false;
-  write_ptr_index_event_->Set();
-  worker_thread_->Wait(0, 0, 0, nullptr);
-  worker_thread_.reset();
+  RequestStop();
+  if (worker_thread_) {
+    worker_thread_->Wait(0, 0, 0, nullptr);
+    worker_thread_.reset();
+  }
 }
 
 void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cache_root,
@@ -1343,7 +1354,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
                                        uint32_t(reader.read_offset() / sizeof(uint32_t)));
       NotifyRingProgress();
     }
-  } while (reader.read_count());
+  } while (worker_running_.load(std::memory_order_acquire) && reader.read_count());
 
   OnPrimaryBufferEnd();
 
@@ -1477,12 +1488,15 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_.load(std::memory_order_acquire)) {
+        break;
+      }
       // Return up a level if we encounter a bad packet.
       REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
     }
-  } while (reader.read_count());
+  } while (worker_running_.load(std::memory_order_acquire) && reader.read_count());
   --g_pm4_indirect_depth;
   if (census_replay && !--g_pm4_replay_depth) {
     g_pm4_census.replay_ticks +=
@@ -1498,11 +1512,14 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_.load(std::memory_order_acquire)) {
+        break;
+      }
       REXGPU_ERROR("**** ExecutePacket: Failed to execute packet.");
       assert_always();
       break;
     }
-  } while (reader.read_count());
+  } while (worker_running_.load(std::memory_order_acquire) && reader.read_count());
 }
 
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
@@ -2838,13 +2855,12 @@ bool CommandProcessor::WaitRegisterOrMemory(uint32_t wait_info, uint32_t poll_re
         }
         rex::thread::SyncMemory();
         ReturnFromWait();
-
-        if (!worker_running_) {
-          // Short-circuited exit.
-          return false;
-        }
       } else {
         rex::thread::MaybeYield();
+      }
+      if (!worker_running_.load(std::memory_order_acquire)) {
+        // Short-circuited exit for both sleep and fast-yield polling waits.
+        return false;
       }
     }
   } while (!matched);

@@ -235,19 +235,34 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
   }
 #endif
 
-  void* result = mmap(base_address, length, prot_initial, flags, -1, 0);
-  if (result != MAP_FAILED) {
-    return result;
+  const size_t host_page = page_size();
+  const uintptr_t addr_val = reinterpret_cast<uintptr_t>(base_address);
+  const bool unaligned_commit =
+      base_address != nullptr &&
+      (allocation_type == AllocationType::kCommit ||
+       allocation_type == AllocationType::kReserveCommit) &&
+      ((addr_val % host_page) != 0 || (length % host_page) != 0);
+
+  if (!unaligned_commit) {
+    void* result = mmap(base_address, length, prot_initial, flags, -1, 0);
+    if (result != MAP_FAILED) {
+      return result;
+    }
   }
-#if defined(MAP_FIXED_NOREPLACE) && REX_PLATFORM_LINUX
-  // Handle EEXIST: address already has a mapping (e.g., from prior Reserve)
-  // This is the "commit on existing reservation" path
-  if (errno == EEXIST && base_address &&
+#if REX_PLATFORM_LINUX
+  // Handle commit on an existing reservation (EEXIST, or sub-host-page commit
+  // on 16 KiB / 64 KiB page kernels where guest pages are 4 KiB).
+  if (base_address &&
+      (unaligned_commit || errno == EEXIST) &&
       (allocation_type == AllocationType::kCommit ||
        allocation_type == AllocationType::kReserveCommit)) {
+    const uintptr_t aligned_begin = addr_val & ~(host_page - 1);
+    const uintptr_t aligned_end = (addr_val + length + host_page - 1) & ~(host_page - 1);
+    void* aligned_ptr = reinterpret_cast<void*>(aligned_begin);
+    const size_t aligned_len = aligned_end - aligned_begin;
     // Verify the entire range is mapped before using mprotect
-    if (IsRangeFullyMapped(base_address, length)) {
-      if (mprotect(base_address, length, static_cast<int>(prot_requested)) == 0) {
+    if (IsRangeFullyMapped(aligned_ptr, aligned_len)) {
+      if (mprotect(aligned_ptr, aligned_len, static_cast<int>(prot_requested)) == 0) {
         return base_address;
       }
     }
