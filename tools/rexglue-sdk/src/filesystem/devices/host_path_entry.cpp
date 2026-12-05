@@ -9,6 +9,8 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
+
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
 
@@ -62,6 +64,34 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
     return X_STATUS_NO_SUCH_FILE;
   }
   *out_file = new HostPathFile(desired_access, this, std::move(file_handle));
+  return X_STATUS_SUCCESS;
+}
+
+X_STATUS HostPathEntry::OpenAtomicOverwrite(uint32_t desired_access, File** out_file) {
+  if (is_read_only() || (attributes_ & kFileAttributeDirectory)) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  static std::atomic<uint64_t> seq{0};
+  const uint64_t id = seq.fetch_add(1, std::memory_order_relaxed);
+  std::filesystem::path temp_path = host_path_;
+  temp_path += rex::to_path(".rextmp." + std::to_string(id));
+
+  FILE* empty = rex::filesystem::OpenFile(temp_path, "wb");
+  if (!empty) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  std::fclose(empty);
+
+  const uint32_t temp_access =
+      desired_access | FileAccess::kFileWriteData | FileAccess::kFileReadData;
+  auto file_handle = rex::filesystem::FileHandle::OpenExisting(temp_path, temp_access);
+  if (!file_handle) {
+    std::error_code ec;
+    std::filesystem::remove(temp_path, ec);
+    return X_STATUS_ACCESS_DENIED;
+  }
+  *out_file = new HostPathFile(desired_access, this, std::move(file_handle), std::move(temp_path),
+                               host_path_);
   return X_STATUS_SUCCESS;
 }
 

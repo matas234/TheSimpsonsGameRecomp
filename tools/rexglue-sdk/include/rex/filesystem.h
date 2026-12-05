@@ -68,6 +68,14 @@ int64_t Tell(FILE* file);
 // undefined.
 bool TruncateStdioFile(FILE* file, uint64_t length);
 
+// Atomically replaces target_path with temp_path (same filesystem/directory).
+bool AtomicReplaceFile(const std::filesystem::path& temp_path,
+                       const std::filesystem::path& target_path);
+
+// Writes a full buffer to target_path via a sibling temp file + flush + atomic rename
+// so an abrupt crash or power loss never leaves target_path truncated or zero-length.
+bool WriteFileAtomic(const std::filesystem::path& target_path, const void* data, size_t size);
+
 struct FileAccess {
   // Implies kFileReadData.
   static const uint32_t kGenericRead = 0x80000000;
