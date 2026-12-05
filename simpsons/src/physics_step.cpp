@@ -45,6 +45,7 @@
 // can take damage. The same hazard sending twice as often at 60 fps as at 30
 // would show a rate tied to the physics steps.
 
+#include "console_mode.h"
 #include "image_patch.h"
 #include "guest_memory.h"
 #include "modkit_game.h"
@@ -341,6 +342,9 @@ void HavokStep(PPCContext& ctx, uint8_t* base) {
       ctx.f1.f64 = double(frame_dt);
       clock_frame = true;
     }
+  }
+  if (simpsons::ShouldApplyHalfStepLimit(g_mode == Mode::kOriginal,
+                                         simpsons::ConsoleAccurateMode())) {
     SetHalfStepLimit(base, FractionalVblanks());
   }
   if (!REXCVAR_GET(physics_log)) {
@@ -356,6 +360,10 @@ void HavokStep(PPCContext& ctx, uint8_t* base) {
 }
 
 REX_FUNC(sub_82AA2070) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82AA2070(ctx, base);
+    return;
+  }
   modkit_game::PhysicsStepped();
   g_havok_world.store(ctx.r3.u32, std::memory_order_relaxed);
   native_ragdoll::BeforeWorldStep(ctx, base, ctx.r3.u32);
@@ -375,7 +383,7 @@ REX_FUNC(sub_82AA2070) {
 }
 
 REX_FUNC(sub_829ED8D8) {
-  if (!REXCVAR_GET(physics_log)) {
+  if (simpsons::ConsoleAccurateMode() || !REXCVAR_GET(physics_log)) {
     __imp__sub_829ED8D8(ctx, base);
     return;
   }
@@ -383,7 +391,7 @@ REX_FUNC(sub_829ED8D8) {
 }
 
 REX_FUNC(sub_8299EAB8) {
-  if (!REXCVAR_GET(physics_log)) {
+  if (simpsons::ConsoleAccurateMode() || !REXCVAR_GET(physics_log)) {
     __imp__sub_8299EAB8(ctx, base);
     return;
   }
@@ -391,6 +399,10 @@ REX_FUNC(sub_8299EAB8) {
 }
 
 REX_FUNC(sub_8268FAA8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8268FAA8(ctx, base);
+    return;
+  }
   if (t_hazard != Hazard::kNone && ctx.r5.u32 == t_hazard_message) {
     const uint32_t damage = LoadGuestU32(base, ctx.r5.u32 + 44);
     if (t_hazard == Hazard::kTouch) {

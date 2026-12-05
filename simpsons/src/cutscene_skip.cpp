@@ -3,6 +3,7 @@
 // The decoder's pause, resume and stop sequence still owns movie playback.
 
 #include "cutscene_skip.h"
+#include "console_mode.h"
 
 #include "game_canvas.h"
 #include "game_thread.h"
@@ -425,6 +426,10 @@ void TickCutsceneSkip(PPCContext& ctx, uint8_t* base) {
 }
 
 REX_FUNC(sub_826B8B70) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826B8B70(ctx, base);
+    return;
+  }
   const uint32_t movie = ctx.r3.u32;
   const uint32_t descriptor = ctx.r4.u32;
   const bool quick_boot =
@@ -467,6 +472,10 @@ REX_FUNC(sub_826B8B70) {
 }
 
 REX_FUNC(sub_826B8AD8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826B8AD8(ctx, base);
+    return;
+  }
   if (ctx.r3.u32 == g_movie) {
     SetPhase(Phase::kHidden);
     g_ready = false;
@@ -478,6 +487,10 @@ REX_FUNC(sub_826B8AD8) {
 }
 
 REX_FUNC(sub_828A8968) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_828A8968(ctx, base);
+    return;
+  }
   if (Enabled() && ctx.r4.u32) {
     const auto type = LoadGuestU32(base, ctx.r4.u32);
     if (type == LoadGuestU32(base, kInputTick) || type == LoadGuestU32(base, kInputChanged)) {
@@ -489,7 +502,7 @@ REX_FUNC(sub_828A8968) {
 }
 
 REX_FUNC(sub_8239A7A0) {
-  if (Enabled())
+  if (!simpsons::ConsoleAccurateMode() && Enabled())
     return;
   __imp__sub_8239A7A0(ctx, base);
 }

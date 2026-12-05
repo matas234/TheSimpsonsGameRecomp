@@ -16,6 +16,7 @@
 // held back and shown once it is, checked every simulation tick; one whose
 // text never appears still shows after a few seconds, empty as before.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <chrono>
@@ -77,6 +78,10 @@ void ShowNow(PPCContext& ctx, uint8_t* base, const PendingHint& hint) {
 }  // namespace
 
 REX_FUNC(sub_828B3E30) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_828B3E30(ctx, base);
+    return;
+  }
   if (TextLoaded(ctx, base, ctx.r4.u32)) {
     g_pending.active = false;  // a later hint replaces one still waiting
     __imp__sub_828B3E30(ctx, base);

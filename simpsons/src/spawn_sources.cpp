@@ -1,4 +1,5 @@
 #include "spawn_sources.h"
+#include "console_mode.h"
 
 #include "game_thread.h"
 #include "guest_memory.h"
@@ -768,10 +769,18 @@ void Retiring(PPCContext& ctx, uint8_t* base, Function original) {
 }  // namespace spawn_sources
 
 REX_FUNC(sub_826C76B8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826C76B8(ctx, base);
+    return;
+  }
   spawn_sources::Queued(ctx, base);
   __imp__sub_826C76B8(ctx, base);
 }
 REX_FUNC(sub_826A1818) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826A1818(ctx, base);
+    return;
+  }
   if (spawn_sources::Hold(ctx, base)) {
     ctx.r3.u64 = 0;
     return;
@@ -779,8 +788,16 @@ REX_FUNC(sub_826A1818) {
   __imp__sub_826A1818(ctx, base);
 }
 REX_FUNC(sub_826C8358) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826C8358(ctx, base);
+    return;
+  }
   spawn_sources::Retiring(ctx, base, __imp__sub_826C8358);
 }
 REX_FUNC(sub_826C97C0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826C97C0(ctx, base);
+    return;
+  }
   spawn_sources::Retiring(ctx, base, __imp__sub_826C97C0);
 }

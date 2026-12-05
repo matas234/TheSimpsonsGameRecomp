@@ -9,6 +9,7 @@
 // slot, answer the load question and Continue. Exact snapshots go in after
 // the level starts, while paused; the original pause menu then closes.
 
+#include "console_mode.h"
 #include "game_ui.h"
 
 #include "game_canvas.h"
@@ -60,7 +61,7 @@ using simpsons::LoadGuestU32;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
-constexpr uint32_t kFrontendState = 0x82D08C98;  // 9 while a level runs
+constexpr uint32_t kFrontendState = 0x82D08C98;  // 7 or 9 while a level runs
 constexpr uint32_t kFrontEndInput = 0x8239F330;
 constexpr uint32_t kPopupInput = 0x823A7FC0;
 constexpr size_t kNameLength = 40;
@@ -403,7 +404,7 @@ void Work(PPCContext& ctx, uint8_t* base) {
       }
       return;
     case Stage::kMainMenu:
-      if (state == 9) {
+      if (state == 9 || (d.flow != Flow::kNewGame && LevelRunning(state))) {
         Next(Stage::kLevel, 180s);
         return;
       }
@@ -437,14 +438,15 @@ void Work(PPCContext& ctx, uint8_t* base) {
       Next(Stage::kLevel, 180s, 1s);
       return;
     case Stage::kLevel:
-      if (state != 9) {
-        if (d.flow == Flow::kNewGame && state != 6 && state != 7 && state != 8) {
+      if (page.input == kPopupInput) {
+        PressForGame(kPadA);
+        d.wait_until = now + 600ms;
+        return;
+      }
+      if (!LevelRunning(state)) {
+        if (d.flow == Flow::kNewGame && state != 6 && state != 8) {
           Finish(true, {});
           return;
-        }
-        if (page.input == kPopupInput) {
-          PressForGame(kPadA);
-          d.wait_until = now + 600ms;
         }
         return;
       }
@@ -2111,7 +2113,7 @@ void TickSaves(PPCContext& ctx, uint8_t* base) {
   else if (g_ui.save_now) {
     g_ui.save_now = false;
     save_asked = {};
-    if (LoadGuestU32(base, kFrontendState) != 9) {
+    if (!LevelRunning(LoadGuestU32(base, kFrontendState))) {
       snapshot::Release();
       Notify("Can't save here");
     } else if (saves::Busy()) {
@@ -2145,7 +2147,7 @@ void TickSaves(PPCContext& ctx, uint8_t* base) {
   if (g_drive.flow != Flow::kNone || !REXCVAR_GET(saves_screen))
     return;
   // Use the native Saved Games menu as soon as its page is ready.
-  if (LoadGuestU32(base, kFrontendState) == 9)
+  if (LevelRunning(LoadGuestU32(base, kFrontendState)))
     return;
   const GamePage page = ReadPage(ctx, base);
   if (!page.slots) {
@@ -2170,6 +2172,10 @@ void TickSaves(PPCContext& ctx, uint8_t* base) {
 
 // Front-end controller and native pointer events share this handler.
 REX_FUNC(sub_8239F330) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8239F330(ctx, base);
+    return;
+  }
   if (game_ui::SavesMenuEvent(ctx, base, ctx.r3.u32, int(ctx.r5.u32)))
     return;
   __imp__sub_8239F330(ctx, base);

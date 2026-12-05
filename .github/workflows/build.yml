@@ -88,6 +88,10 @@ jobs:
             -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include \
             tools/bench/crt_native_check.cpp -o "$RUNNER_TEMP/crt_native_check"
           "$RUNNER_TEMP/crt_native_check"
+          clang++-20 -std=c++23 -O2 -Wall -Wextra \
+            -Isimpsons/src tools/bench/gameplay_timing_check.cpp \
+            -o "$RUNNER_TEMP/gameplay_timing_check"
+          "$RUNNER_TEMP/gameplay_timing_check"
       - name: Check high-FPS camera input through the generated handlers
         run: |
           python3 tools/bench/camera_input_check.py --cxx clang++-20 \
@@ -162,3 +166,7 @@ jobs:
             -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include `
             tools/bench/crt_native_check.cpp -o "$env:RUNNER_TEMP\crt_native_check.exe"
           & "$env:RUNNER_TEMP\crt_native_check.exe"
+          clang++ -std=c++23 -O2 -Wall -Wextra `
+            -Isimpsons/src tools/bench/gameplay_timing_check.cpp `
+            -o "$env:RUNNER_TEMP\gameplay_timing_check.exe"
+          & "$env:RUNNER_TEMP\gameplay_timing_check.exe"

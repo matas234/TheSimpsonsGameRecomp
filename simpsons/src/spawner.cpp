@@ -19,6 +19,7 @@
 // their kind at +528 ("_pipe").
 
 #include "spawner.h"
+#include "console_mode.h"
 #include "modkit_game.h"
 #include "host_memory.h"
 #include "assets.h"
@@ -1809,6 +1810,10 @@ void TickSpooner(PPCContext& ctx, uint8_t* base) {
 }  // namespace spawner
 
 REX_FUNC(sub_82703CA8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82703CA8(ctx, base);
+    return;
+  }
   const uint32_t hash = ctx.r3.u32;
   const uint32_t data = ctx.r4.u32;
   const PPCContext saved = ctx;
@@ -1844,6 +1849,10 @@ REX_FUNC(sub_82703CA8) {
 }
 
 REX_FUNC(sub_8269BC10) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8269BC10(ctx, base);
+    return;
+  }
   spawner::Forget(ctx.r3.u32);
   __imp__sub_8269BC10(ctx, base);
 }

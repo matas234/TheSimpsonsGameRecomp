@@ -2,6 +2,7 @@
 // keeps prompts in the same frame, viewport and effects as the original UI.
 
 #include "game_prompts.h"
+#include "console_mode.h"
 #include "game_ui.h"
 #include "cutscene_skip.h"
 #include "host_memory.h"
@@ -596,6 +597,10 @@ REX_FUNC(sub_826BEEE0) {
 }
 
 REX_FUNC(sub_827FA580) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_827FA580(ctx, base);
+    return;
+  }
   const auto text_block = ctx.r3.u32;
   auto replacement = game_ui::SavesTextForText(base, text_block);
   if (game_ui::DrawNativeSavesWidget(ctx, base, text_block))

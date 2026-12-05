@@ -3,6 +3,7 @@
 // limit when the mode is attached to Springfield, keeping the original join
 // and leave paths and each episode's own player limit.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <cstring>
@@ -25,7 +26,7 @@ REX_FUNC(sub_828A6900) {
   using simpsons::LoadGuestU32;
   using simpsons::StoreGuestU32;
 
-  if (REXCVAR_GET(freeroam_coop) && ctx.r3.u32 && ctx.r4.u32) {
+  if (!simpsons::ConsoleAccurateMode() && REXCVAR_GET(freeroam_coop) && ctx.r3.u32 && ctx.r4.u32) {
     const auto episode = LoadGuestU32(base, ctx.r3.u32 + 4);
     const auto mode = LoadGuestU32(base, ctx.r4.u32 + 4);
     if (episode && mode && LoadGuestU32(base, episode + 8) == 5 &&

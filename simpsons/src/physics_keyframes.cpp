@@ -4,6 +4,7 @@
 // that correction by the simulation step while retaining the original pose,
 // centre of mass, rotation and activation handling.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <cmath>
@@ -17,6 +18,10 @@ REX_EXTERN(sub_82A93FE0);
 REX_EXTERN(__imp__sub_82A93FE0);
 
 REX_FUNC(sub_82A93FE0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82A93FE0(ctx, base);
+    return;
+  }
   const double inverse = ctx.f1.f64;
   const float step = HavokKeyframeStep(simpsons::LoadGuestU32(base, ctx.r6.u32 + 8));
   if (inverse > 0.0 && std::isfinite(inverse) && step > 0.0f && std::isfinite(step)) {
