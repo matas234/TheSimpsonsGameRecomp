@@ -259,10 +259,18 @@ if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
             COMPILE_OPTIONS "-include;${direct_dir}/${header}"
             OBJECT_DEPENDS "${direct_dir}/${header}")
     endforeach()
-    set(direct_scan "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/../modkit")
+    set(direct_scan
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/include")
     file(GLOB_RECURSE direct_scanned CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/*" "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.c*"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.h*")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.c*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.h*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src/*.c*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src/*.h*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/include/*.h*")
     set(direct_args)
     foreach(dir ${direct_scan})
         list(APPEND direct_args --scan "${dir}")

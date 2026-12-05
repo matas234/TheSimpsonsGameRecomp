@@ -68,9 +68,21 @@ jobs:
       - name: Run T1 PPC instruction tests (-O3, -O0, UBSan) and T3/PPC unit tests
         run: |
           tools/rexglue-sdk/out/linux-amd64/unit_tests "[ppc]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[dispatcher]"
           tools/rexglue-sdk/out/linux-amd64/ppc_tests
           tools/rexglue-sdk/out/linux-amd64/ppc_tests_O0
           tools/rexglue-sdk/out/linux-amd64/ppc_tests_ubsan
+      - name: Check guest setjmp/longjmp unwind and native CRT hooks
+        run: |
+          clang++-20 -std=c++23 -O2 -Wall -Wextra -pthread \
+            tools/bench/jump_context_check.cpp -o "$RUNNER_TEMP/jump_context_check"
+          "$RUNNER_TEMP/jump_context_check"
+          clang++-20 -std=c++23 -O2 -Wall -Wextra -DSPDLOG_FMT_EXTERNAL \
+            -Isimpsons/src -Itools/rexglue-sdk/include \
+            -Itools/rexglue-sdk/thirdparty/simde -Itools/rexglue-sdk/thirdparty/simde/simde \
+            -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include \
+            tools/bench/crt_native_check.cpp -o "$RUNNER_TEMP/crt_native_check"
+          "$RUNNER_TEMP/crt_native_check"
       - name: Check high-FPS camera input through the generated handlers
         run: |
           python3 tools/bench/camera_input_check.py --cxx clang++-20 \
@@ -124,6 +136,19 @@ jobs:
         shell: pwsh
         run: |
           tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[ppc]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[dispatcher]"
           tools/rexglue-sdk/out/win-amd64/ppc_tests.exe
           tools/rexglue-sdk/out/win-amd64/ppc_tests_O0.exe
           tools/rexglue-sdk/out/win-amd64/ppc_tests_ubsan.exe
+      - name: Check guest setjmp/longjmp unwind and native CRT hooks
+        shell: pwsh
+        run: |
+          clang++ -std=c++23 -O2 -Wall -Wextra `
+            tools/bench/jump_context_check.cpp -o "$env:RUNNER_TEMP\jump_context_check.exe"
+          & "$env:RUNNER_TEMP\jump_context_check.exe"
+          clang++ -std=c++23 -O2 -Wall -Wextra -DREX_PLATFORM_WIN32=1 -DSPDLOG_FMT_EXTERNAL `
+            -Isimpsons/src -Itools/rexglue-sdk/include `
+            -Itools/rexglue-sdk/thirdparty/simde -Itools/rexglue-sdk/thirdparty/simde/simde `
+            -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include `
+            tools/bench/crt_native_check.cpp -o "$env:RUNNER_TEMP\crt_native_check.exe"
+          & "$env:RUNNER_TEMP\crt_native_check.exe"
