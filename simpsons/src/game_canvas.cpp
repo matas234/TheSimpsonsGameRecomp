@@ -24,6 +24,7 @@
 
 #include "game_canvas.h"
 
+#include "canvas_text.h"
 #include "game_thread.h"
 #include "guest_memory.h"
 
@@ -73,32 +74,11 @@ bool Usable(const uint8_t* base, uint32_t font) {
          U16(base, white + 2) > 1 && U16(base, white + 4) > 1 && LoadGuestU32(base, font + 24) > 4;
 }
 
-// The game's fonts have a glyph per byte, Latin-1's: UTF-8 text is turned
-// into that, with "?" for what Latin-1 lacks.
+// The game's fonts have a glyph per byte (Latin-1): delegate to canvas_text.h
+// so common Unicode typography and Latin Extended-A characters transliterate
+// cleanly instead of turning into '?'.
 std::string Latin1(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (size_t i = 0; i < text.size(); ++i) {
-    const uint8_t b = uint8_t(text[i]);
-    if (b < 0x80) {
-      out += char(b);
-      continue;
-    }
-    const size_t extra = (b & 0xE0) == 0xC0   ? 1
-                         : (b & 0xF0) == 0xE0 ? 2
-                         : (b & 0xF8) == 0xF0 ? 3
-                                              : 0;
-    if (!extra)
-      continue;  // not the start of a character
-    uint32_t code = b & (0x3F >> extra);
-    size_t j = 1;
-    for (; j <= extra && i + j < text.size() && (uint8_t(text[i + j]) & 0xC0) == 0x80; ++j)
-      code = code << 6 | (uint8_t(text[i + j]) & 0x3F);
-    i += j - 1;
-    if (j > extra)  // whole, not cut off
-      out += code < 0x100 ? char(code) : '?';
-  }
-  return out;
+  return Utf8ToLatin1(text);
 }
 
 struct WidgetState {

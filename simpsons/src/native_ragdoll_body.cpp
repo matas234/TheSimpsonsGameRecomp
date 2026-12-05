@@ -1,7 +1,9 @@
 #include "native_ragdoll_body.h"
 
+#include "console_mode.h"
 #include "game_thread.h"
 #include "guest_memory.h"
+#include "native_ragdoll_filter.h"
 #include "native_ragdoll_joint.h"
 #include "spawner.h"
 
@@ -10,7 +12,24 @@
 #include <cstring>
 #include <limits>
 
+#include <rex/ppc.h>
 #include <rex/ppc/context.h>
+
+REX_EXTERN(__imp__sub_82A00280);
+REX_EXTERN(sub_82A00280);
+
+// Defense-in-depth null guard for sub_82A00280(interactable, actor).
+// sub_829FB058 iterates overlapping Havok bodies in a character's Interactable
+// Sensor phantom, looks up Havok property 8192 (owning entity), and passes
+// r31 = 0 into sub_82A00280 when a body has no entity or no Interactable
+// component; sub_82A00280 immediately reads *(r3 + 20) without a null check.
+REX_FUNC(sub_82A00280) {
+  if (!simpsons::ConsoleAccurateMode() && ctx.r3.u32 == 0) {
+    ctx.r3.u64 = 0;
+    return;
+  }
+  __imp__sub_82A00280(ctx, base);
+}
 
 namespace native_ragdoll {
 namespace {
@@ -33,9 +52,10 @@ bool FilterValid(const uint8_t* base, uint32_t token) {
   if (!at || !spawner::Readable(at, kFilterBytes))
     return false;
   const auto bits = simpsons::LoadGuestU32(base, at);
-  return (bits & 0xF000FFFFu) == 992 && (bits & 0x0FFF0000u) &&
-         simpsons::LoadGuestU32(base, at + 4) == UINT32_MAX &&
-         simpsons::LoadGuestU32(base, at + 8) == UINT32_MAX &&
+  return (bits & 0xF000FFFFu) == (kRagdollSubsystemBits | kRagdollCollisionLayer) &&
+         (bits & 0x0FFF0000u) &&
+         simpsons::LoadGuestU32(base, at + 4) == kRagdollCollisionLayerMask &&
+         simpsons::LoadGuestU32(base, at + 8) == kRagdollCollisionSubMask &&
          simpsons::LoadGuestU32(base, at + 12) == 0 && simpsons::LoadGuestU32(base, at + 16) == 0;
 }
 
@@ -153,7 +173,9 @@ std::optional<ActorCollisionFilter> CreateActorCollisionFilter(PPCContext& ctx, 
   if (!storage)
     return {};
   uint32_t token = 0;
-  if (!CallGuest(ctx, base, kFilterConstruct, {storage, 0, group, UINT32_MAX, UINT32_MAX, 0, 0}) ||
+  if (!CallGuest(ctx, base, kFilterConstruct,
+                 {storage, kRagdollCollisionLayer, group, kRagdollCollisionLayerMask,
+                  kRagdollCollisionSubMask, 0, 0}) ||
       !CallGuest(ctx, base, kFilterEncode, {storage}, &token) || !FilterValid(base, token) ||
       spawner::Address(actor) != entity) {
     Free(ctx, base, router, storage, kFilterBytes, 21);

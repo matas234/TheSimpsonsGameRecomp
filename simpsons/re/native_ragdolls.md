@@ -360,6 +360,23 @@ Next: find which filter function the world uses and how the character code
 treats a body that belongs to no game object. The debug-menu test above uses the
 same rig and filter.
 
+**Root cause & fix (2026-12):** Disassembly of `sub_827A4C48`, `sub_827A4D50`,
+`sub_829FA840`, `sub_829FB058`, and `sub_82A00280` revealed both halves of the
+bug:
+1. `sub_827A4C48` unconditionally ORs bit 0 (`ori r3, r11, 1`) into every
+   filter's layer mask, making **layer 0 a wildcard layer** that matches every
+   sensor phantom in the world. The AI partner's Interactable Sensor phantom
+   (`sub_829FA840`) sets `layer = 26, layerMask = 1 << 25`. Because
+   `CreateActorCollisionFilter` previously passed `layer = 0, mask1 = UINT32_MAX`,
+   all 13 ragdoll capsules matched the partner's sensor phantom.
+2. In `sub_829FB058`, `sub_829FAB30(body)` looks up Havok property `8192`
+   (owning game entity) and returns `0` for unowned ragdoll bodies; `sub_829FB058`
+   sets `r31 = 0` and calls `sub_82A00280(NULL, partner)` without a null check,
+   which immediately dereferences `*(NULL + 20)` (`0x00000014`).
+`native_ragdoll_body.cpp` now assigns ragdoll bodies to layer 4 (character/dynamic
+layer) with interactable/sensor bits 25 and 26 cleared (`native_ragdoll_filter.h`),
+and guards `sub_82A00280` against a null `r3` when not in `original_console_mode`.
+
 Other findings from the attempt:
 - The game's own reaction to a 5-point scripted hit (type 13) moves the root
   1.10–1.25 m. With the rig it moves 1.15–1.30 m, with no further drift or
