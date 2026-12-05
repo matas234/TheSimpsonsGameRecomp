@@ -25,10 +25,10 @@ import re
 import sys
 from pathlib import Path
 
-NAME = r'(?:sub_[0-9A-F]{8}|__(?:save|rest)(?:gpr|fpr|vmx)(?:lr)?_\d+)'
+NAME = r'(?:sub_[0-9A-Fa-f]{8}|__(?:save|rest)(?:gpr|fpr|vmx)(?:lr)?_\d+)'
 TOKEN = re.compile(r'\b' + NAME + r'\b')
 DEFINE = re.compile(r'^DEFINE_REX_FUNC\((\w+)\)', re.M)
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 SCAN_SUFFIXES = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.inl', '.inc', '.ipp',
                  '.m', '.mm'}
 
@@ -96,7 +96,10 @@ def main():
                         text = (Path(dirpath) / filename).read_text(errors='replace')
                     except OSError:
                         continue
-                    named.update(TOKEN.findall(text))
+                    for tok in TOKEN.findall(text):
+                        named.add(tok)
+                        if tok.startswith('sub_'):
+                            named.add('sub_' + tok[4:].upper())
 
     defined = set()
     for _, entry in units:
