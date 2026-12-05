@@ -800,6 +800,7 @@ class D3D12CommandProcessor : public CommandProcessor {
       edram_bindless_views_ = {};
   uint32_t deferred_memory_views_written_ = 0;
   D3D12SharedMemory::NativeResolveHandle native_memexport_buffer_;
+  bool frame_used_async_placeholder_pipeline_ = false;
 };
 
 }  // namespace rex::graphics::d3d12
