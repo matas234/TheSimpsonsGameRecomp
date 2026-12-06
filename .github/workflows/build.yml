@@ -65,8 +65,11 @@ jobs:
             -DSDL_DBUS=ON \
             -DREXGLUE_ENABLE_LTO=ON \
             "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
-          cmake --build --preset linux-amd64-relwithdebinfo \
-            --target simpsons modkit_streams unit_tests ppc_tests ppc_tests_O0 ppc_tests_ubsan
+          targets="rexglue modkit_streams unit_tests ppc_tests ppc_tests_O0 ppc_tests_ubsan"
+          if [ -f generated/default/sources.cmake ]; then
+            targets="simpsons $targets"
+          fi
+          cmake --build --preset linux-amd64-relwithdebinfo --target $targets
       - name: Run T0 static & compiler-flag accuracy gates
         run: |
           python3 tools/bench/recomp_gates.py \
@@ -104,16 +107,28 @@ jobs:
           "$RUNNER_TEMP/ragdoll_and_ui_check"
       - name: Check high-FPS camera input through the generated handlers
         run: |
-          python3 tools/bench/camera_input_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/camera-input-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/camera_input_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/camera-input-check"
+          else
+            echo "Skipping camera_input_check (requires local simpsons/generated/default from default.xex)"
+          fi
       - name: Check keyframed collision bodies at high FPS
         run: |
-          python3 tools/bench/physics_keyframes_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/physics-keyframes-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/physics_keyframes_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/physics-keyframes-check"
+          else
+            echo "Skipping physics_keyframes_check (requires local simpsons/generated/default from default.xex)"
+          fi
       - name: Check animation catalogs against the original native lookup
         run: |
-          python3 tools/bench/animation_catalog_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/animation-catalog-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/animation_catalog_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/animation-catalog-check"
+          else
+            echo "Skipping animation_catalog_check (requires local simpsons/generated/default from default.xex)"
+          fi
 
   windows:
     name: Windows (x86_64)
@@ -148,8 +163,11 @@ jobs:
             -DREXGLUE_USE_D3D11=ON `
             -DREXGLUE_ENABLE_LTO=ON `
             "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
-          cmake --build --preset win-amd64-relwithdebinfo `
-            --target simpsons modkit_streams unit_tests ppc_tests ppc_tests_O0 ppc_tests_ubsan
+          $targets = @("rexglue", "modkit_streams", "unit_tests", "ppc_tests", "ppc_tests_O0", "ppc_tests_ubsan")
+          if (Test-Path generated/default/sources.cmake) {
+            $targets = @("simpsons") + $targets
+          }
+          cmake --build --preset win-amd64-relwithdebinfo --target @targets
       - name: Run T0 static & compiler-flag accuracy gates
         shell: pwsh
         run: |

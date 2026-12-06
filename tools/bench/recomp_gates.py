@@ -34,6 +34,7 @@ REQUIRED_RECOMP_FLAGS = (
 )
 
 RECOMP_TU_RE = re.compile(r"simpsons_recomp\.\d+\.cpp$")
+PPC_TEST_RE = re.compile(r"ppc_test_functions\.cpp$")
 HAND_PATCH_RE = re.compile(r"HandPatch|HAND PATCH")
 DECL_SUB_RE = re.compile(r"DECLARE_REX_FUNC\(\s*sub_([0-9A-Fa-f]{8})\s*\)")
 MAP_SUB_RE = re.compile(r"\{\s*0x([0-9A-Fa-f]{8})\s*,\s*sub_[0-9A-Fa-f]{8}\s*\}")
@@ -48,8 +49,30 @@ HARDCODED_PATH_EXCLUDES = (
 HARDCODED_PATH_EXT_EXCLUDES = (".md", ".json", ".so", ".dll", ".exe", ".png", ".bin")
 
 
-def measure_ratchets(repo: pathlib.Path) -> dict[str, int]:
+def has_generated_code(repo: pathlib.Path) -> bool:
+    return (repo / "simpsons" / "generated" / "default" / "simpsons_init.cpp").is_file()
+
+
+def measure_ratchets(repo: pathlib.Path) -> dict[str, int | None]:
     gen_dir = repo / "simpsons" / "generated" / "default"
+    compat_dir = repo / "simpsons" / "compat_win"
+    compat_win_files = (
+        sum(1 for p in compat_dir.rglob("*") if p.is_file())
+        if compat_dir.exists()
+        else 0
+    )
+    hardcoded_author_paths = count_hardcoded_paths(repo)
+
+    if not has_generated_code(repo):
+        return {
+            "rex_fatal_live": None,
+            "hand_patch_occurrences": None,
+            "compat_win_files": compat_win_files,
+            "hardcoded_author_paths": hardcoded_author_paths,
+            "init_cpp_missing_from_toml": None,
+            "toml_missing_from_init_cpp": None,
+        }
+
     gen_files = sorted(gen_dir.glob("*.cpp")) + sorted(gen_dir.glob("*.h"))
 
     rex_fatal_live = 0
@@ -68,15 +91,6 @@ def measure_ratchets(repo: pathlib.Path) -> dict[str, int]:
                 code = stripped.split("//", 1)[0]
                 if "REX_FATAL" in code:
                     rex_fatal_live += 1
-
-    compat_dir = repo / "simpsons" / "compat_win"
-    compat_win_files = (
-        sum(1 for p in compat_dir.rglob("*") if p.is_file())
-        if compat_dir.exists()
-        else 0
-    )
-
-    hardcoded_author_paths = count_hardcoded_paths(repo)
 
     init_cpp_text = (gen_dir / "simpsons_init.cpp").read_text(
         encoding="utf-8", errors="replace"
@@ -159,22 +173,33 @@ def check_compile_flags(
     if not cc_path.is_file():
         return [f"Missing {cc_path} (configure with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON)"]
 
-    if expected_min_tus is None:
-        if repo is not None:
-            gen_dir = repo / "simpsons" / "generated" / "default"
-            expected_min_tus = sum(1 for _ in gen_dir.glob("simpsons_recomp.*.cpp"))
-        else:
-            expected_min_tus = 80
-    expected_min_tus = max(1, expected_min_tus)
-
     entries = json.loads(cc_path.read_text(encoding="utf-8"))
-    recomp_entries = [
-        e for e in entries if RECOMP_TU_RE.search(e.get("file", "").replace("\\", "/"))
-    ]
+    generated_present = repo is None or has_generated_code(repo)
+
+    if generated_present:
+        if expected_min_tus is None:
+            if repo is not None:
+                gen_dir = repo / "simpsons" / "generated" / "default"
+                expected_min_tus = sum(1 for _ in gen_dir.glob("simpsons_recomp.*.cpp"))
+            else:
+                expected_min_tus = 80
+        expected_min_tus = max(1, expected_min_tus)
+        recomp_entries = [
+            e for e in entries if RECOMP_TU_RE.search(e.get("file", "").replace("\\", "/"))
+        ]
+        target_label = "simpsons_recomp.*.cpp"
+    else:
+        # Clean checkout without simpsons/generated/default/ (no default.xex):
+        # verify the shared rexglue_apply_recomp_compile_flags helper via ppc_tests*.
+        expected_min_tus = 1
+        recomp_entries = [
+            e for e in entries if PPC_TEST_RE.search(e.get("file", "").replace("\\", "/"))
+        ]
+        target_label = "ppc_test_functions.cpp"
 
     if len(recomp_entries) < expected_min_tus:
         errors.append(
-            f"{cc_path} has only {len(recomp_entries)} simpsons_recomp.*.cpp entries "
+            f"{cc_path} has only {len(recomp_entries)} {target_label} entries "
             f"(expected >= {expected_min_tus}); ensure CMAKE_EXPORT_COMPILE_COMMANDS=ON "
             f"at the top-level CMakeLists.txt"
         )
@@ -375,6 +400,11 @@ def main() -> int:
         help="Override path to rexglue executable (for --check-repro)",
     )
     parser.add_argument(
+        "--require-generated",
+        action="store_true",
+        help="Fail if simpsons/generated/default/ has not been generated yet",
+    )
+    parser.add_argument(
         "--print-metrics",
         action="store_true",
         help="Print current measured ratchet metrics as JSON",
@@ -392,8 +422,15 @@ def main() -> int:
     failures: list[str] = []
     improvements: list[str] = []
 
+    if args.require_generated and not has_generated_code(repo):
+        failures.append(
+            "simpsons/generated/default/simpsons_init.cpp not found (--require-generated set)"
+        )
+
     for key, limit in ratchets.items():
         actual = measured[key]
+        if actual is None:
+            continue
         if actual > limit:
             failures.append(f"Ratchet regression: {key} = {actual} > baseline {limit}")
         elif actual < limit:
@@ -412,6 +449,9 @@ def main() -> int:
     print("T0 Accuracy Gates:")
     for key, actual in measured.items():
         limit = ratchets[key]
+        if actual is None:
+            print(f"  [SKIP] {key}: generated/default/ absent (requires local rexglue codegen)")
+            continue
         status = "FAIL" if actual > limit else "OK"
         print(f"  [{status}] {key}: {actual} (limit <= {limit})")
     if args.build is not None:

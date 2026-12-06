@@ -207,13 +207,18 @@ foreach(source ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES})
     endif()
 endforeach()
 set(recomp_compiled_units ${recomp_units})
+if(NOT recomp_units)
+    message(STATUS
+        "simpsons: generated/default/ not present (gitignored; generated from extracted/default.xex). "
+        "SDK/test/modkit targets are ready; run '--target simpsons_codegen' then reconfigure to build 'simpsons'.")
+endif()
 
 # Calls between recompiled functions go straight to their implementations
 # unless handwritten code may replace the function, so the compiler can inline
 # them (direct_calls.py). Without this every guest call is a real call through
 # a weak alias.
 option(SIMPSONS_DIRECT_GUEST_CALLS "Let the compiler inline calls between recompiled functions" ON)
-if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
+if(SIMPSONS_DIRECT_GUEST_CALLS AND recomp_units AND Python3_Interpreter_FOUND
    AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
     set(direct_dir "${CMAKE_CURRENT_BINARY_DIR}/direct_calls")
     set(direct_units ${recomp_units})
