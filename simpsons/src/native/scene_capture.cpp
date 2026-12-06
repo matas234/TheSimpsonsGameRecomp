@@ -88,6 +88,7 @@ struct LastSkinPalette {
 struct ActiveMeshScope {
   bool active = false;
   bool skinned = false;
+  bool force_transparent = false;
   uint32_t mesh_section = 0;
   uint32_t atomic = 0;
   uint32_t total_submeshes = 0;
@@ -113,6 +114,7 @@ std::mutex g_scene_mutex;
 NativeFrameScene g_accumulating;
 NativeFrameScene g_published;
 uint64_t g_sequence = 0;
+uint32_t g_empty_publish_streak = 0;
 
 bool IsFinite(float v) {
   return std::isfinite(v) && std::fabs(v) < 1e7f;
@@ -427,7 +429,7 @@ void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transpare
 }
 
 bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
-                          bool skinned, ActiveMeshScope& prev_out) {
+                          bool skinned, bool force_transparent, ActiveMeshScope& prev_out) {
   prev_out = t_active_scope;
   t_active_scope = {};
   if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
@@ -480,6 +482,7 @@ bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t a
 
   t_active_scope.active = true;
   t_active_scope.skinned = skinned || (section_bone_count > 0 && section_bone_count <= 256);
+  t_active_scope.force_transparent = force_transparent;
   t_active_scope.mesh_section = mesh_section;
   t_active_scope.atomic = atomic;
   t_active_scope.total_submeshes = total_submeshes;
@@ -734,6 +737,26 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
         CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
       }
       ReadMaterialFlags(base, mat_ptr, item.is_transparent, item.alpha_cutout, item.two_sided);
+      // RenderWare RpMaterial stores RwRGBA diffuse color at offset +4 (r,g,b,a bytes).
+      const uint8_t* rgba = GuestToHost(base, mat_ptr + 4);
+      if (rgba[3] > 0 && rgba[3] < 250) {
+        item.is_transparent = true;
+        item.base_color[3] = float(rgba[3]) / 255.0f;
+      }
+    }
+  }
+  if (t_active_scope.force_transparent) {
+    item.is_transparent = true;
+    // If a submesh is submitted in the transparent pass (sub_82701220) with a texture format
+    // that carries no smooth alpha channel (e.g. DXT1/B5G6R5 shop glass) and RpMaterial alpha
+    // is 255, apply a subtle glass translucency so interiors (like SALE 50% OFF) remain visible.
+    if (item.base_color[3] <= 0.0f || item.base_color[3] >= 0.99f) {
+      const uint32_t xfmt = item.albedo_tex.valid ? (item.albedo_tex.fetch[1] & 63u) : 0u;
+      const bool no_smooth_alpha = !item.albedo_tex.valid || xfmt == 4u || xfmt == 18u ||
+                                   xfmt == 51u;
+      if (no_smooth_alpha) {
+        item.base_color[3] = 0.28f;
+      }
     }
   }
   if (!item.albedo_tex.valid) {
@@ -746,13 +769,14 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
 
   item.casts_shadow = !item.is_transparent;
   if (item.albedo_tex.valid) {
-    item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
+    item.base_color[0] = item.base_color[1] = item.base_color[2] = 1.0f;
+    if (item.base_color[3] <= 0.0f) item.base_color[3] = 1.0f;
   } else {
     const uint32_t h = (t_active_scope.alloc.alloc_addr >> 4) ^ (mat_index * 0x9E3779B9u);
     item.base_color[0] = 0.55f + 0.35f * float((h >> 0) & 0xFF) / 255.0f;
     item.base_color[1] = 0.55f + 0.35f * float((h >> 8) & 0xFF) / 255.0f;
     item.base_color[2] = 0.50f + 0.35f * float((h >> 16) & 0xFF) / 255.0f;
-    item.base_color[3] = 1.0f;
+    if (item.base_color[3] <= 0.0f) item.base_color[3] = 1.0f;
   }
 
   const bool has_skin_palette = t_active_scope.skinned &&
@@ -883,6 +907,7 @@ void PublishCapturedScene() {
                            LoadGuestU32(base, kClockPausedAddr) == 1u;
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
+    g_empty_publish_streak = 0;
     g_published.sequence = ++g_sequence;
     g_published.camera = g_accumulating.camera;
     g_published.lighting = g_accumulating.lighting;
@@ -890,9 +915,10 @@ void PublishCapturedScene() {
     g_published.bones.swap(g_accumulating.bones);
     g_published.overlay_batches.swap(g_accumulating.overlay_batches);
     g_published.overlay_vertices.swap(g_accumulating.overlay_vertices);
-  } else {
-    // No 3D gameplay meshes were submitted (FMV/2D menu) or pause menu is open:
-    // clear published scene so the native renderer yields cleanly to emulated UI.
+  } else if (paused_menu || ++g_empty_publish_streak >= 3) {
+    // Pause menu is open or 3+ consecutive frames had no 3D gameplay meshes (FMV/2D menu):
+    // clear published scene so the native renderer yields cleanly to emulated UI without
+    // single-frame flashing on transient frames.
     g_published.camera = {};
     g_published.lighting = {};
     g_published.draws.clear();
@@ -932,7 +958,7 @@ REX_FUNC(sub_826FF4C8) {
       ((simpsons::LoadGuestU32(base, 0x82D6CC98) & 0x40u) == 0);
   simpsons::native::ActiveMeshScope prev{};
   if (is_color_pass) {
-    simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
+    simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, false, prev);
   }
   __imp__sub_826FF4C8(ctx, base);
   if (is_color_pass) {
@@ -942,28 +968,28 @@ REX_FUNC(sub_826FF4C8) {
 
 REX_FUNC(sub_82701220) {
   simpsons::native::ActiveMeshScope prev{};
-  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, true, prev);
   __imp__sub_82701220(ctx, base);
   simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82700318) {
   simpsons::native::ActiveMeshScope prev{};
-  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, true, prev);
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, true, false, prev);
   __imp__sub_82700318(ctx, base);
   simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701448) {
   simpsons::native::ActiveMeshScope prev{};
-  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, false, prev);
   __imp__sub_82701448(ctx, base);
   simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701638) {
   simpsons::native::ActiveMeshScope prev{};
-  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, false, prev);
   __imp__sub_82701638(ctx, base);
   simpsons::native::EndActiveMeshScope(prev);
 }

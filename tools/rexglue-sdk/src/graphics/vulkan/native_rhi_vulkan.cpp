@@ -360,7 +360,7 @@ struct DeferredDestroy {
 }  // namespace
 
 struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
-  static constexpr uint32_t kPoolRingSize = 4;
+  static constexpr uint32_t kPoolRingSize = 6;
 
   explicit Impl(VulkanCommandProcessor& cp) : cp_(cp) {}
 
@@ -371,13 +371,13 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     const VkDevice dev = vdev->device();
 
     VkDescriptorPoolSize pool_sizes[3]{};
-    pool_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2048};
-    pool_sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048};
-    pool_sizes[2] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8192};
+    pool_sizes[0] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16384};
+    pool_sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192};
+    pool_sizes[2] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 32768};
 
     VkDescriptorPoolCreateInfo pool_ci{};
     pool_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pool_ci.maxSets = 2048;
+    pool_ci.maxSets = 8192;
     pool_ci.poolSizeCount = 3;
     pool_ci.pPoolSizes = pool_sizes;
 
@@ -1285,24 +1285,50 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
                         uint32_t height, nrhi::Texture*& guest_output_out) {
     CollectGarbage();
 
-    if (guest_output_wrapper_.image != guest_output_image ||
-        guest_output_wrapper_.attachment_view != guest_output_view ||
-        guest_output_wrapper_.tex_width != width || guest_output_wrapper_.tex_height != height) {
-      if (guest_output_wrapper_.attachment_view != VK_NULL_HANDLE) {
-        InvalidateFramebuffersUsingView(guest_output_wrapper_.attachment_view);
+    if (guest_output_wrapper_.tex_width != width || guest_output_wrapper_.tex_height != height) {
+      // Only invalidate cached guest-output framebuffers when dimensions actually change;
+      // VulkanPresenter rotates through 3 mailbox images so caching all 3 views avoids
+      // destroying/recreating framebuffers every single frame.
+      for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
+        if (it->first.width == guest_output_wrapper_.tex_width &&
+            it->first.height == guest_output_wrapper_.tex_height && it->first.view_count == 1) {
+          VkFramebuffer fb = it->second;
+          auto* vdev = cp_.GetVulkanDevice();
+          const auto& dfn = vdev->functions();
+          const VkDevice dev = vdev->device();
+          Defer([dfn, dev, fb]() { dfn.vkDestroyFramebuffer(dev, fb, nullptr); });
+          it = framebuffers_.erase(it);
+        } else {
+          ++it;
+        }
       }
-      guest_output_wrapper_.image = guest_output_image;
-      guest_output_wrapper_.attachment_view = guest_output_view;
-      guest_output_wrapper_.owned = false;
-      guest_output_wrapper_.tex_width = width;
-      guest_output_wrapper_.tex_height = height;
-      guest_output_wrapper_.tex_format = nrhi::Format::kR10G10B10A2_UNORM;
     }
+    guest_output_wrapper_.image = guest_output_image;
+    guest_output_wrapper_.attachment_view = guest_output_view;
+    guest_output_wrapper_.owned = false;
+    guest_output_wrapper_.tex_width = width;
+    guest_output_wrapper_.tex_height = height;
+    guest_output_wrapper_.tex_format = nrhi::Format::kR10G10B10A2_UNORM;
     guest_output_out = &guest_output_wrapper_;
 
-    pool_ring_index_ = (pool_ring_index_ + 1) % kPoolRingSize;
+    // Pick a transient descriptor pool whose last GPU submission has already completed,
+    // so we never reset a pool still referenced by an in-flight command buffer.
+    const uint64_t completed = GetCompletedSubmission();
+    uint32_t chosen = (pool_ring_index_ + 1) % kPoolRingSize;
+    for (uint32_t step = 1; step <= kPoolRingSize; ++step) {
+      const uint32_t cand = (pool_ring_index_ + step) % kPoolRingSize;
+      if (pool_ring_submissions_[cand] <= completed) {
+        chosen = cand;
+        break;
+      }
+    }
+    pool_ring_index_ = chosen;
     auto* vdev = cp_.GetVulkanDevice();
-    vdev->functions().vkResetDescriptorPool(vdev->device(), transient_pools_[pool_ring_index_], 0);
+    if (pool_ring_submissions_[pool_ring_index_] <= completed) {
+      vdev->functions().vkResetDescriptorPool(vdev->device(), transient_pools_[pool_ring_index_],
+                                              0);
+    }
+    pool_ring_submissions_[pool_ring_index_] = GetCurrentSubmission();
 
     in_render_pass_ = false;
     bound_color_count_ = 0;
@@ -1527,6 +1553,22 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     auto* s = static_cast<VkBufferImpl*>(src);
     VkBufferCopy region{src_offset, dst_offset, size};
     cp_.deferred_command_buffer().CmdVkCopyBuffer(s->buffer, d->buffer, 1, &region);
+    // Synchronize the transfer write with subsequent vertex/index/shader reads in the same frame.
+    VkBufferMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                            VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = d->buffer;
+    barrier.offset = dst_offset;
+    barrier.size = size;
+    cp_.deferred_command_buffer().CmdVkPipelineBarrier(
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, nullptr, 1, &barrier, 0, nullptr);
   }
 
   void CopyBufferToTexture(nrhi::Texture* dst, uint32_t mip, uint32_t layer, nrhi::Buffer* src,
@@ -1596,6 +1638,7 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
   std::mutex mutex_;
 
   VkDescriptorPool transient_pools_[kPoolRingSize]{};
+  uint64_t pool_ring_submissions_[kPoolRingSize]{};
   uint32_t pool_ring_index_ = 0;
 
   std::unordered_map<RenderPassKey, VkRenderPass, RenderPassKeyHash> render_passes_;

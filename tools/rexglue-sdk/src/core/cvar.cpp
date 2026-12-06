@@ -23,6 +23,7 @@
 #include <stdexcept>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 
 #include <CLI/CLI.hpp>
 
@@ -70,6 +71,13 @@ std::unordered_map<std::string, std::string>& GetDeferredConfigValues() {
   return values;
 }
 
+// Track flags explicitly set on the command line so LoadConfig() never clobbers
+// explicit CLI overrides (CLI > config file).
+std::unordered_set<std::string>& GetCliOverriddenFlags() {
+  static std::unordered_set<std::string> cli_flags;
+  return cli_flags;
+}
+
 // Convert flag name to environment variable: gpu_vsync -> REX_GPU_VSYNC
 std::string FlagNameToEnvVar(std::string_view name) {
   std::string result = "REX_";
@@ -98,6 +106,11 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
         value_str = value.as_string()->get();
       } else {
         REXLOG_WARN("Config: unsupported type for key '{}'", full_key);
+        continue;
+      }
+
+      if (GetCliOverriddenFlags().count(full_key)) {
+        REXLOG_DEBUG("Config: skipping '{}' (overridden on command line)", full_key);
         continue;
       }
 
@@ -591,11 +604,20 @@ std::vector<std::string> Init(int argc, char** argv) {
     if (entry.type == FlagType::Boolean) {
       app.add_flag_function(
           "--" + entry.name + ",!--no-" + entry.name,
-          [&entry](int64_t count) { entry.setter(count > 0 ? "true" : "false"); },
+          [&entry](int64_t count) {
+            if (entry.setter(count > 0 ? "true" : "false")) {
+              GetCliOverriddenFlags().insert(entry.name);
+            }
+          },
           entry.description);
     } else {
       app.add_option_function<std::string>(
-          "--" + entry.name, [&entry](const std::string& val) { entry.setter(val); },
+          "--" + entry.name,
+          [&entry](const std::string& val) {
+            if (entry.setter(val)) {
+              GetCliOverriddenFlags().insert(entry.name);
+            }
+          },
           entry.description);
     }
   }

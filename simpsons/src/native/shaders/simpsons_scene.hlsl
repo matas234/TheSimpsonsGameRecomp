@@ -152,8 +152,8 @@ PsOutput ps_main(VsOutput input) {
 
   float3 tex_linear = pow(max(texel.rgb, 0.0001f), 2.2f);
   float3 albedo = tex_linear * g_base_color.rgb;
-  float3 lit = albedo * (ambient * 0.45f + lerp(0.42f, 1.18f, cel) * float3(1.03f, 0.99f, 0.92f)) +
-               rim * float3(1.0f, 0.96f, 0.85f);
+  float3 lit = albedo * (ambient * 0.24f + lerp(0.54f, 1.06f, cel) * float3(1.02f, 0.99f, 0.94f)) +
+               rim * 0.45f * float3(1.0f, 0.97f, 0.88f);
   float3 final_rgb = lerp(lit, albedo, saturate(g_object_meta.z));
 
   PsOutput o;
