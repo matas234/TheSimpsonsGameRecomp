@@ -1,0 +1,94 @@
+{
+    "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+    "format": 1,
+    "repo": "matas234/TheSimpsonsGameRecomp",
+    "name": "The Simpsons Game Recomp",
+    "requires": [
+        "start",
+        "settings.args"
+    ],
+    "game": {
+        "kind": "iso",
+        "label": "Your Xbox 360 disc image (.iso) of The Simpsons Game (USA).",
+        "check": {
+            "xdvdfs": "default.xex"
+        }
+    },
+    "start": {
+        "program": [
+            "simpsons.exe",
+            "simpsons"
+        ],
+        "env": {
+            "SIMPSONS_INSTALL_ISO": "{game}"
+        }
+    },
+    "prepare": {
+        "program": [
+            "simpsons.exe",
+            "simpsons"
+        ],
+        "args": [
+            "--simpsons_prepare_iso={game}"
+        ],
+        "label": "Game files from your disc",
+        "timeout": 1800
+    },
+    "saves": [
+        "{config}/simpsons",
+        "{install}/saves"
+    ],
+    "folders": {
+        "saves": [
+            {
+                "path": "{install}/saves",
+                "if": "{install}/saves"
+            },
+            {
+                "path": "{install}",
+                "if": "{install}/portable.txt"
+            },
+            {
+                "path": "{config}/simpsons"
+            }
+        ]
+    },
+    "settings": [
+        {
+            "id": "window",
+            "label": "Window mode",
+            "in": "args",
+            "help": "Choose whether the game opens in fullscreen or windowed mode.",
+            "choices": [
+                {
+                    "label": "Game's choice",
+                    "args": []
+                },
+                {
+                    "label": "Windowed",
+                    "args": [
+                        "--fullscreen=false"
+                    ]
+                }
+            ]
+        },
+        {
+            "id": "console_mode",
+            "label": "Accuracy mode",
+            "in": "args",
+            "help": "Original Xbox 360 mode locks 30 FPS and disables all non-console hooks and patches.",
+            "choices": [
+                {
+                    "label": "Enhanced (60 FPS + modern fixes)",
+                    "args": []
+                },
+                {
+                    "label": "Original Xbox 360 (pure 30 FPS console-accurate)",
+                    "args": [
+                        "--original_console_mode=true"
+                    ]
+                }
+            ]
+        }
+    ]
+}

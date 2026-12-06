@@ -69,6 +69,7 @@ set(SIMPSONS_SOURCES
     src/hint_text.cpp
     src/host_memory.cpp
     src/ink_outlines.cpp
+    src/iso_installer.cpp
     src/debug_menu.cpp
     src/overlay.cpp
     src/pause_menu.cpp
@@ -260,6 +261,7 @@ if(SIMPSONS_DIRECT_GUEST_CALLS AND recomp_units AND Python3_Interpreter_FOUND
 endif()
 
 if(WIN32)
+    target_link_libraries(simpsons PRIVATE comdlg32)
     # simpsons.map beside simpsons.exe: a PE image has no symbol table for
     # llvm-nm, so tools/native-renderer/check_gpu_hook_linkage.py --map reads
     # the linker's map to check that the native GPU hooks replaced their
