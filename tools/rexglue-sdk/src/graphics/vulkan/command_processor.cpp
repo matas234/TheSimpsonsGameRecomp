@@ -3015,6 +3015,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           }
           if (native_rhi_) {
             EndRenderPass();
+            SubmitBarriers(true);
             nrhi::Texture* guest_output_tex = nullptr;
             nrhi::Cmd* cmd = native_rhi_->BeginFrame(
                 vulkan_context.image(), vulkan_context.image_view(), guest_output_width,
@@ -3036,6 +3037,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
             native_rhi_->EndFrame();
             if (native_rendered) {
               context.SetIs8bpc(false);
+              // Submit all native rendering commands and the guest-output release
+              // barrier BEFORE handing the mailbox image back to VulkanPresenter,
+              // matching the emulated swap path below.
+              EndSubmission(true);
               return true;
             }
             if (swap_texture_view == VK_NULL_HANDLE) {

@@ -2160,6 +2160,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
             native_rhi_->EndFrame();
             if (native_rendered) {
               context.SetIs8bpc(false);
+              // Submit all native rendering commands and barriers BEFORE returning
+              // the guest-output image back to D3D12Presenter.
+              SubmitBarriers();
+              EndSubmission(true);
               return true;
             }
             if (!swap_texture_resource) {
