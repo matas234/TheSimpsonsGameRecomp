@@ -22,6 +22,7 @@
 #endif
 
 #include <rex/cvar.h>
+#if REX_HAS_D3D11 || REX_HAS_D3D12
 #include <rex/graphics/pipeline/shader/dxbc.h>
 #include <rex/graphics/pipeline/shader/dxbc_translator.h>
 #include <rex/string/buffer.h>
@@ -31,6 +32,7 @@ REXCVAR_DECLARE(int32_t, gpu_shader_max_cf_iterations);
 REXCVAR_DECLARE(bool, gpu_sanitize_vertex_position);
 REXCVAR_DECLARE(double, gpu_vertex_position_min_abs_w);
 REXCVAR_DECLARE(double, gpu_vertex_position_magnitude_limit);
+#endif
 
 #if REX_HAS_VULKAN
 REXCVAR_DECLARE(bool, native_vertex_buffers);
@@ -44,6 +46,7 @@ REXCVAR_DECLARE(bool, d3d12_async_skip_incomplete_frames);
 REXCVAR_DECLARE(bool, d3d12_force_422_rgba8_fallback);
 #endif
 
+#if REX_HAS_D3D11 || REX_HAS_D3D12
 namespace {
 
 // Minimal valid Xenos vertex shader microcode:
@@ -165,6 +168,7 @@ TEST_CASE("DXBC translator emits vertex-position sanitization and CF iteration g
   REXCVAR_SET(gpu_vertex_position_magnitude_limit, orig_mag);
   REXCVAR_SET(gpu_vertex_position_min_abs_w, orig_min_w);
 }
+#endif  // REX_HAS_D3D11 || REX_HAS_D3D12
 
 TEST_CASE("Renderer parity CVar defaults match shipping expectations", "[graphics][dxbc]") {
 #if REX_HAS_VULKAN

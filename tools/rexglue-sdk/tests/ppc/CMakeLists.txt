@@ -64,10 +64,12 @@ function(_ppc_configure_test_target target_name test_prefix labels)
         ${PPC_GEN_DIR}
     )
 
+    # rexcore is an OBJECT library already linked into and exported by rexruntime.
+    # Linking rexcore directly alongside rexruntime duplicates static initializers
+    # and destructors across ELF boundaries (causing exit-time double-free segfaults).
     target_link_libraries(${target_name} PRIVATE
         simde
         rexruntime
-        rexcore
         fmt::fmt
         Catch2::Catch2WithMain
     )

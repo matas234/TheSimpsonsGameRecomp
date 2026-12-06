@@ -41,8 +41,10 @@ target_include_directories(unit_tests PRIVATE
     ${PROJECT_SOURCE_DIR}/thirdparty/xxHash
 )
 
+# rexcore is an OBJECT library already embedded in rexruntime; do not link it
+# directly alongside rexruntime or Linux ELF binaries will double-destroy its
+# static globals on exit.
 target_link_libraries(unit_tests PRIVATE
-    rexcore
     rexcodegen
     rexruntime
     Catch2::Catch2WithMain

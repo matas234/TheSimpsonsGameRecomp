@@ -113,7 +113,10 @@ jobs:
 
   windows:
     name: Windows (x86_64)
-    runs-on: windows-latest
+    # Pin to windows-2025 (VS 2022 / MSVC 14.44) to match LLVM 20.1.8, just as
+    # the Linux job pins ubuntu-24.04 + clang-20. windows-latest migrated to
+    # VS 2026 (MSVC 14.52), whose STL enforces Clang 22+ (STL1000).
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
