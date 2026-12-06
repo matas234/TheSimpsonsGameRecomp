@@ -44,7 +44,6 @@
 #include <rex/graphics/native_gpu_ports.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
-#include <rex/graphics/native_records.h>
 #include <rex/graphics/native_gpu_constants.h>
 #include <rex/graphics/native_gpu_state.h>
 #include <rex/graphics/ring_progress.h>
@@ -700,9 +699,6 @@ bool CommandProcessor::Initialize() {
   worker_thread_->set_name("GPU Commands");
   worker_thread_->Create();
 
-  // Direct3D hooks may replace packets with native records from now on.
-  native_records::Clear();
-  native_records::SetEnabled(true);
   native_gpu_calls::SetEnabled(true);
 
   return true;
@@ -720,7 +716,6 @@ void CommandProcessor::RequestStop() {
 
 void CommandProcessor::Shutdown() {
   native_gpu_calls::SetEnabled(false);
-  native_records::SetEnabled(false);
   EndTracing();
 
   RequestStop();
@@ -1442,13 +1437,8 @@ uint64_t Pm4BufferKey(const uint32_t* dwords, uint32_t ptr, uint32_t count) {
 
 namespace {
 // Verify-mode statistics, logged at swaps.
-uint64_t g_native_verify_records = 0;
-uint64_t g_native_verify_registers = 0;
-uint64_t g_native_verify_mismatches = 0;
 uint64_t g_native_applied_records = 0;
 uint64_t g_native_applied_registers = 0;
-uint64_t g_native_missing_records = 0;
-uint64_t g_native_fallbacks = 0;
 uint32_t g_native_stats_frames = 0;
 }  // namespace
 
@@ -2167,9 +2157,6 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       result = PresentGuestFrame(call.address, call.width, call.height);
       break;
     }
-    case native_records::kMarkerOpcode:
-      result = ExecutePacketType3_NATIVE_RECORD(reader, packet, count);
-      break;
     case native_gpu_calls::kOpcode:
       result = ExecuteNativeDrawCall(reader, count);
       break;
@@ -2340,7 +2327,6 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
     case PM4_SET_BIN_MASK:
     case PM4_SET_BIN_SELECT:
     case PM4_CONTEXT_UPDATE:
-    case native_records::kMarkerOpcode:
     case native_gpu_calls::kOpcode:
     case native_gpu_calls::kBareDrawOpcode:
     case native_gpu_direct::kOpcode:
@@ -2500,20 +2486,11 @@ bool CommandProcessor::PresentGuestFrame(uint32_t frontbuffer_ptr, uint32_t fron
     LogGpuWaitStats(uint32_t(wait_stats_interval));
   }
 
-  if ((g_native_verify_records || g_native_applied_records || g_native_missing_records ||
-       g_native_fallbacks) &&
-      ++g_native_stats_frames >= 300) {
+  if (g_native_applied_records && ++g_native_stats_frames >= 300) {
     g_native_stats_frames = 0;
-    REXGPU_INFO(
-        "[native-records] last 300 frames: applied {} records ({} registers), verified {} "
-        "records ({} registers, {} mismatches), {} replays through packets, {} markers "
-        "without a record",
-        g_native_applied_records, g_native_applied_registers, g_native_verify_records,
-        g_native_verify_registers, g_native_verify_mismatches, g_native_fallbacks,
-        g_native_missing_records);
-    g_native_verify_records = g_native_verify_registers = g_native_verify_mismatches = 0;
-    g_native_applied_records = g_native_applied_registers = g_native_missing_records = 0;
-    g_native_fallbacks = 0;
+    REXGPU_INFO("[native-constants] last 300 frames: applied {} ranges ({} registers)",
+                g_native_applied_records, g_native_applied_registers);
+    g_native_applied_records = g_native_applied_registers = 0;
   }
 
   int32_t census_interval = REXCVAR_GET(pm4_census);
@@ -2570,93 +2547,6 @@ bool CommandProcessor::PresentGuestFrame(uint32_t frontbuffer_ptr, uint32_t fron
   }
 
   ++counter_;
-  return true;
-}
-
-
-bool CommandProcessor::ExecutePacketType3_NATIVE_RECORD(memory::RingBuffer* reader,
-                                                        uint32_t packet, uint32_t count) {
-  uint32_t sequence = reader->ReadAndSwap<uint32_t>();
-  uint32_t replaced_dwords = count > 1 ? reader->ReadAndSwap<uint32_t>() : 0;
-  if (count > 2) {
-    reader->AdvanceRead((count - 2) * sizeof(uint32_t));
-  }
-  native_records::Record record;
-  if (replaced_dwords && reader->read_count() < replaced_dwords * sizeof(uint32_t)) {
-    // The packets are not all in this buffer; execute what is there.
-    ++g_native_fallbacks;
-    return true;
-  }
-  if (!native_records::Pop(sequence, record)) {
-    if (replaced_dwords) {
-      // Replayed recorded command buffer: its packets follow and execute.
-      ++g_native_fallbacks;
-      return true;
-    }
-    // In a trace replay the record's registers arrive as a register command
-    // instead. Live, this would be a lost record.
-    if (g_native_missing_records < 12) {
-      REXGPU_WARN(
-          "[native-records] marker {} without its record (oldest queued {}), at guest {:08X}, "
-          "indirect buffer depth {}",
-          sequence, native_records::OldestSequence(),
-          uint32_t(reader->read_ptr() - reinterpret_cast<uintptr_t>(memory_->TranslatePhysical(0))) - 8,
-          g_pm4_indirect_depth);
-    }
-    ++g_native_missing_records;
-    return true;
-  }
-  switch (record.type) {
-    case native_records::RecordType::kRegisterRuns: {
-      bool verify = (record.flags & native_records::kRecordFlagVerify) != 0;
-      const uint32_t* run = record.payload.data();
-      const uint32_t* end = run + record.payload.size();
-      while (end - run >= 2) {
-        uint32_t first_register = run[0];
-        uint32_t register_count = run[1];
-        run += 2;
-        if (uint32_t(end - run) < register_count ||
-            first_register + register_count > RegisterFile::kRegisterCount) {
-          break;
-        }
-        if (verify) {
-          for (uint32_t i = 0; i < register_count; ++i) {
-            uint32_t expected = rex::byte_swap(run[i]);
-            if (register_file_->values[first_register + i] != expected) {
-              if (g_native_verify_mismatches < 8) {
-                REXGPU_WARN(
-                    "[native-records] verify mismatch: register {:04X} record {:08X} packets "
-                    "{:08X}",
-                    first_register + i, expected, register_file_->values[first_register + i]);
-              }
-              ++g_native_verify_mismatches;
-            }
-          }
-          g_native_verify_registers += register_count;
-        } else {
-          WriteRegistersFromMem(first_register, const_cast<uint32_t*>(run), register_count);
-          if (trace_writer_.is_open()) {
-            trace_writer_.WriteRegisters(first_register, register_file_->values + first_register,
-                                         register_count, false);
-          }
-          g_native_applied_registers += register_count;
-        }
-        run += register_count;
-      }
-      if (verify) {
-        ++g_native_verify_records;
-      } else {
-        ++g_native_applied_records;
-      }
-      if (replaced_dwords) {
-        reader->AdvanceRead(replaced_dwords * sizeof(uint32_t));
-      }
-      break;
-    }
-    default:
-      REXGPU_ERROR("[native-records] unknown record type {}", uint32_t(record.type));
-      break;
-  }
   return true;
 }
 

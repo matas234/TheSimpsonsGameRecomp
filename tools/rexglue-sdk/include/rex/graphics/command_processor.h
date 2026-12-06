@@ -222,9 +222,6 @@ class CommandProcessor {
   bool ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, uint32_t packet, uint32_t count);
   bool PresentGuestFrame(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                          uint32_t frontbuffer_height);
-  // Marker of a native record replacing the packets a Direct3D hook skipped.
-  bool ExecutePacketType3_NATIVE_RECORD(memory::RingBuffer* reader, uint32_t packet,
-                                        uint32_t count);
   bool ExecuteNativeDrawCall(memory::RingBuffer* reader, uint32_t count);
   bool ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader, uint32_t packet,
                                           uint32_t count);
