@@ -250,8 +250,8 @@ bool CaptureTextureFromD3DBase(const uint8_t* base, uint32_t d3d_tex_addr,
   return CaptureTextureFromFetchDwords(fetch, d3d_tex_addr, alloc, false, tex_out);
 }
 
-bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uint32_t shader_idx,
-                                 CapturedTextureInfo& tex_out) {
+bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, uint32_t shader_idx,
+                                  CapturedDrawItem& item) {
   if (!mesh_section || !IsGuestRangeReadable(mesh_section, 56)) {
     return false;
   }
@@ -277,7 +277,7 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
     return false;
   }
 
-  auto try_param_index = [&](uint32_t p_idx) -> bool {
+  auto try_param_index = [&](uint32_t p_idx, CapturedTextureInfo& out_tex) -> bool {
     const uint32_t entry = params_arr + p_idx * 12u;
     if (!IsGuestRangeReadable(entry, 12)) {
       return false;
@@ -300,7 +300,7 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
       if (cand.width >= 16 && cand.height >= 16 && !(cand.width == 64 && cand.height == 8)) {
         const uint32_t fmt = cand.fetch[1] & 63u;
         if (fmt != 54u && fmt != 55u) {
-          tex_out = cand;
+          out_tex = cand;
           return true;
         }
       }
@@ -310,18 +310,87 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
 
   // Primary diffuse texture parameter index from sub_82706130 / sub_827017A8: (flags >> 5) & 0x1F.
   const uint32_t diffuse_idx = (flags >> 5) & 0x1Fu;
-  if (diffuse_idx < 31u && try_param_index(diffuse_idx)) {
-    return true;
-  }
-  // Fallback: scan remaining texture parameters in the block.
   const uint32_t param_count = (flags >> 10) & 0x1Fu;
-  for (uint32_t i = 0; i < param_count; ++i) {
-    if (i == diffuse_idx) continue;
-    if (try_param_index(i)) {
-      return true;
+
+  bool found_albedo = false;
+  uint32_t albedo_param_idx = 0xFFFFFFFFu;
+  if (diffuse_idx < 31u && try_param_index(diffuse_idx, item.albedo_tex)) {
+    found_albedo = true;
+    albedo_param_idx = diffuse_idx;
+  } else {
+    for (uint32_t i = 0; i < param_count; ++i) {
+      if (i == diffuse_idx) continue;
+      if (try_param_index(i, item.albedo_tex)) {
+        found_albedo = true;
+        albedo_param_idx = i;
+        break;
+      }
     }
   }
-  return false;
+
+  // EA RW4.5 Detail / Multi-Texture Layer parameters:
+  //   0xC0852CFE: float4 [uv_scale_u, uv_scale_v, strength, blend_mode]
+  //   0x72EAB412: float4 [tint_r, tint_g, tint_b, coord_flag]
+  //   0x73EAB412: float4 [bias_r, bias_g, bias_b, 0]
+  //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
+  bool has_detail_params = false;
+  CapturedTextureInfo detail_slot23{};
+  CapturedTextureInfo detail_fallback{};
+  for (uint32_t i = 0; i < param_count && i < 24u; ++i) {
+    const uint32_t entry = params_arr + i * 12u;
+    if (!IsGuestRangeReadable(entry, 12)) continue;
+    const uint32_t w0 = LoadGuestU32(base, entry + 0);
+    const uint32_t w1 = LoadGuestU32(base, entry + 4);
+    const uint32_t w2 = LoadGuestU32(base, entry + 8);
+    const uint32_t ptype = w0 & 0xFFu;
+    const uint32_t pslot = (w0 >> 16) & 0x3Fu;
+    if (ptype == 1u && i != albedo_param_idx) {
+      CapturedTextureInfo cand{};
+      if (try_param_index(i, cand)) {
+        if (pslot == 23u) {
+          detail_slot23 = cand;
+        } else if (!detail_fallback.valid && pslot != 22u && (cand.width > 64 || cand.height > 64)) {
+          detail_fallback = cand;
+        }
+      }
+    } else if (ptype == 5u && w2 && IsGuestRangeReadable(w2, 16)) {
+      if (w1 == 0xC0852CFEu) {
+        const float f0 = LoadGuestFloat(base, w2 + 0);
+        const float f1 = LoadGuestFloat(base, w2 + 4);
+        const float f2 = LoadGuestFloat(base, w2 + 8);
+        const float f3 = LoadGuestFloat(base, w2 + 12);
+        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f2) && IsFinite(f3) &&
+            std::fabs(f0) > 1e-4f && std::fabs(f1) > 1e-4f && f2 > 1e-4f) {
+          item.detail_params[0] = f0;
+          item.detail_params[1] = f1;
+          item.detail_params[2] = f2;
+          item.detail_params[3] = f3;
+          has_detail_params = true;
+        }
+      } else if (w1 == 0x72EAB412u) {
+        for (int c = 0; c < 4; ++c) {
+          const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
+          if (IsFinite(v)) item.detail_tint[c] = v;
+        }
+      } else if (w1 == 0x73EAB412u) {
+        for (int c = 0; c < 4; ++c) {
+          const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
+          if (IsFinite(v)) item.detail_bias[c] = v;
+        }
+      }
+    }
+  }
+  if (has_detail_params) {
+    if (detail_slot23.valid) {
+      item.detail_tex = detail_slot23;
+    } else if (detail_fallback.valid) {
+      item.detail_tex = detail_fallback;
+    } else {
+      item.detail_params[2] = 0.0f;
+    }
+  }
+
+  return found_albedo;
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -725,7 +794,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
   if (matched_sub_addr) {
-    CaptureEaShaderBlockTexture(base, t_active_scope.mesh_section, shader_index, item.albedo_tex);
+    CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.
