@@ -322,6 +322,7 @@ class VkTextureImpl final : public nrhi::Texture {
 class VkTextureViewImpl final : public nrhi::TextureView {
  public:
   VkImageView view = VK_NULL_HANDLE;
+  bool is_depth = false;
 };
 
 class VkBindingLayoutImpl final : public nrhi::BindingLayout {
@@ -655,7 +656,9 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
         const size_t start = img_infos.size();
         for (auto* v : views) {
           img_infos.push_back(
-              {VK_NULL_HANDLE, v->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+              {VK_NULL_HANDLE, v->view,
+               v->is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
         }
         VkWriteDescriptorSet w{};
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -887,6 +890,7 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     ci.subresourceRange.layerCount = std::max(1u, desc.layer_count);
 
     auto view = std::make_unique<VkTextureViewImpl>();
+    view->is_depth = nrhi::IsDepthFormat(fmt);
     if (dfn.vkCreateImageView(dev, &ci, nullptr, &view->view) != VK_SUCCESS) {
       REXGPU_ERROR("VulkanNativeRhi::CreateTextureView failed");
       return nullptr;
