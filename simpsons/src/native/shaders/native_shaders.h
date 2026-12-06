@@ -556,4 +556,96 @@ void main() {
 }
 )GLSL";
 
+// ============================================================================
+// Pass 3: Native 2D HUD / Font / Canvas Overlay -> Guest Output (R10G10B10A2)
+// Renders crisp display-space 2D quads after Pass 2 (no ink/tone-map) with
+// automatic 16:9 safe-zone centering on ultrawide displays.
+// ============================================================================
+
+inline constexpr char kOverlay2DHlsl[] = R"HLSL(
+cbuffer Overlay2DCB : register(b0) {
+  float4 g_viewport_map;  // xy = 1/raster_w, 1/raster_h; zw = scale_x, scale_y
+  float4 g_viewport_off;  // xy = offset_x, offset_y; zw = reserved
+};
+
+Texture2D<float4> g_overlay_tex : register(t0);
+SamplerState g_overlay_sampler : register(s0);
+
+struct VsIn {
+  float2 pos : POSITION;
+  float2 uv : TEXCOORD0;
+  float4 color : COLOR0;
+};
+
+struct VsOut {
+  float4 pos : SV_POSITION;
+  float2 uv : TEXCOORD0;
+  float4 color : COLOR0;
+};
+
+VsOut vs_overlay2d(VsIn input) {
+  VsOut o;
+  float2 norm = input.pos * g_viewport_map.xy;
+  float2 mapped = norm * g_viewport_map.zw + g_viewport_off.xy;
+  o.pos = float4(mapped.x * 2.0f - 1.0f, 1.0f - mapped.y * 2.0f, 0.0f, 1.0f);
+  o.uv = input.uv;
+  o.color = input.color;
+  return o;
+}
+
+float4 ps_overlay2d(VsOut input) : SV_Target0 {
+  float4 texel = g_overlay_tex.Sample(g_overlay_sampler, input.uv);
+  float4 out_c = texel * input.color;
+  if (out_c.a <= 0.002f) {
+    discard;
+  }
+  return out_c;
+}
+)HLSL";
+
+inline constexpr char kOverlay2DVsGlsl[] = R"GLSL(
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform Overlay2DCB {
+  vec4 g_viewport_map;
+  vec4 g_viewport_off;
+};
+
+layout(location = 0) in vec2 in_pos;
+layout(location = 1) in vec2 in_uv;
+layout(location = 2) in vec4 in_color;
+
+layout(location = 0) out vec2 out_uv;
+layout(location = 1) out vec4 out_color;
+
+void main() {
+  vec2 norm = in_pos * g_viewport_map.xy;
+  vec2 mapped = norm * g_viewport_map.zw + g_viewport_off.xy;
+  gl_Position = vec4(mapped.x * 2.0 - 1.0, 1.0 - mapped.y * 2.0, 0.0, 1.0);
+  out_uv = in_uv;
+  out_color = in_color;
+}
+)GLSL";
+
+inline constexpr char kOverlay2DPsGlsl[] = R"GLSL(
+#version 450
+
+layout(set = 0, binding = 16) uniform texture2D g_overlay_tex;
+layout(set = 1, binding = 0) uniform sampler g_overlay_sampler;
+
+layout(location = 0) in vec2 in_uv;
+layout(location = 1) in vec4 in_color;
+
+layout(location = 0) out vec4 out_color;
+
+void main() {
+  vec4 texel = texture(sampler2D(g_overlay_tex, g_overlay_sampler), in_uv);
+  vec4 out_c = texel * in_color;
+  if (out_c.a <= 0.002) {
+    discard;
+  }
+  out_color = out_c;
+}
+)GLSL";
+
 }  // namespace simpsons::native::shaders

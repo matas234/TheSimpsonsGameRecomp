@@ -70,6 +70,15 @@ REXCVAR_DEFINE_BOOL(native_render_shadows, true, "GPU",
                     "scene renderer")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_DOUBLE(native_render_scale, 1.0, "GPU",
+                      "Internal 3D render resolution scale for native renderer (0.5 to 3.0)")
+    .range(0.5, 3.0)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(native_render_overlay_2d, true, "GPU",
+                    "Render captured 2D HUD text, subtitles, and canvas overlays in native mode")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(native_capture_frame_delay, 3, "GPU",
                      "Number of rendered native frames to wait before writing "
                      "native_capture_frame_path")
@@ -88,6 +97,8 @@ namespace nrhi = rex::graphics::nrhi;
 
 constexpr uint32_t kMaxDrawsPerFrameUpload = 4096;
 constexpr uint32_t kMaxBonesPerFrameUpload = 16384;
+constexpr uint32_t kMaxOverlayBatchesUpload = 512;
+constexpr uint32_t kMaxOverlayVerticesUpload = 32768;
 constexpr uint32_t kUploadRingFrames = 3;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
 constexpr uint32_t kShadowMapSize = 2048;
@@ -124,8 +135,13 @@ struct alignas(16) DrawConstants {
 };
 
 struct alignas(16) CompositeConstants {
-  float texel_size[4];  // xy=1/w,1/h, z=ink_strength, w=debug_view
+  float texel_size[4];  // xy=1/render_w,1/render_h, z=ink_strength, w=debug_view
   float ink_color[4];   // rgb=ink, a=exposure
+};
+
+struct alignas(16) Overlay2DConstants {
+  float viewport_map[4];  // xy = 1/raster_w, 1/raster_h; zw = scale_x, scale_y
+  float viewport_off[4];  // xy = offset_x, offset_y; zw = 0
 };
 
 struct MeshKey {
@@ -780,6 +796,22 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return false;
     }
 
+    // 2b. Overlay 2D binding layout: b0 Overlay2DCB (vertex), t0 OverlayTex (pixel), s0 linear clamp
+    const nrhi::BindingParam overlay_params[2] = {
+        {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kVertex},
+        {nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel},
+    };
+    nrhi::BindingLayoutDesc overlay_ld{};
+    overlay_ld.params = overlay_params;
+    overlay_ld.param_count = 2;
+    overlay_ld.samplers = &comp_sampler;
+    overlay_ld.sampler_count = 1;
+    overlay_layout_ = device_->CreateBindingLayout(overlay_ld);
+    if (!overlay_layout_) {
+      Shutdown();
+      return false;
+    }
+
     // 3. Compile/create clean-room shaders (HLSL on D3D12, GLSL 450 on Vulkan)
     auto make_shader = [&](nrhi::ShaderStage stage, const char* hlsl, size_t hlsl_len,
                            const char* hlsl_entry, const char* glsl,
@@ -809,7 +841,14 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kCompositeHlsl,
                            sizeof(shaders::kCompositeHlsl) - 1, "ps_composite",
                            shaders::kCompositePsGlsl, sizeof(shaders::kCompositePsGlsl) - 1);
-    if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_) {
+    overlay_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kOverlay2DHlsl,
+                              sizeof(shaders::kOverlay2DHlsl) - 1, "vs_overlay2d",
+                              shaders::kOverlay2DVsGlsl, sizeof(shaders::kOverlay2DVsGlsl) - 1);
+    overlay_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kOverlay2DHlsl,
+                              sizeof(shaders::kOverlay2DHlsl) - 1, "ps_overlay2d",
+                              shaders::kOverlay2DPsGlsl, sizeof(shaders::kOverlay2DPsGlsl) - 1);
+    if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_ || !overlay_vs_ ||
+        !overlay_ps_) {
       REXGPU_ERROR("SimpsonsNativeRenderer: shader creation failed");
       Shutdown();
       return false;
@@ -867,27 +906,63 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
     comp_pd.color_format_count = 1;
     composite_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
+
+    const nrhi::VertexAttr overlay_attrs[3] = {
+        {"POSITION", 0, 0, nrhi::Format::kR32G32_FLOAT, 0, 0},
+        {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 0, 8},
+        {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 16},
+    };
+    nrhi::GraphicsPipelineDesc overlay_pd{};
+    overlay_pd.layout = overlay_layout_;
+    overlay_pd.vertex_shader = overlay_vs_;
+    overlay_pd.pixel_shader = overlay_ps_;
+    overlay_pd.vertex_attrs = overlay_attrs;
+    overlay_pd.vertex_attr_count = 3;
+    overlay_pd.vertex_strides[0] = sizeof(CapturedOverlay2DVertex);
+    overlay_pd.vertex_stride_count = 1;
+    overlay_pd.cull_mode = nrhi::CullMode::kNone;
+    overlay_pd.depth_stencil.depth_test = false;
+    overlay_pd.depth_stencil.depth_write = false;
+    overlay_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
+    overlay_pd.color_format_count = 1;
+    overlay_pd.blend[0].enabled = true;
+    overlay_pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
+    overlay_pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
+    overlay_pd.blend[0].color_op = nrhi::BlendOp::kAdd;
+    overlay_pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
+    overlay_pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
+    overlay_pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
+    overlay_pd.blend[0].write_mask = 0xF;
+    overlay_pipeline_ = device_->CreateGraphicsPipeline(overlay_pd);
+
     if (!shadow_pipeline_ || !shadow_tex_ || !shadow_view_ || !composite_pipeline_ ||
-        !GetOrCreateScenePipeline(1, false) || !GetOrCreateScenePipeline(1, true)) {
+        !overlay_pipeline_ || !GetOrCreateScenePipeline(1, false) ||
+        !GetOrCreateScenePipeline(1, true)) {
       REXGPU_ERROR("SimpsonsNativeRenderer: pipeline creation failed");
       Shutdown();
       return false;
     }
 
-    // 5. Per-frame upload rings (CBs + GPU Bone Palettes)
-    const uint64_t cb_ring_bytes = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload);
+    // 5. Per-frame upload rings (CBs + GPU Bone Palettes + 2D Overlay Vertices)
+    const uint64_t cb_ring_bytes =
+        uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + kMaxOverlayBatchesUpload);
     const uint64_t bone_ring_bytes = uint64_t(kMaxBonesPerFrameUpload) * 64ull;
+    const uint64_t overlay_vb_bytes =
+        uint64_t(kMaxOverlayVerticesUpload) * sizeof(CapturedOverlay2DVertex);
     for (uint32_t i = 0; i < kUploadRingFrames; ++i) {
       cb_rings_[i] = device_->CreateBuffer(
           {cb_ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull});
       bone_rings_[i] = device_->CreateBuffer(
           {bone_ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull});
-      if (!cb_rings_[i] || !bone_rings_[i]) {
+      overlay_vb_rings_[i] = device_->CreateBuffer(
+          {overlay_vb_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kVertexIndex});
+      if (!cb_rings_[i] || !bone_rings_[i] || !overlay_vb_rings_[i]) {
         Shutdown();
         return false;
       }
       cb_mapped_[i] = static_cast<uint8_t*>(device_->Map(cb_rings_[i]));
       bone_mapped_[i] = static_cast<uint8_t*>(device_->Map(bone_rings_[i]));
+      overlay_vb_mapped_[i] = static_cast<uint8_t*>(device_->Map(overlay_vb_rings_[i]));
       // Seed slot 0 with identity bone matrix.
       static constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
       std::memcpy(bone_mapped_[i], kIdentity, sizeof(kIdentity));
@@ -945,6 +1020,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         bone_rings_[i] = nullptr;
         bone_mapped_[i] = nullptr;
       }
+      if (overlay_vb_rings_[i]) {
+        device_->Unmap(overlay_vb_rings_[i]);
+        device_->DestroyBuffer(overlay_vb_rings_[i]);
+        overlay_vb_rings_[i] = nullptr;
+        overlay_vb_mapped_[i] = nullptr;
+      }
     }
     for (auto& p : scene_pipelines_) {
       if (p) {
@@ -969,22 +1050,28 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     shadow_initialized_ = false;
     device_->DestroyGraphicsPipeline(shadow_pipeline_);
     device_->DestroyGraphicsPipeline(composite_pipeline_);
+    device_->DestroyGraphicsPipeline(overlay_pipeline_);
     device_->DestroyShader(shadow_vs_);
     device_->DestroyShader(scene_vs_);
     device_->DestroyShader(scene_ps_);
     device_->DestroyShader(comp_vs_);
     device_->DestroyShader(comp_ps_);
+    device_->DestroyShader(overlay_vs_);
+    device_->DestroyShader(overlay_ps_);
     device_->DestroyBindingLayout(scene_layout_);
     device_->DestroyBindingLayout(composite_layout_);
+    device_->DestroyBindingLayout(overlay_layout_);
     shadow_pipeline_ = nullptr;
     composite_pipeline_ = nullptr;
-    shadow_vs_ = scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = nullptr;
-    scene_layout_ = composite_layout_ = nullptr;
+    overlay_pipeline_ = nullptr;
+    shadow_vs_ = scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = overlay_vs_ = overlay_ps_ = nullptr;
+    scene_layout_ = composite_layout_ = overlay_layout_ = nullptr;
     device_ = nullptr;
   }
 
   void OnResize(uint32_t width, uint32_t height) override {
-    EnsureTargets(width, height, SanitizeMsaa(REXCVAR_GET(native_render_msaa)));
+    EnsureTargets(width, height, SanitizeMsaa(REXCVAR_GET(native_render_msaa)),
+                  REXCVAR_GET(native_render_scale));
   }
 
   void RequestScreenshot(const std::string& path) {
@@ -999,7 +1086,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
 
     const uint32_t desired_msaa = SanitizeMsaa(REXCVAR_GET(native_render_msaa));
-    EnsureTargets(frame.output_width, frame.output_height, desired_msaa);
+    const double render_scale = std::clamp(REXCVAR_GET(native_render_scale), 0.5, 3.0);
+    EnsureTargets(frame.output_width, frame.output_height, desired_msaa, render_scale);
     if (!hdr_tex_ || !edge_tex_ || !depth_tex_) {
       return false;
     }
@@ -1028,7 +1116,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const bool has_game_scene = ConsumeCapturedScene(scene);
     const bool use_test_scene = !has_game_scene && REXCVAR_GET(native_render_test_scene);
     if (!has_game_scene && !use_test_scene) {
-      UpdateStats(0, 0, 0, frame.output_width, frame.output_height, false);
+      UpdateStats(0, 0, 0, 0, 0, target_w_, target_h_, frame.output_width, frame.output_height,
+                  false);
       return false;
     }
 
@@ -1107,9 +1196,20 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     fcb.sun_dir[1] = 0.78f;
     fcb.sun_dir[2] = 0.42f;
     fcb.sun_dir[3] = shadows_enabled ? 0.65f : 0.0f;
-    fcb.sky_color[0] = 0.45f;
-    fcb.sky_color[1] = 0.78f;
-    fcb.sky_color[2] = 1.0f;
+    float sky_clear[4] = {0.36f, 0.69f, 0.96f, 1.0f};
+    if (has_game_scene && scene.lighting.has_clear_color) {
+      for (int c = 0; c < 3; ++c) {
+        const float s = std::clamp(scene.lighting.clear_color[c], 0.0f, 1.0f);
+        sky_clear[c] = std::pow(std::max(s, 0.0001f), 2.2f);
+      }
+      fcb.sky_color[0] = 0.45f * 0.65f + sky_clear[0] * 0.35f;
+      fcb.sky_color[1] = 0.78f * 0.65f + sky_clear[1] * 0.35f;
+      fcb.sky_color[2] = 1.00f * 0.65f + sky_clear[2] * 0.35f;
+    } else {
+      fcb.sky_color[0] = 0.45f;
+      fcb.sky_color[1] = 0.78f;
+      fcb.sky_color[2] = 1.0f;
+    }
     fcb.sky_color[3] = 0.25f;
     fcb.ground_color[0] = 0.35f;
     fcb.ground_color[1] = 0.48f;
@@ -1206,6 +1306,58 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
     }
 
+    // Pre-upload 2D overlay textures & vertices BEFORE Pass 0 so copies never split render passes.
+    struct PreparedOverlayBatch {
+      uint32_t cb_slot = 0;
+      nrhi::TextureView* tex = nullptr;
+      uint32_t first_vertex = 0;
+      uint32_t vertex_count = 0;
+    };
+    std::vector<PreparedOverlayBatch> prepared_overlays;
+    uint32_t overlay_vertex_total = 0;
+    const bool draw_overlays =
+        has_game_scene && REXCVAR_GET(native_render_overlay_2d) && overlay_pipeline_ &&
+        !scene.overlay_batches.empty() && !scene.overlay_vertices.empty();
+    if (draw_overlays) {
+      overlay_vertex_total =
+          uint32_t(std::min<size_t>(scene.overlay_vertices.size(), kMaxOverlayVerticesUpload));
+      std::memcpy(overlay_vb_mapped_[ring], scene.overlay_vertices.data(),
+                  size_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
+      const float out_aspect =
+          frame.output_height ? float(frame.output_width) / float(frame.output_height) : (16.0f / 9.0f);
+      const size_t batch_count =
+          std::min<size_t>(scene.overlay_batches.size(), kMaxOverlayBatchesUpload);
+      prepared_overlays.reserve(batch_count);
+      for (size_t i = 0; i < batch_count; ++i) {
+        const auto& b = scene.overlay_batches[i];
+        if (b.vertex_count < 3 || b.first_vertex + b.vertex_count > overlay_vertex_total) {
+          continue;
+        }
+        nrhi::TextureView* tv = texture_cache_.GetOrUpload(cmd, b.tex);
+        const float rw = std::max(64.0f, b.raster_width);
+        const float rh = std::max(64.0f, b.raster_height);
+        const float guest_aspect = rw / rh;
+        float sx = 1.0f, sy = 1.0f, ox = 0.0f, oy = 0.0f;
+        if (out_aspect > guest_aspect + 0.02f) {
+          // Center 16:9 HUD cleanly inside ultrawide (21:9 / 32:9) without horizontal stretch.
+          sx = guest_aspect / out_aspect;
+          ox = (1.0f - sx) * 0.5f;
+        }
+        Overlay2DConstants ocb{};
+        ocb.viewport_map[0] = 1.0f / rw;
+        ocb.viewport_map[1] = 1.0f / rh;
+        ocb.viewport_map[2] = sx;
+        ocb.viewport_map[3] = sy;
+        ocb.viewport_off[0] = ox;
+        ocb.viewport_off[1] = oy;
+        const uint32_t cb_slot = uint32_t(prepared_overlays.size());
+        const uint64_t cb_off = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + cb_slot);
+        std::memcpy(cb_ptr + cb_off, &ocb, sizeof(ocb));
+        prepared_overlays.push_back(
+            {cb_slot, tv ? tv : texture_cache_.white_view(), b.first_vertex, b.vertex_count});
+      }
+    }
+
     // ---- Pass 0: Real-Time 2048x2048 Reversed-Z Directional Shadow Map ----
     if (shadow_tex_ && shadow_view_) {
       const nrhi::ResourceState prev_shadow = shadow_initialized_
@@ -1270,14 +1422,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     nrhi::Texture* rts[2] = {pass1_hdr, pass1_edge};
     cmd->SetRenderTargets(rts, 2, depth_tex_);
-    const float sky_clear[4] = {0.36f, 0.69f, 0.96f, 1.0f};
     const float edge_clear[4] = {0.5f, 0.5f, 1.0f, 0.0f};
     cmd->ClearRenderTarget(pass1_hdr, sky_clear);
     cmd->ClearRenderTarget(pass1_edge, edge_clear);
     cmd->ClearDepthStencil(depth_tex_, 0.0f);  // Reversed-Z far plane = 0.0!
 
-    cmd->SetViewport(0.0f, 0.0f, float(frame.output_width), float(frame.output_height), 0.0f, 1.0f);
-    cmd->SetScissor(0, 0, int32_t(frame.output_width), int32_t(frame.output_height));
+    cmd->SetViewport(0.0f, 0.0f, float(target_w_), float(target_h_), 0.0f, 1.0f);
+    cmd->SetScissor(0, 0, int32_t(target_w_), int32_t(target_h_));
     cmd->SetBindingLayout(scene_layout_);
     cmd->SetPipeline(active_scene_pipe);
     cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
@@ -1312,11 +1463,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         logged_first_game_frame_ = true;
         REXGPU_INFO(
             "SimpsonsNativeRenderer live 3D summary ({}): captured={} drawn={} (opaque={}, "
-            "alpha={}, textured={}, skinned={}), tris={}, cached_tex={}, cam=({:.1f},{:.1f},{:.1f})",
+            "alpha={}, textured={}, skinned={}), tris={}, cached_tex={}, overlays={} ({}v), "
+            "render={}x{} out={}x{}, cam=({:.1f},{:.1f},{:.1f})",
             device_->backend() == nrhi::Backend::kD3D12 ? "D3D12" : "Vulkan", scene.draws.size(),
             draw_slot, opaque_draws.size(), alpha_draws.size(), textured_draws, skinned_draws,
-            total_tris, texture_cache_.cached_count(), fcb.camera_pos[0], fcb.camera_pos[1],
-            fcb.camera_pos[2]);
+            total_tris, texture_cache_.cached_count(), prepared_overlays.size(),
+            overlay_vertex_total, target_w_, target_h_, frame.output_width, frame.output_height,
+            fcb.camera_pos[0], fcb.camera_pos[1], fcb.camera_pos[2]);
       }
     } else if (test_vb_ && test_ib_) {
       cmd->SetConstantBuffer(1, cb_buf, uint64_t(kCbStride) * 2, sizeof(DrawConstants));
@@ -1361,8 +1514,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     cmd->Transition(frame.guest_output, guest_entry_state, nrhi::ResourceState::kRenderTarget);
 
     CompositeConstants ccb{};
-    ccb.texel_size[0] = 1.0f / float(std::max(1u, frame.output_width));
-    ccb.texel_size[1] = 1.0f / float(std::max(1u, frame.output_height));
+    ccb.texel_size[0] = 1.0f / float(std::max(1u, target_w_));
+    ccb.texel_size[1] = 1.0f / float(std::max(1u, target_h_));
     ccb.texel_size[2] = float(REXCVAR_GET(native_render_ink_strength));
     ccb.texel_size[3] = float(REXCVAR_GET(native_render_debug_view));
     ccb.ink_color[0] = 0.02f;
@@ -1382,6 +1535,22 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     nrhi::TextureView* views[2] = {hdr_view_, edge_view_};
     cmd->SetTextureTable(1, views, 2);
     cmd->Draw(3, 0);
+
+    // ---- Pass 3: Native 2D HUD / Font / Canvas Overlay -> Guest Output ----
+    if (!prepared_overlays.empty()) {
+      cmd->SetBindingLayout(overlay_layout_);
+      cmd->SetPipeline(overlay_pipeline_);
+      cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+      cmd->SetVertexBuffer(0, overlay_vb_rings_[ring], 0, sizeof(CapturedOverlay2DVertex),
+                           uint64_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
+      for (const auto& ob : prepared_overlays) {
+        const uint64_t cb_off = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + ob.cb_slot);
+        cmd->SetConstantBuffer(0, cb_buf, cb_off, sizeof(Overlay2DConstants));
+        nrhi::TextureView* tex[1] = {ob.tex};
+        cmd->SetTextureTable(1, tex, 1);
+        cmd->Draw(ob.vertex_count, ob.first_vertex);
+      }
+    }
     cmd->SetRenderTargets(nullptr, 0, nullptr);
 
     // Optional GPU screenshot readback (for F5 parity & visual regression checks).
@@ -1425,8 +1594,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
 
     ++native_frames_rendered_;
-    UpdateStats(draw_slot, skinned_draws, total_tris, frame.output_width, frame.output_height,
-                true);
+    UpdateStats(draw_slot, skinned_draws, total_tris, uint32_t(prepared_overlays.size()),
+                overlay_vertex_total, target_w_, target_h_, frame.output_width,
+                frame.output_height, true);
     return true;
   }
 
@@ -1498,8 +1668,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     return slot_ref;
   }
 
-  void EnsureTargets(uint32_t width, uint32_t height, uint32_t samples) {
-    if (!device_ || width == 0 || height == 0) return;
+  void EnsureTargets(uint32_t out_width, uint32_t out_height, uint32_t samples, double scale) {
+    if (!device_ || out_width == 0 || out_height == 0) return;
+    const double clamped_scale = std::clamp(scale, 0.5, 3.0);
+    const uint32_t width =
+        std::clamp(uint32_t(std::lround(double(out_width) * clamped_scale)), 320u, 7680u);
+    const uint32_t height =
+        std::clamp(uint32_t(std::lround(double(out_height) * clamped_scale)), 180u, 4320u);
     if (width == target_w_ && height == target_h_ && samples == active_msaa_ && hdr_tex_) return;
     DestroyTargets();
 
@@ -1656,8 +1831,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     return &inserted->second;
   }
 
-  void UpdateStats(uint32_t draws, uint32_t skinned_draws, uint32_t tris, uint32_t w, uint32_t h,
-                   bool served) {
+  void UpdateStats(uint32_t draws, uint32_t skinned_draws, uint32_t tris,
+                   uint32_t overlay_batches, uint32_t overlay_verts, uint32_t rw, uint32_t rh,
+                   uint32_t w, uint32_t h, bool served) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.active = rex::graphics::IsNativeRenderActive();
     stats_.served_last_frame = served;
@@ -1665,9 +1841,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     stats_.last_captured_draws = draws;
     stats_.last_skinned_draws = skinned_draws;
     stats_.last_drawn_triangles = tris;
+    stats_.last_overlay_batches = overlay_batches;
+    stats_.last_overlay_vertices = overlay_verts;
     stats_.cached_meshes = uint32_t(mesh_cache_.size());
     stats_.cached_textures = texture_cache_.cached_count();
     stats_.msaa_samples = active_msaa_;
+    stats_.render_width = rw;
+    stats_.render_height = rh;
     stats_.output_width = w;
     stats_.output_height = h;
     stats_.backend_name =
@@ -1685,15 +1865,19 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   NativeTextureCache texture_cache_;
   nrhi::BindingLayout* scene_layout_ = nullptr;
   nrhi::BindingLayout* composite_layout_ = nullptr;
+  nrhi::BindingLayout* overlay_layout_ = nullptr;
   nrhi::Shader* shadow_vs_ = nullptr;
   nrhi::Shader* scene_vs_ = nullptr;
   nrhi::Shader* scene_ps_ = nullptr;
   nrhi::Shader* comp_vs_ = nullptr;
   nrhi::Shader* comp_ps_ = nullptr;
+  nrhi::Shader* overlay_vs_ = nullptr;
+  nrhi::Shader* overlay_ps_ = nullptr;
   nrhi::Pipeline* shadow_pipeline_ = nullptr;
   nrhi::Pipeline* scene_pipelines_[4]{};  // Opaque: 1x, 2x, 4x, 8x
   nrhi::Pipeline* alpha_pipelines_[4]{};  // Alpha-blended: 1x, 2x, 4x, 8x
   nrhi::Pipeline* composite_pipeline_ = nullptr;
+  nrhi::Pipeline* overlay_pipeline_ = nullptr;
 
   nrhi::Texture* shadow_tex_ = nullptr;
   nrhi::TextureView* shadow_view_ = nullptr;
@@ -1716,6 +1900,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   uint8_t* cb_mapped_[kUploadRingFrames]{};
   nrhi::Buffer* bone_rings_[kUploadRingFrames]{};
   uint8_t* bone_mapped_[kUploadRingFrames]{};
+  nrhi::Buffer* overlay_vb_rings_[kUploadRingFrames]{};
+  uint8_t* overlay_vb_mapped_[kUploadRingFrames]{};
   std::vector<nrhi::Buffer*> transient_uploads_;
   std::unordered_map<MeshKey, CachedGpuMesh, MeshKeyHash> mesh_cache_;
 
@@ -1763,14 +1949,17 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
       ImGui::Text("Mode: %s",
                   fallback ? "FALLBACK -> Emulated (Xenos)"
                            : (native_on ? "Native RW4.5 (F5 to compare)" : "Emulated (Xenos)"));
-      ImGui::Text("RHI Backend: %s (%ux%u, %ux MSAA)", stats.backend_name, stats.output_width,
-                  stats.output_height, stats.msaa_samples);
+      ImGui::Text("RHI Backend: %s (3D %ux%u -> %ux%u, %ux MSAA)", stats.backend_name,
+                  stats.render_width, stats.render_height, stats.output_width, stats.output_height,
+                  stats.msaa_samples);
       ImGui::Text("Native Frames: %llu | Served Last: %s",
                   static_cast<unsigned long long>(stats.native_frames_rendered),
                   stats.served_last_frame ? "yes" : "yielded");
       ImGui::Text("Submeshes: %u (skinned: %u) | Triangles: %u", stats.last_captured_draws,
                   stats.last_skinned_draws, stats.last_drawn_triangles);
-      ImGui::Text("GPU Caches: %u meshes, %u textures", stats.cached_meshes, stats.cached_textures);
+      ImGui::Text("2D Overlays: %u batches (%u verts) | Caches: %u meshes, %u tex",
+                  stats.last_overlay_batches, stats.last_overlay_vertices, stats.cached_meshes,
+                  stats.cached_textures);
 
       if (ImGui::Button("Toggle Native / Emulated (F5)")) {
         rex::graphics::ToggleNativeRender();
@@ -1787,9 +1976,19 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
         REXCVAR_SET(native_render_msaa, msaa_vals[msaa_idx]);
       }
 
+      float scale = float(REXCVAR_GET(native_render_scale));
+      if (ImGui::SliderFloat("Render Scale", &scale, 0.5f, 3.0f, "%.2fx")) {
+        REXCVAR_SET(native_render_scale, double(scale));
+      }
+
       bool shadows = REXCVAR_GET(native_render_shadows);
       if (ImGui::Checkbox("2048px PCF Shadows", &shadows)) {
         REXCVAR_SET(native_render_shadows, shadows);
+      }
+      ImGui::SameLine();
+      bool overlays = REXCVAR_GET(native_render_overlay_2d);
+      if (ImGui::Checkbox("2D HUD Overlays", &overlays)) {
+        REXCVAR_SET(native_render_overlay_2d, overlays);
       }
 
       float ink = float(REXCVAR_GET(native_render_ink_strength));

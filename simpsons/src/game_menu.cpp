@@ -700,10 +700,13 @@ class GameMenu final : public rex::ui::WindowInputListener {
       case Page::kNativeRenderer:
         Toggle("Native renderer (F5)", "native_guest_renderer", Apply::kGame);
         Select("Native MSAA", "native_render_msaa", "1|1x (Off);2|2x;4|4x;8|8x", Apply::kGame);
+        Select("Render scale", "native_render_scale",
+               "0.5|50%;0.75|75%;1|100%;1.25|125%;1.5|150%;2|200%;3|300%", Apply::kGame);
         Toggle("2048px PCF shadows", "native_render_shadows", Apply::kGame);
         Slider("Ink outline strength", "native_render_ink_strength", 0, 1, .05f, Apply::kGame);
         Select("Native ultrawide", "native_render_ultrawide_aspect",
                "0|Auto;1.6|16:10;2.3333|21:9;3.5556|32:9", Apply::kGame);
+        Toggle("2D HUD overlays", "native_render_overlay_2d", Apply::kGame);
         Toggle("Native inspector HUD", "native_render_hud", Apply::kGame);
         break;
       case Page::kDisplay:
