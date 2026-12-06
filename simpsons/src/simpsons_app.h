@@ -5,8 +5,11 @@
 #pragma once
 
 
+#include <cstdlib>
+#include <rex/filesystem.h>
 #include <rex/rex_app.h>
 #include <rex/runtime.h>
+#include <rex/ui/window.h>
 #include "achievements.h"
 #include "console_mode.h"
 #include "game_menu.h"
@@ -14,6 +17,7 @@
 #include "game_canvas.h"
 #include "game_thread.h"
 #include "host_memory.h"
+#include "iso_installer.h"
 #include "debug_menu.h"
 #include "saves.h"
 #include "snapshot.h"
@@ -45,8 +49,11 @@ void ApplyEyeShadingOptions(rex::memory::Memory* memory);
 // physics_step.cpp: sets the Havok step threshold in the loaded image.
 void ApplyPhysicsStepOptions(rex::memory::Memory* memory);
 
-// frame_pacing.cpp: master pure console-accurate 30 FPS toggle.
+// frame_pacing.cpp: master pure console-accurate 30 FPS toggle & Auto-VRR cap.
 REXCVAR_DECLARE(bool, original_console_mode);
+void ConfigureAutoVrrFrameCap(double display_refresh_hz, double auto_cap_hz);
+REXCVAR_DECLARE(std::string, simpsons_prepare_iso);
+REXCVAR_DECLARE(std::string, game_data_root);
 
 class SimpsonsApp : public rex::ReXApp {
  public:
@@ -58,7 +65,31 @@ class SimpsonsApp : public rex::ReXApp {
         PPCImageConfig));
   }
 
+  std::optional<rex::PathConfig> OnFinalizePaths(
+      const rex::PathConfig& defaults,
+      std::function<void(rex::PathConfig)> resume) override {
+    if (!simpsons::iso_installer::IsGameInstalled(defaults.game_data_root, PPCImageConfig) &&
+        imgui_drawer()) {
+      REXLOG_INFO("No verified default.xex in '{}' — opening native ISO setup wizard",
+                  defaults.game_data_root.string());
+      simpsons::iso_installer::ShowIsoInstallWizard(imgui_drawer(), defaults, PPCImageConfig,
+                                                    std::move(resume));
+      return std::nullopt;
+    }
+    return defaults;
+  }
+
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    const std::string prepare_iso = REXCVAR_GET(simpsons_prepare_iso);
+    if (!prepare_iso.empty()) {
+      const std::filesystem::path target_root =
+          paths.game_data_root.empty()
+              ? (rex::filesystem::GetExecutableFolder() / "extracted")
+              : paths.game_data_root;
+      const int rc = simpsons::iso_installer::RunIsoPrepare(
+          rex::to_path(prepare_iso), target_root, PPCImageConfig);
+      std::exit(rc);
+    }
     const std::string quick = rex::cvar::GetFlagByName("quick_launch_level");
     const std::string preview = rex::cvar::GetFlagByName("mods_editor_preview");
     if (!quick.empty() && preview != "true") {
@@ -95,6 +126,10 @@ class SimpsonsApp : public rex::ReXApp {
     if (simpsons::ConsoleAccurateMode()) {
       REXLOG_INFO("original_console_mode enabled: skipping enhancement, modkit, and UI hooks");
       return;
+    }
+    if (window()) {
+      const double refresh_hz = window()->GetDisplayRefreshRateHz();
+      ConfigureAutoVrrFrameCap(refresh_hz, rex::ui::Window::AutoFrameCapHz(refresh_hz));
     }
     // Before anything takes guest memory for itself.
     host_memory::Init(runtime()->memory());

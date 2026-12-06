@@ -44,6 +44,8 @@ class Win32Window : public Window {
 
   void* GetNativeWindowHandle() const override { return reinterpret_cast<void*>(hwnd_); }
 
+  double GetDisplayRefreshRateHz() const override;
+
   uint32_t GetMediumDpi() const override;
 
  protected:

@@ -39,6 +39,8 @@ class GTKWindow : public Window {
 
   bool ReportsRelativeMouseMotion() const override { return true; }
 
+  double GetDisplayRefreshRateHz() const override;
+
  protected:
   bool OpenImpl() override;
   void RequestCloseImpl() override;

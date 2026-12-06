@@ -290,6 +290,23 @@ class Window {
   /// Valid after Open() returns successfully.
   virtual void* GetNativeWindowHandle() const { return nullptr; }
 
+  /// Returns the active display refresh rate in Hz for the monitor containing
+  /// this window, or 0.0 if unavailable.
+  virtual double GetDisplayRefreshRateHz() const { return 0.0; }
+
+  /// Computes a VRR-friendly frame cap slightly below `refresh_hz` so
+  /// variable-refresh-rate panels avoid beat-sampling and tearing jitter
+  /// (margin = max(4.0 Hz, 5% of refresh_hz)). Returns 0.0 when `refresh_hz`
+  /// is unknown or <= 30 Hz.
+  static double AutoFrameCapHz(double refresh_hz) {
+    if (refresh_hz <= 30.0) {
+      return 0.0;
+    }
+    const double margin = (refresh_hz * 0.05 > 4.0) ? (refresh_hz * 0.05) : 4.0;
+    const double capped = refresh_hz - margin;
+    return capped >= 30.0 ? capped : 30.0;
+  }
+
   // Desired state stored by the common Window, externally modifiable, read-only
   // in the implementation.
   void SetMainMenu(std::unique_ptr<MenuItem> new_main_menu);
