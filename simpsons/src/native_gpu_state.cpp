@@ -1,6 +1,7 @@
 #include "console_mode.h"
 #include "native_gpu_recomp_overrides.h"
 #include "native_gpu_state.h"
+#include "native/scene_capture.h"
 #include "native_gpu_samplers.h"
 #include "native_gpu_conditional.h"
 #include "native_gpu_initialization.h"
@@ -215,6 +216,7 @@ REX_FUNC(sub_82445578) {
 }
 
 REX_FUNC(sub_824408E0) {
+  simpsons::native::RecordBoundTexture(base, ctx.r4.u32, ctx.r5.u32);
   if (!ShaderLinkageEnabled() || !simpsons::native_gpu_calls::BindTextureResource(ctx, base))
     __imp__sub_824408E0(ctx, base);
 }

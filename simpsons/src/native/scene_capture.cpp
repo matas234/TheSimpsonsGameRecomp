@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/logging.h>
@@ -26,6 +28,8 @@
 //  - sub_82701448: secondary/variant mesh draw
 //  - sub_82701638: special/effect mesh draw
 //  - sub_826FE7C8: skinning bone matrix palette builder (returns ptr to 64-byte matrices)
+REX_EXTERN(__imp__sub_826FF4C8);
+REX_EXTERN(sub_826FF4C8);
 REX_EXTERN(__imp__sub_82701220);
 REX_EXTERN(sub_82701220);
 REX_EXTERN(__imp__sub_82700318);
@@ -59,17 +63,40 @@ constexpr uint32_t kAtomicFrameOffset = 4;
 constexpr uint32_t kAtomicGeometryOffset = 24;
 constexpr uint32_t kGeometryMaterialsOffset = 36;
 constexpr uint32_t kMaterialTextureOffset = 0;
-constexpr uint32_t kMaterialColorOffset = 4;
+
+// EA RenderWare material plugin offset global (lis r20,-32041 + lwz -10220(r20)).
+constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
 
 constexpr size_t kMaxCapturedDrawsPerFrame = 4096;
 constexpr size_t kMaxCapturedBonesPerFrame = 16384;
+constexpr uint32_t kMaxSamplers = 16;
 
 struct LastSkinPalette {
   uint32_t atomic = 0;
   uint32_t bone_count = 0;
   uint32_t palette_addr = 0;
 };
+
+struct ActiveMeshScope {
+  bool active = false;
+  bool skinned = false;
+  uint32_t mesh_section = 0;
+  uint32_t atomic = 0;
+  uint32_t total_submeshes = 0;
+  uint32_t submesh_array = 0;
+  uint32_t section_bone_count = 0;
+  uint32_t mat_list = 0;
+  CapturedMeshAlloc alloc{};
+  std::array<float, 16> world{};
+  uint32_t shared_bone_offset = 0;
+  uint32_t shared_bone_count = 0;
+  bool shared_bones_uploaded = false;
+  uint32_t recorded_draws = 0;
+};
+
 thread_local LastSkinPalette t_last_skin_palette{};
+thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
+thread_local ActiveMeshScope t_active_scope{};
 
 rex::Runtime* g_runtime = nullptr;
 std::atomic<bool> g_capture_ready{false};
@@ -125,6 +152,167 @@ bool LoadBoneMatrix4x4(const uint8_t* base, uint32_t addr, std::array<float, 16>
   return true;
 }
 
+bool CaptureTextureFromFetchDwords(const std::array<uint32_t, 6>& raw_fetch, uint32_t tag_addr,
+                                   uint32_t known_alloc, bool already_physical,
+                                   CapturedTextureInfo& tex_out) {
+  std::array<uint32_t, 6> fetch = raw_fetch;
+  if (!already_physical) {
+    auto to_physical = [](uint32_t word) -> uint32_t {
+      return (word & 0x1FFFFFFFu) + (((word >> 20) + 512u) & 0x1000u);
+    };
+    fetch[1] = (to_physical(fetch[1]) & ~4095u) | (fetch[1] & 4095u);
+    fetch[5] = (to_physical(fetch[5]) & ~4095u) | (fetch[5] & 4095u);
+  }
+
+  const uint32_t dim = (fetch[5] >> 9) & 3u;
+  if (dim != 1u) {
+    return false;
+  }
+  const uint32_t w = (fetch[2] & 8191u) + 1u;
+  const uint32_t h = ((fetch[2] >> 13) & 8191u) + 1u;
+  const uint32_t phys = fetch[1] & ~4095u;
+  if (w == 0 || w > 4096 || h == 0 || h > 4096 || phys == 0 || phys >= 0x20000000u) {
+    return false;
+  }
+
+  uint32_t alloc = known_alloc;
+  if (alloc == 0) {
+    const uint64_t aw = (uint64_t(w) + 127ull) & ~127ull;
+    const uint64_t ah = (uint64_t(h) + 127ull) & ~127ull;
+    alloc = uint32_t(std::min<uint64_t>(aw * ah * 8ull, 32ull << 20));
+  }
+
+  tex_out.valid = true;
+  tex_out.is_physical = true;
+  tex_out.raster_addr = tag_addr;
+  tex_out.pixels_addr = phys;
+  tex_out.allocation_bytes = alloc;
+  tex_out.width = w;
+  tex_out.height = h;
+  tex_out.fetch = fetch;
+  return true;
+}
+
+bool CaptureTextureFromDeviceSlot(const uint8_t* base, uint32_t device_addr, uint32_t slot,
+                                  CapturedTextureInfo& tex_out) {
+  if (!device_addr || slot >= 32) {
+    return false;
+  }
+  // Matches native_gpu_state::PlanStateAt (register 0x4800):
+  // device + 1152 + slot * 24 holds the live 6-dword physical Xenos fetch constant
+  // directly (even when EA's shader binder bypasses device + 12536 + slot * 4).
+  const uint32_t fetch_addr = device_addr + 1152u + slot * 24u;
+  if (!IsGuestRangeReadable(fetch_addr, 24)) {
+    return false;
+  }
+  std::array<uint32_t, 6> fetch{};
+  for (uint32_t i = 0; i < 6; ++i) {
+    fetch[i] = LoadGuestU32(base, fetch_addr + i * 4);
+  }
+  // Xenos fetch constant type (bits 0..1 of dword 0): 2 = kTexture.
+  if ((fetch[0] & 3u) != 2u) {
+    return false;
+  }
+  return CaptureTextureFromFetchDwords(fetch, fetch_addr, 0, true, tex_out);
+}
+
+bool CaptureTextureFromD3DBase(const uint8_t* base, uint32_t d3d_tex_addr,
+                               CapturedTextureInfo& tex_out) {
+  if (!d3d_tex_addr || !IsGuestRangeReadable(d3d_tex_addr, 52)) {
+    return false;
+  }
+  std::array<uint32_t, 6> fetch{};
+  for (uint32_t i = 0; i < 6; ++i) {
+    fetch[i] = LoadGuestU32(base, d3d_tex_addr + 28 + i * 4);
+  }
+  uint32_t alloc = 0;
+  const uint32_t w = (fetch[2] & 8191u) + 1u;
+  const uint32_t h = ((fetch[2] >> 13) & 8191u) + 1u;
+  if (d3d_tex_addr >= 84 && IsGuestRangeReadable(d3d_tex_addr - 84, 84)) {
+    const uint32_t rw_w = LoadGuestU32(base, d3d_tex_addr - 84 + 12);
+    const uint32_t rw_h = LoadGuestU32(base, d3d_tex_addr - 84 + 16);
+    const uint32_t rw_alloc = LoadGuestU32(base, d3d_tex_addr - 84 + 68);
+    if (rw_w == w && rw_h == h && rw_alloc > 0 && rw_alloc <= (32u << 20)) {
+      alloc = rw_alloc;
+    }
+  }
+  return CaptureTextureFromFetchDwords(fetch, d3d_tex_addr, alloc, false, tex_out);
+}
+
+bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uint32_t shader_idx,
+                                 CapturedTextureInfo& tex_out) {
+  if (!mesh_section || !IsGuestRangeReadable(mesh_section, 56)) {
+    return false;
+  }
+  const uint32_t param_table = LoadGuestU32(base, mesh_section + 52);
+  if (!param_table || !IsGuestRangeReadable(param_table, 16)) {
+    return false;
+  }
+  const uint32_t table_count = LoadGuestU32(base, param_table + 0);
+  if (shader_idx >= table_count || table_count > 1024) {
+    return false;
+  }
+  const uint32_t slot_addr = param_table + (shader_idx + 3u) * 4u;
+  if (!IsGuestRangeReadable(slot_addr, 4)) {
+    return false;
+  }
+  const uint32_t shader_blk = LoadGuestU32(base, slot_addr);
+  if (!shader_blk || !IsGuestRangeReadable(shader_blk, 24)) {
+    return false;
+  }
+  const uint32_t flags = LoadGuestU32(base, shader_blk + 12);
+  const uint32_t params_arr = LoadGuestU32(base, shader_blk + 20);
+  if (!params_arr) {
+    return false;
+  }
+
+  auto try_param_index = [&](uint32_t p_idx) -> bool {
+    const uint32_t entry = params_arr + p_idx * 12u;
+    if (!IsGuestRangeReadable(entry, 12)) {
+      return false;
+    }
+    // sub_82831A38: low byte == 1 identifies a texture parameter; *(entry[8] + 4) is D3DBaseTexture*.
+    if ((LoadGuestU32(base, entry + 0) & 0xFFu) != 1u) {
+      return false;
+    }
+    const uint32_t holder = LoadGuestU32(base, entry + 8);
+    if (!holder || !IsGuestRangeReadable(holder, 8)) {
+      return false;
+    }
+    const uint32_t tex_ptr = LoadGuestU32(base, holder + 4);
+    if (!tex_ptr) {
+      return false;
+    }
+    CapturedTextureInfo cand{};
+    if (CaptureTextureFromD3DBase(base, tex_ptr, cand) ||
+        CaptureTextureFromD3DBase(base, tex_ptr + 84u, cand)) {
+      if (cand.width >= 16 && cand.height >= 16 && !(cand.width == 64 && cand.height == 8)) {
+        const uint32_t fmt = cand.fetch[1] & 63u;
+        if (fmt != 54u && fmt != 55u) {
+          tex_out = cand;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  // Primary diffuse texture parameter index from sub_82706130 / sub_827017A8: (flags >> 5) & 0x1F.
+  const uint32_t diffuse_idx = (flags >> 5) & 0x1Fu;
+  if (diffuse_idx < 31u && try_param_index(diffuse_idx)) {
+    return true;
+  }
+  // Fallback: scan remaining texture parameters in the block.
+  const uint32_t param_count = (flags >> 10) & 0x1Fu;
+  for (uint32_t i = 0; i < param_count; ++i) {
+    if (i == diffuse_idx) continue;
+    if (try_param_index(i)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
   if (!mat_ptr || !IsGuestRangeReadable(mat_ptr, 12)) {
     return;
@@ -137,38 +325,7 @@ void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextu
   if (!rw_raster || !IsGuestRangeReadable(rw_raster, 136)) {
     return;
   }
-  const uint32_t w = LoadGuestU32(base, rw_raster + 12);
-  const uint32_t h = LoadGuestU32(base, rw_raster + 16);
-  const uint32_t alloc = LoadGuestU32(base, rw_raster + 68);
-  uint32_t pixels = LoadGuestU32(base, rw_raster + 72);
-  if (w == 0 || w > 4096 || h == 0 || h > 4096 || alloc == 0 || alloc > (32u << 20)) {
-    return;
-  }
-  std::array<uint32_t, 6> fetch{};
-  for (uint32_t i = 0; i < 6; ++i) {
-    fetch[i] = LoadGuestU32(base, rw_raster + 112 + i * 4);
-  }
-  // Verify fetch header dimensions agree with raster dimensions.
-  const uint32_t fetch_w = (fetch[2] & 8191u) + 1u;
-  const uint32_t fetch_h = ((fetch[2] >> 13) & 8191u) + 1u;
-  if (fetch_w != w || fetch_h != h) {
-    return;
-  }
-  if (!pixels || !IsGuestRangeReadable(pixels, alloc)) {
-    const uint32_t phys = (fetch[1] & ~4095u) | 0xA0000000u;
-    if (IsGuestRangeReadable(phys, alloc)) {
-      pixels = phys;
-    } else {
-      return;
-    }
-  }
-  tex_out.valid = true;
-  tex_out.raster_addr = rw_raster;
-  tex_out.pixels_addr = pixels;
-  tex_out.allocation_bytes = alloc;
-  tex_out.width = w;
-  tex_out.height = h;
-  tex_out.fetch = fetch;
+  CaptureTextureFromD3DBase(base, rw_raster + 84, tex_out);
 }
 
 void CaptureCameraLocked(const uint8_t* base, CapturedCamera& cam) {
@@ -232,24 +389,53 @@ void RecordSkinPaletteResult(uint32_t atomic, uint32_t bone_count, uint32_t pale
   t_last_skin_palette = {atomic, bone_count, palette_addr};
 }
 
-void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
-                           int32_t start_submesh, int32_t submesh_count, bool skinned) {
+void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transparent,
+                       float& alpha_cutout, bool& two_sided) {
+  is_transparent = false;
+  alpha_cutout = 0.0f;
+  two_sided = false;
+  if (!mat_ptr || !IsGuestRangeReadable(kEaMaterialPluginOffsetAddr, 4)) {
+    return;
+  }
+  const uint32_t plugin_off = LoadGuestU32(base, kEaMaterialPluginOffsetAddr);
+  if (!plugin_off || plugin_off > 4096) {
+    return;
+  }
+  const uint32_t ea_mat = mat_ptr + plugin_off;
+  if (!IsGuestRangeReadable(ea_mat, 8)) {
+    return;
+  }
+  const uint8_t* p = GuestToHost(base, ea_mat);
+  const uint16_t flags = uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
+  const uint8_t cull_flag = p[3];
+  // Matches sub_82700B40 & sub_82701220:
+  //  - 0x0900 (2304): alpha-blend enable (SRCBLEND / DESTBLEND)
+  //  - 0x0008: Z-write disable (transparent/decal)
+  //  - 0x0004: alpha-test / cutout
+  is_transparent = ((flags & 0x0900u) != 0) || ((flags & 0x0008u) != 0);
+  alpha_cutout = (!is_transparent && (flags & 0x0004u) != 0) ? 0.5f : 0.0f;
+  two_sided = (cull_flag != 0);
+}
+
+bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
+                          bool skinned, ActiveMeshScope& prev_out) {
+  prev_out = t_active_scope;
+  t_active_scope = {};
   if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
       !rex::graphics::IsNativeRenderActive()) {
-    return;
+    return false;
   }
   if (!mesh_section || !atomic || !IsGuestRangeReadable(mesh_section, 44) ||
       !IsGuestRangeReadable(atomic, 32)) {
-    return;
+    return false;
   }
-
   const uint32_t alloc_addr = LoadGuestU32(base, mesh_section + 12);
   const uint32_t total_submeshes = LoadGuestU32(base, mesh_section + 16);
   const uint32_t submesh_array = LoadGuestU32(base, mesh_section + 20);
   const uint32_t section_bone_count = LoadGuestU32(base, mesh_section + 36);
   if (!alloc_addr || !total_submeshes || total_submeshes > 512 || !submesh_array ||
       !IsGuestRangeReadable(alloc_addr, 48)) {
-    return;
+    return false;
   }
 
   CapturedMeshAlloc alloc{};
@@ -262,12 +448,11 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
   alloc.index_byte_size = LoadGuestU32(base, alloc_addr + 20);
   alloc.index_format = LoadGuestU32(base, alloc_addr + 24);
   alloc.index_bytes_addr = LoadGuestU32(base, alloc_addr + 28);
-
   if (alloc.vertex_stride < 12 || alloc.vertex_stride > 256 || alloc.vertex_byte_size < 12 ||
       alloc.vertex_byte_size > (16u << 20) || alloc.decl_count == 0 || alloc.decl_count > 32 ||
       !alloc.decl_addr || !alloc.vertex_bytes_addr || alloc.index_byte_size < 6 ||
       alloc.index_byte_size > (16u << 20) || !alloc.index_bytes_addr) {
-    return;
+    return false;
   }
 
   std::array<float, 16> world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
@@ -284,142 +469,21 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
     mat_list = LoadGuestU32(base, geom + kGeometryMaterialsOffset);
   }
 
-  const uint32_t begin_idx = start_submesh < 0 ? 0u : uint32_t(start_submesh);
-  const uint32_t end_idx =
-      submesh_count < 0 ? total_submeshes
-                        : std::min(total_submeshes, begin_idx + uint32_t(submesh_count));
-  if (begin_idx >= end_idx) {
-    return;
-  }
+  t_active_scope.active = true;
+  t_active_scope.skinned = skinned || (section_bone_count > 0 && section_bone_count <= 256);
+  t_active_scope.mesh_section = mesh_section;
+  t_active_scope.atomic = atomic;
+  t_active_scope.total_submeshes = total_submeshes;
+  t_active_scope.submesh_array = submesh_array;
+  t_active_scope.section_bone_count = section_bone_count;
+  t_active_scope.mat_list = mat_list;
+  t_active_scope.alloc = alloc;
+  t_active_scope.world = world;
+  return true;
+}
 
-  const bool has_skin_palette = skinned && t_last_skin_palette.atomic == atomic &&
-                                t_last_skin_palette.palette_addr != 0 && section_bone_count > 0 &&
-                                section_bone_count <= 256;
-
-  std::lock_guard<std::mutex> lock(g_scene_mutex);
-  if (!g_accumulating.camera.valid) {
-    CaptureCameraLocked(base, g_accumulating.camera);
-  }
-
-  // Upload whole-skeleton bone palette once if <= 64 bones.
-  uint32_t shared_bone_offset = 0;
-  uint32_t shared_bone_count = 0;
-  if (has_skin_palette && section_bone_count <= 64 &&
-      g_accumulating.bones.size() + section_bone_count <= kMaxCapturedBonesPerFrame) {
-    const uint32_t base_off = uint32_t(g_accumulating.bones.size());
-    bool ok = true;
-    for (uint32_t b = 0; b < section_bone_count; ++b) {
-      std::array<float, 16> m{};
-      if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + b * 64, m)) {
-        ok = false;
-        break;
-      }
-      g_accumulating.bones.push_back(m);
-    }
-    if (ok) {
-      shared_bone_offset = base_off;
-      shared_bone_count = section_bone_count;
-    } else {
-      g_accumulating.bones.resize(base_off);
-    }
-  }
-
-  for (uint32_t i = begin_idx; i < end_idx; ++i) {
-    if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
-      break;
-    }
-    const uint32_t sub_addr = submesh_array + i * 36;
-    if (!IsGuestRangeReadable(sub_addr, 36)) {
-      continue;
-    }
-    const uint32_t mat_index = LoadGuestU32(base, sub_addr + 0);
-    const uint32_t prim_type = LoadGuestU32(base, sub_addr + 12);
-    const int32_t base_vertex = int32_t(LoadGuestU32(base, sub_addr + 16));
-    const uint32_t start_index = LoadGuestU32(base, sub_addr + 20);
-    const uint32_t prim_count = LoadGuestU32(base, sub_addr + 24);
-    if (prim_count == 0 || prim_count > 500000) {
-      continue;
-    }
-
-    CapturedDrawItem item{};
-    item.mesh = alloc;
-    item.world = world;
-    item.object_id = (atomic ^ (mat_index * 2654435761u)) & 0xFFFFu;
-    item.prim_type = prim_type;
-    item.base_vertex = base_vertex;
-    item.start_index = start_index;
-    item.prim_count = prim_count;
-    item.skinned = skinned;
-
-    if (shared_bone_count > 0) {
-      item.bone_offset = shared_bone_offset;
-      item.bone_count = shared_bone_count;
-    } else if (has_skin_palette && section_bone_count > 64) {
-      // Per-submesh bone-run remap matching sub_826FE710(run_count, run_table, palette).
-      const uint32_t run_count = LoadGuestU32(base, sub_addr + 28);
-      const uint32_t run_table = LoadGuestU32(base, sub_addr + 32);
-      if (run_count > 0 && run_count <= 64 && run_table &&
-          IsGuestRangeReadable(run_table, run_count * 2)) {
-        const uint32_t base_off = uint32_t(g_accumulating.bones.size());
-        const uint8_t* runs = GuestToHost(base, run_table);
-        uint32_t copied = 0;
-        bool ok = true;
-        for (uint32_t r = 0; r < run_count && ok; ++r) {
-          const uint32_t first_bone = runs[r * 2 + 0];
-          const uint32_t count = runs[r * 2 + 1];
-          for (uint32_t k = 0; k < count; ++k) {
-            if (copied >= 64 || g_accumulating.bones.size() >= kMaxCapturedBonesPerFrame) {
-              ok = false;
-              break;
-            }
-            std::array<float, 16> m{};
-            if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + (first_bone + k) * 64,
-                                   m)) {
-              ok = false;
-              break;
-            }
-            g_accumulating.bones.push_back(m);
-            ++copied;
-          }
-        }
-        if (ok && copied > 0) {
-          item.bone_offset = base_off;
-          item.bone_count = copied;
-        } else {
-          g_accumulating.bones.resize(base_off);
-        }
-      }
-    }
-
-    bool got_color = false;
-    if (mat_list && mat_index < 256 && IsGuestRangeReadable(mat_list + mat_index * 4, 4)) {
-      const uint32_t mat_ptr = LoadGuestU32(base, mat_list + mat_index * 4);
-      if (mat_ptr && IsGuestRangeReadable(mat_ptr, 12)) {
-        CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
-        const uint8_t* rgba = GuestToHost(base, mat_ptr + kMaterialColorOffset);
-        if (rgba[0] || rgba[1] || rgba[2]) {
-          item.base_color[0] = float(rgba[0]) / 255.0f;
-          item.base_color[1] = float(rgba[1]) / 255.0f;
-          item.base_color[2] = float(rgba[2]) / 255.0f;
-          item.base_color[3] = rgba[3] ? (float(rgba[3]) / 255.0f) : 1.0f;
-          got_color = true;
-        }
-      }
-    }
-    if (!got_color) {
-      if (item.albedo_tex.valid) {
-        item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
-      } else {
-        const uint32_t h = (alloc_addr >> 4) ^ (mat_index * 0x9E3779B9u);
-        item.base_color[0] = 0.45f + 0.45f * float((h >> 0) & 0xFF) / 255.0f;
-        item.base_color[1] = 0.45f + 0.45f * float((h >> 8) & 0xFF) / 255.0f;
-        item.base_color[2] = 0.40f + 0.45f * float((h >> 16) & 0xFF) / 255.0f;
-        item.base_color[3] = 1.0f;
-      }
-    }
-
-    g_accumulating.draws.push_back(item);
-  }
+void EndActiveMeshScope(const ActiveMeshScope& prev) {
+  t_active_scope = prev;
 }
 
 }  // namespace
@@ -443,11 +507,191 @@ void ShutdownSceneCapture() {
   g_published.bones.clear();
 }
 
+void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_addr) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || sampler >= kMaxSamplers ||
+      ConsoleAccurateMode() || !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (!d3d_tex_addr) {
+    t_bound_textures[sampler] = {};
+    return;
+  }
+  CapturedTextureInfo info{};
+  if (CaptureTextureFromD3DBase(base, d3d_tex_addr, info)) {
+    t_bound_textures[sampler] = info;
+  } else {
+    t_bound_textures[sampler] = {};
+  }
+}
+
+void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                                    uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
+                                    uint32_t prim_count) {
+  (void)caller_lr;
+  if (!t_active_scope.active || prim_count == 0 || prim_count > 500000) {
+    return;
+  }
+
+  // Locate matching submesh descriptor in the active EA mesh section.
+  uint32_t mat_index = 0;
+  uint32_t shader_index = 0;
+  uint32_t matched_sub_addr = 0;
+  for (uint32_t i = 0; i < t_active_scope.total_submeshes; ++i) {
+    const uint32_t sub_addr = t_active_scope.submesh_array + i * 36;
+    if (!IsGuestRangeReadable(sub_addr, 36)) {
+      continue;
+    }
+    if (LoadGuestU32(base, sub_addr + 12) == prim_type &&
+        int32_t(LoadGuestU32(base, sub_addr + 16)) == base_vertex &&
+        LoadGuestU32(base, sub_addr + 20) == start_index &&
+        LoadGuestU32(base, sub_addr + 24) == prim_count) {
+      mat_index = LoadGuestU32(base, sub_addr + 0);
+      shader_index = LoadGuestU32(base, sub_addr + 4);
+      matched_sub_addr = sub_addr;
+      break;
+    }
+  }
+
+  CapturedDrawItem item{};
+  item.mesh = t_active_scope.alloc;
+  item.world = t_active_scope.world;
+  item.object_id = (t_active_scope.atomic ^ (mat_index * 2654435761u)) & 0xFFFFu;
+  item.prim_type = prim_type;
+  item.base_vertex = base_vertex;
+  item.start_index = start_index;
+  item.prim_count = prim_count;
+  item.skinned = t_active_scope.skinned;
+
+  // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
+  //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
+  if (matched_sub_addr) {
+    CaptureEaShaderBlockTexture(base, t_active_scope.mesh_section, shader_index, item.albedo_tex);
+  }
+  // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
+  //    or live D3DDevice sampler 0 when not a screen/LUT target.
+  if (t_active_scope.mat_list && mat_index < 256 &&
+      IsGuestRangeReadable(t_active_scope.mat_list + mat_index * 4, 4)) {
+    const uint32_t mat_ptr = LoadGuestU32(base, t_active_scope.mat_list + mat_index * 4);
+    if (mat_ptr && IsGuestRangeReadable(mat_ptr, 12)) {
+      if (!item.albedo_tex.valid) {
+        CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
+      }
+      ReadMaterialFlags(base, mat_ptr, item.is_transparent, item.alpha_cutout, item.two_sided);
+    }
+  }
+  if (!item.albedo_tex.valid) {
+    CapturedTextureInfo dev0{};
+    if (CaptureTextureFromDeviceSlot(base, device_addr, 0, dev0) &&
+        !(dev0.width == 1280 && dev0.height == 720) && !(dev0.width == 64 && dev0.height == 8)) {
+      item.albedo_tex = dev0;
+    }
+  }
+
+  item.casts_shadow = !item.is_transparent;
+  if (item.albedo_tex.valid) {
+    item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
+  } else {
+    const uint32_t h = (t_active_scope.alloc.alloc_addr >> 4) ^ (mat_index * 0x9E3779B9u);
+    item.base_color[0] = 0.55f + 0.35f * float((h >> 0) & 0xFF) / 255.0f;
+    item.base_color[1] = 0.55f + 0.35f * float((h >> 8) & 0xFF) / 255.0f;
+    item.base_color[2] = 0.50f + 0.35f * float((h >> 16) & 0xFF) / 255.0f;
+    item.base_color[3] = 1.0f;
+  }
+
+  const bool has_skin_palette = t_active_scope.skinned &&
+                                t_last_skin_palette.atomic == t_active_scope.atomic &&
+                                t_last_skin_palette.palette_addr != 0 &&
+                                t_active_scope.section_bone_count > 0 &&
+                                t_active_scope.section_bone_count <= 256;
+
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (!g_accumulating.camera.valid) {
+    CaptureCameraLocked(base, g_accumulating.camera);
+  }
+  if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
+    return;
+  }
+
+  // Upload whole-skeleton bone palette once per scope if <= 64 bones.
+  if (has_skin_palette && t_active_scope.section_bone_count <= 64) {
+    if (!t_active_scope.shared_bones_uploaded &&
+        g_accumulating.bones.size() + t_active_scope.section_bone_count <=
+            kMaxCapturedBonesPerFrame) {
+      const uint32_t base_off = uint32_t(g_accumulating.bones.size());
+      bool ok = true;
+      for (uint32_t b = 0; b < t_active_scope.section_bone_count; ++b) {
+        std::array<float, 16> m{};
+        if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + b * 64, m)) {
+          ok = false;
+          break;
+        }
+        g_accumulating.bones.push_back(m);
+      }
+      if (ok) {
+        t_active_scope.shared_bone_offset = base_off;
+        t_active_scope.shared_bone_count = t_active_scope.section_bone_count;
+      } else {
+        g_accumulating.bones.resize(base_off);
+      }
+      t_active_scope.shared_bones_uploaded = true;
+    }
+    if (t_active_scope.shared_bone_count > 0) {
+      item.bone_offset = t_active_scope.shared_bone_offset;
+      item.bone_count = t_active_scope.shared_bone_count;
+    }
+  } else if (has_skin_palette && t_active_scope.section_bone_count > 64 && matched_sub_addr) {
+    // Per-submesh bone-run remap matching sub_826FE710(run_count, run_table, palette).
+    const uint32_t run_count = LoadGuestU32(base, matched_sub_addr + 28);
+    const uint32_t run_table = LoadGuestU32(base, matched_sub_addr + 32);
+    if (run_count > 0 && run_count <= 64 && run_table &&
+        IsGuestRangeReadable(run_table, run_count * 2)) {
+      const uint32_t base_off = uint32_t(g_accumulating.bones.size());
+      const uint8_t* runs = GuestToHost(base, run_table);
+      uint32_t copied = 0;
+      bool ok = true;
+      for (uint32_t r = 0; r < run_count && ok; ++r) {
+        const uint32_t first_bone = runs[r * 2 + 0];
+        const uint32_t count = runs[r * 2 + 1];
+        for (uint32_t k = 0; k < count; ++k) {
+          if (copied >= 64 || g_accumulating.bones.size() >= kMaxCapturedBonesPerFrame) {
+            ok = false;
+            break;
+          }
+          std::array<float, 16> m{};
+          if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + (first_bone + k) * 64,
+                                 m)) {
+            ok = false;
+            break;
+          }
+          g_accumulating.bones.push_back(m);
+          ++copied;
+        }
+      }
+      if (ok && copied > 0) {
+        item.bone_offset = base_off;
+        item.bone_count = copied;
+      } else {
+        g_accumulating.bones.resize(base_off);
+      }
+    }
+  }
+
+  g_accumulating.draws.push_back(item);
+  ++t_active_scope.recorded_draws;
+}
+
 const uint8_t* GetGuestMemBase() {
   if (!g_runtime || !g_runtime->memory()) {
     return nullptr;
   }
   return g_runtime->memory()->virtual_membase();
+}
+
+const uint8_t* GetPhysicalMemBase() {
+  if (!g_runtime || !g_runtime->memory()) {
+    return nullptr;
+  }
+  return g_runtime->memory()->physical_membase();
 }
 
 bool IsGuestRangeReadable(uint32_t addr, uint32_t size) {
@@ -473,17 +717,30 @@ bool IsGuestRangeReadable(uint32_t addr, uint32_t size) {
   return info.region_size >= uint64_t(offset) + size;
 }
 
-bool ConsumeCapturedScene(NativeFrameScene& out) {
+void PublishCapturedScene() {
+  if (!g_capture_ready.load(std::memory_order_acquire)) {
+    return;
+  }
   std::lock_guard<std::mutex> lock(g_scene_mutex);
-  if (!g_accumulating.draws.empty()) {
+  if (!g_accumulating.draws.empty() && g_accumulating.camera.valid) {
     g_published.sequence = ++g_sequence;
     g_published.camera = g_accumulating.camera;
     g_published.draws.swap(g_accumulating.draws);
     g_published.bones.swap(g_accumulating.bones);
-    g_accumulating.draws.clear();
-    g_accumulating.bones.clear();
-    g_accumulating.camera = {};
+  } else {
+    // No 3D gameplay meshes were submitted this frame (e.g., FMV or 2D menu):
+    // clear published scene so the native renderer yields cleanly to emulated UI.
+    g_published.camera = {};
+    g_published.draws.clear();
+    g_published.bones.clear();
   }
+  g_accumulating.draws.clear();
+  g_accumulating.bones.clear();
+  g_accumulating.camera = {};
+}
+
+bool ConsumeCapturedScene(NativeFrameScene& out) {
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
   out = g_published;
   return out.camera.valid && !out.draws.empty();
 }
@@ -499,30 +756,45 @@ REX_FUNC(sub_826FE7C8) {
   }
 }
 
+REX_FUNC(sub_826FF4C8) {
+  // sub_82740680 checks bit 6 (0x40) of 0x82D6CC98 for depth/shadow prepass vs main color pass.
+  const bool is_color_pass =
+      !simpsons::native::IsGuestRangeReadable(0x82D6CC98, 4) ||
+      ((simpsons::LoadGuestU32(base, 0x82D6CC98) & 0x40u) == 0);
+  simpsons::native::ActiveMeshScope prev{};
+  if (is_color_pass) {
+    simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
+  }
+  __imp__sub_826FF4C8(ctx, base);
+  if (is_color_pass) {
+    simpsons::native::EndActiveMeshScope(prev);
+  }
+}
+
 REX_FUNC(sub_82701220) {
-  simpsons::native::CaptureMeshSubmission(base, ctx.r3.u32, ctx.r4.u32, int32_t(ctx.r6.u32),
-                                          int32_t(ctx.r7.u32), false);
+  simpsons::native::ActiveMeshScope prev{};
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
   __imp__sub_82701220(ctx, base);
+  simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82700318) {
-  const uint32_t mesh_section = ctx.r3.u32;
-  const uint32_t atomic = ctx.r4.u32;
-  const int32_t start_sub = int32_t(ctx.r6.u32);
-  const int32_t count = int32_t(ctx.r7.u32);
-  // Run original first so sub_826FE7C8 populates the live animated bone palette.
+  simpsons::native::ActiveMeshScope prev{};
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, true, prev);
   __imp__sub_82700318(ctx, base);
-  simpsons::native::CaptureMeshSubmission(base, mesh_section, atomic, start_sub, count, true);
+  simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701448) {
-  simpsons::native::CaptureMeshSubmission(base, ctx.r3.u32, ctx.r4.u32, int32_t(ctx.r6.u32),
-                                          int32_t(ctx.r7.u32), false);
+  simpsons::native::ActiveMeshScope prev{};
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
   __imp__sub_82701448(ctx, base);
+  simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701638) {
-  simpsons::native::CaptureMeshSubmission(base, ctx.r3.u32, ctx.r4.u32, int32_t(ctx.r6.u32),
-                                          int32_t(ctx.r7.u32), false);
+  simpsons::native::ActiveMeshScope prev{};
+  simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
   __imp__sub_82701638(ctx, base);
+  simpsons::native::EndActiveMeshScope(prev);
 }

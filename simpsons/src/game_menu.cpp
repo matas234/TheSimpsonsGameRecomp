@@ -29,6 +29,7 @@
 #include <rex/cvar.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/native_guest_renderer.h>
 #include <rex/input/input_system.h>
 #include <rex/logging.h>
 #include <rex/platform.h>
@@ -81,6 +82,7 @@ enum class Page {
   kPlayer2,
   kCharacters,
   kColour,
+  kNativeRenderer,
   kExtras,
   kSaves,
   kMods,
@@ -467,8 +469,12 @@ class GameMenu final : public rex::ui::WindowInputListener {
         rex::cvar::SetFlagByName(name, value);
         window->SetFullscreen(value == "true");
       });
-    } else if (apply != Apply::kRestart)
+    } else if (apply != Apply::kRestart) {
       accepted = rex::cvar::SetFlagByName(name, value);
+      if (accepted && name == "native_guest_renderer") {
+        rex::graphics::SetNativeRenderEnabled(value == "true");
+      }
+    }
     if (!accepted)
       return;
     changed_[name] = pending_save_[name] = value;
@@ -548,7 +554,7 @@ class GameMenu final : public rex::ui::WindowInputListener {
       return Page::kPlayers;
     if (page == Page::kBindings)
       return Page::kControls;
-    if (page == Page::kCharacters || page == Page::kColour)
+    if (page == Page::kCharacters || page == Page::kColour || page == Page::kNativeRenderer)
       return Page::kGraphics;
     return Page::kPC;
   }
@@ -685,15 +691,26 @@ class GameMenu final : public rex::ui::WindowInputListener {
                Apply::kPresenter);
         Slider("CAS sharpness", "present_cas_additional_sharpness", 0, 1, .05f, Apply::kPresenter);
         Slider("FSR softness", "present_fsr_sharpness_reduction", 0, 2, .05f, Apply::kPresenter);
+        Link("Native renderer", Page::kNativeRenderer);
         if (graphics_ && graphics_->name().find("Vulkan") != std::string::npos) {
           Link("Characters", Page::kCharacters);
           Link("Colour", Page::kColour);
         }
         break;
+      case Page::kNativeRenderer:
+        Toggle("Native renderer (F5)", "native_guest_renderer", Apply::kGame);
+        Select("Native MSAA", "native_render_msaa", "1|1x (Off);2|2x;4|4x;8|8x", Apply::kGame);
+        Toggle("2048px PCF shadows", "native_render_shadows", Apply::kGame);
+        Slider("Ink outline strength", "native_render_ink_strength", 0, 1, .05f, Apply::kGame);
+        Select("Native ultrawide", "native_render_ultrawide_aspect",
+               "0|Auto;1.6|16:10;2.3333|21:9;3.5556|32:9", Apply::kGame);
+        Toggle("Native inspector HUD", "native_render_hud", Apply::kGame);
+        break;
       case Page::kDisplay:
 #if !REX_PLATFORM_ANDROID
         Toggle("Fullscreen", "fullscreen", Apply::kWindow);
 #endif
+        Toggle("Auto-VRR frame cap", "auto_vrr_frame_cap", Apply::kGame);
         Select("Frame rate", "frame_rate",
                "30|30;60|60;90|90;120|120;144|144;165|165;240|240;0|Unlimited", Apply::kGame);
         Select("Menu frame rate", "menu_frame_rate", "30|30;60|60;90|90;120|120;0|Match gameplay",
@@ -833,10 +850,10 @@ class GameMenu final : public rex::ui::WindowInputListener {
       return;
     InvalidateGameMenuPointer();
     MakeRows();
-    constexpr const char* titles[] = {"Options",  "Recomp settings",    "Graphics",     "Display",
-                                      "Sound",    "Keyboard and mouse", "Key bindings", "Players",
-                                      "Player 1", "Player 2",           "Characters",   "Colour",
-                                      "Extras",   "Saves", "Mods", "Mod settings"};
+    constexpr const char* titles[] = {
+        "Options",  "Recomp settings",    "Graphics",     "Display", "Sound",
+        "Keyboard and mouse", "Key bindings", "Players", "Player 1", "Player 2",
+        "Characters", "Colour", "Native renderer", "Extras", "Saves", "Mods", "Mod settings"};
     static_assert(std::size(titles) == size_t(Page::kModPage) + 1);
     if (title_) {
       std::string title = titles[size_t(page_)];
