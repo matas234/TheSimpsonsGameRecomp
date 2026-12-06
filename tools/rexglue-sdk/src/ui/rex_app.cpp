@@ -25,6 +25,7 @@
 #include <rex/ui/overlay/settings_overlay.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/native_guest_renderer.h>
 #if REX_HAS_VULKAN
 #include <rex/graphics/vulkan/graphics_system.h>
 #include <rex/graphics/shader_warmup.h>
@@ -518,6 +519,10 @@ bool ReXApp::SetupPresentation() {
                 std::make_unique<ui::SettingsDialog>(imgui_drawer_.get(), config_path_);
           }
         });
+        rex::ui::RegisterBind("bind_native_renderer_toggle", "F5",
+                              "Toggle between Native and Emulated renderer live", [] {
+          rex::graphics::ToggleNativeRender();
+        });
         // The frame-trace machinery (TraceWriter, RequestFrameTrace) has been
         // in the graphics system all along with nothing wired to trigger it.
         // One trace of one frame is the complete ground truth for a draw --
@@ -666,6 +671,7 @@ void ReXApp::OnDestroy() {
   rex::ui::UnregisterBind("bind_debug_overlay");
   rex::ui::UnregisterBind("bind_console");
   rex::ui::UnregisterBind("bind_settings");
+  rex::ui::UnregisterBind("bind_native_renderer_toggle");
   rex::ui::UnregisterBind("bind_controls");
 
   // ImGui cleanup (reverse of setup)
