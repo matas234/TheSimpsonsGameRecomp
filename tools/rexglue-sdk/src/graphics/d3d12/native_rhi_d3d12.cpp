@@ -1137,8 +1137,20 @@ struct D3D12NativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
   void ResolveTexture(nrhi::Texture* dst, nrhi::Texture* src) override {
     auto* d = static_cast<D3D12TextureImpl*>(dst);
     auto* s = static_cast<D3D12TextureImpl*>(src);
+    // D3D12 ResolveSubresource requires RESOLVE_SOURCE / RESOLVE_DEST while the
+    // portable nrhi contract places inputs in kCopySource / kCopyDest.
+    cp_.PushTransitionBarrier(s->raw_resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                              D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    cp_.PushTransitionBarrier(d->raw_resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                              D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    cp_.SubmitBarriers();
     cp_.GetDeferredCommandList().D3DResolveSubresource(d->raw_resource, 0, s->raw_resource, 0,
                                                        ToDxgiFormat(d->tex_format));
+    cp_.PushTransitionBarrier(s->raw_resource, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+                              D3D12_RESOURCE_STATE_COPY_SOURCE);
+    cp_.PushTransitionBarrier(d->raw_resource, D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                              D3D12_RESOURCE_STATE_COPY_DEST);
+    cp_.SubmitBarriers();
   }
 
   void CopyTextureToBuffer(nrhi::Buffer* dst, uint64_t dst_offset, uint32_t dst_row_pitch,

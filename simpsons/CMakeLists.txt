@@ -72,6 +72,7 @@ set(SIMPSONS_SOURCES
     src/iso_installer.cpp
     src/native/scene_capture.cpp
     src/native/simpsons_native_renderer.cpp
+    src/native/texture_cache.cpp
     src/debug_menu.cpp
     src/overlay.cpp
     src/pause_menu.cpp
