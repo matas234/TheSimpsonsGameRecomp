@@ -9,7 +9,9 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -31,6 +33,7 @@
 #include "../guest_memory.h"
 #include "scene_capture.h"
 #include "shaders/native_shaders.h"
+#include "texture_cache.h"
 
 REXCVAR_DEFINE_BOOL(native_render_test_scene, false, "GPU",
                     "Render a procedural Springfield cel-shaded + ink-outline test scene when "
@@ -57,6 +60,15 @@ REXCVAR_DEFINE_DOUBLE(native_render_ultrawide_aspect, 0.0, "GPU",
     .range(0.0, 4.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_INT32(native_render_msaa, 4, "GPU",
+                     "Native scene renderer MSAA sample count (1, 2, 4, or 8)")
+    .range(1, 8)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_STRING(native_capture_frame_path, "", "GPU",
+                      "Optional output BMP path to capture a native rendered frame for parity "
+                      "comparison (written once on frame >= 4)");
+
 namespace simpsons::native {
 
 namespace {
@@ -64,20 +76,24 @@ namespace {
 namespace nrhi = rex::graphics::nrhi;
 
 constexpr uint32_t kMaxDrawsPerFrameUpload = 4096;
+constexpr uint32_t kMaxBonesPerFrameUpload = 16384;
 constexpr uint32_t kUploadRingFrames = 3;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
 
-// EA RenderWare 4.5 Xbox 360 vertex declaration native types (see re/native_mesh_data.md).
+// EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
 constexpr uint32_t kDeclTypeFloat3 = 0x002A23B9;
 constexpr uint32_t kDeclTypeFloat2 = 0x002C23A5;
 constexpr uint32_t kDeclTypeNormal2_10_10_10 = 0x002A2187;
 
 struct NativeVertex {
-  float pos[3];
-  float normal[3];
-  float uv[2];
+  float pos[3];         // loc 0: POSITION (kR32G32B32_FLOAT)
+  float normal[3];      // loc 1: NORMAL (kR32G32B32_FLOAT)
+  float uv[2];          // loc 2: TEXCOORD0 (kR32G32_FLOAT)
+  float weights[4];     // loc 3: BLENDWEIGHT (kR32G32B32A32_FLOAT)
+  uint8_t indices[4];   // loc 4: BLENDINDICES (kR8G8B8A8_UINT)
+  uint8_t color[4];     // loc 5: COLOR0 (kR8G8B8A8_UNORM)
 };
-static_assert(sizeof(NativeVertex) == 32);
+static_assert(sizeof(NativeVertex) == 56);
 
 struct alignas(16) FrameConstants {
   float view_proj[16];
@@ -90,7 +106,8 @@ struct alignas(16) FrameConstants {
 struct alignas(16) DrawConstants {
   float world[16];
   float base_color[4];
-  float object_meta[4];
+  float object_meta[4];  // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
+  float skin_meta[4];    // x=bone_count
 };
 
 struct alignas(16) CompositeConstants {
@@ -130,10 +147,30 @@ struct CachedGpuMesh {
   nrhi::Buffer* ib = nullptr;
   uint32_t index_count = 0;
   uint32_t vertex_count = 0;
+  bool has_skin_attrs = false;
   bool failed = false;
 };
 
-// Row-major 4x4 matrix multiply: out = A * B
+uint32_t SanitizeMsaa(int32_t requested) {
+  if (requested >= 8) return 8;
+  if (requested >= 4) return 4;
+  if (requested >= 2) return 2;
+  return 1;
+}
+
+uint32_t MsaaSlot(uint32_t samples) {
+  switch (samples) {
+    case 2:
+      return 1;
+    case 4:
+      return 2;
+    case 8:
+      return 3;
+    default:
+      return 0;
+  }
+}
+
 void MulMat4(const float a[16], const float b[16], float out[16]) {
   float r[16]{};
   for (int row = 0; row < 4; ++row) {
@@ -145,7 +182,6 @@ void MulMat4(const float a[16], const float b[16], float out[16]) {
   std::memcpy(out, r, sizeof(r));
 }
 
-// Build view matrix from RenderWare camera world LTM (orthonormal basis + position).
 void BuildViewFromRwLtm(const std::array<float, 16>& ltm, float view_out[16], float pos_out[3]) {
   const float rx = ltm[0], ry = ltm[1], rz = ltm[2];
   const float ux = ltm[4], uy = ltm[5], uz = ltm[6];
@@ -155,7 +191,6 @@ void BuildViewFromRwLtm(const std::array<float, 16>& ltm, float view_out[16], fl
   pos_out[1] = py;
   pos_out[2] = pz;
 
-  // RenderWare camera looks down +at (+Z in view space), right = +X, up = +Y.
   const float tx = -(px * rx + py * ry + pz * rz);
   const float ty = -(px * ux + py * uy + pz * uz);
   const float tz = -(px * ax + py * ay + pz * az);
@@ -166,23 +201,18 @@ void BuildViewFromRwLtm(const std::array<float, 16>& ltm, float view_out[16], fl
   view_out[12] = tx;  view_out[13] = ty;  view_out[14] = tz;  view_out[15] = 1.0f;
 }
 
-// Reversed-Z left-handed perspective projection: near -> z=1.0, far -> z=0.0.
-// Automatically adapts horizontal view window for true native ultrawide.
 void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float far_p,
                         float out_aspect, float raster_aspect, float proj_out[16]) {
   std::memset(proj_out, 0, sizeof(float) * 16);
   const float safe_vy = std::max(1e-3f, view_win_y);
   float vx = std::max(1e-3f, view_win_x);
   if (out_aspect > 0.1f && raster_aspect > 0.1f && std::fabs(out_aspect - raster_aspect) > 0.02f) {
-    // Keep vertical FOV fixed (Hor+) and widen horizontal view window cleanly!
     vx = safe_vy * out_aspect;
   }
   const float sx = 1.0f / vx;
   const float sy = 1.0f / safe_vy;
   const float n = std::max(0.05f, near_p);
   const float f = std::max(n + 1.0f, far_p);
-  // Row-vector clip = (x*sx, y*sy, z*A + B, z), z_ndc = A + B/z:
-  // at z=n: A + B/n = 1; at z=f: A + B/f = 0 => A = -n/(f-n), B = (f*n)/(f-n)
   const float a = -n / (f - n);
   const float b = (f * n) / (f - n);
   proj_out[0] = sx;
@@ -194,13 +224,12 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
 
 void DecodePackedNormal2_10_10_10(uint32_t word, float out[3]) {
   auto unpack = [](int32_t v) -> float {
-    // Sign-extend 10-bit signed integer.
     v = (v << 22) >> 22;
     return v <= -511 ? -1.0f : (float(v) / 511.0f);
   };
-  float nx = unpack(int32_t(word & 0x3FFu));
-  float ny = unpack(int32_t((word >> 10) & 0x3FFu));
-  float nz = unpack(int32_t((word >> 20) & 0x3FFu));
+  const float nx = unpack(int32_t(word & 0x3FFu));
+  const float ny = unpack(int32_t((word >> 10) & 0x3FFu));
+  const float nz = unpack(int32_t((word >> 20) & 0x3FFu));
   const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
   if (len > 1e-4f) {
     out[0] = nx / len;
@@ -217,8 +246,66 @@ uint16_t LoadBe16(const uint8_t* p) {
   return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
 }
 
+// Writes an R10G10B10A2_UNORM readback buffer to a 24-bit uncompressed BMP file.
+bool WriteR10G10B10A2ToBmp(const std::filesystem::path& path, const uint8_t* src, uint32_t width,
+                           uint32_t height, uint32_t src_row_pitch) {
+  if (!src || !width || !height) return false;
+  std::error_code ec;
+  if (path.has_parent_path()) {
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  FILE* fp = nullptr;
+#if defined(_WIN32)
+  fp = _wfopen(path.c_str(), L"wb");
+#else
+  fp = std::fopen(path.c_str(), "wb");
+#endif
+  if (!fp) return false;
+
+  const uint32_t bmp_stride = (width * 3u + 3u) & ~3u;
+  const uint32_t img_bytes = bmp_stride * height;
+  const uint32_t file_size = 54u + img_bytes;
+
+  uint8_t header[54]{};
+  header[0] = 'B';
+  header[1] = 'M';
+  std::memcpy(header + 2, &file_size, 4);
+  const uint32_t pixel_offset = 54u;
+  std::memcpy(header + 10, &pixel_offset, 4);
+  const uint32_t dib_size = 40u;
+  std::memcpy(header + 14, &dib_size, 4);
+  const int32_t w_i32 = int32_t(width);
+  const int32_t h_neg = -int32_t(height);  // Top-down BMP
+  std::memcpy(header + 18, &w_i32, 4);
+  std::memcpy(header + 22, &h_neg, 4);
+  const uint16_t planes = 1;
+  const uint16_t bpp = 24;
+  std::memcpy(header + 26, &planes, 2);
+  std::memcpy(header + 28, &bpp, 2);
+  std::memcpy(header + 34, &img_bytes, 4);
+
+  bool ok = std::fwrite(header, 1, sizeof(header), fp) == sizeof(header);
+  std::vector<uint8_t> row(bmp_stride, 0u);
+  for (uint32_t y = 0; y < height && ok; ++y) {
+    const auto* src_px = reinterpret_cast<const uint32_t*>(src + size_t(y) * src_row_pitch);
+    for (uint32_t x = 0; x < width; ++x) {
+      const uint32_t p = src_px[x];
+      const uint32_t r10 = (p >> 0) & 0x3FFu;
+      const uint32_t g10 = (p >> 10) & 0x3FFu;
+      const uint32_t b10 = (p >> 20) & 0x3FFu;
+      row[x * 3 + 0] = uint8_t((b10 * 255u + 511u) / 1023u);
+      row[x * 3 + 1] = uint8_t((g10 * 255u + 511u) / 1023u);
+      row[x * 3 + 2] = uint8_t((r10 * 255u + 511u) / 1023u);
+    }
+    ok = std::fwrite(row.data(), 1, bmp_stride, fp) == bmp_stride;
+  }
+  std::fclose(fp);
+  return ok;
+}
+
 bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts_out,
-                  std::vector<uint32_t>& indices_out) {
+                  std::vector<uint32_t>& indices_out, bool& has_skin_attrs_out) {
+  has_skin_attrs_out = false;
   const uint8_t* base = GetGuestMemBase();
   if (!base) return false;
 
@@ -232,6 +319,11 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
   int32_t pos_offset = -1;
   int32_t nrm_offset = -1;
   int32_t uv_offset = -1;
+  int32_t weight_offset = -1;
+  uint32_t weight_fmt = 0;
+  int32_t idx_offset = -1;
+  int32_t color_offset = -1;
+
   for (uint32_t i = 0; i < m.decl_count; ++i) {
     const uint32_t e = m.decl_addr + i * 12;
     const uint32_t stream_off = LoadGuestU32(base, e + 0);
@@ -239,6 +331,7 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     const uint32_t semantic = LoadGuestU32(base, e + 8);
     const uint16_t stream = uint16_t(stream_off >> 16);
     const uint16_t offset = uint16_t(stream_off & 0xFFFFu);
+    const uint32_t fmt = native_type & 63u;
     if (stream != 0 || offset >= m.vertex_stride) {
       continue;
     }
@@ -251,18 +344,28 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     } else if (semantic == 0x00050000u && native_type == kDeclTypeFloat2 &&
                offset + 8 <= m.vertex_stride) {
       uv_offset = int32_t(offset);
+    } else if (semantic == 0x00010000u && (fmt == 6 || fmt == 26 || fmt == 38)) {
+      const uint32_t sz = fmt == 6 ? 4u : (fmt == 26 ? 8u : 16u);
+      if (offset + sz <= m.vertex_stride) {
+        weight_offset = int32_t(offset);
+        weight_fmt = fmt;
+      }
+    } else if (semantic == 0x00020000u && fmt == 6 && offset + 4 <= m.vertex_stride) {
+      idx_offset = int32_t(offset);
+    } else if (semantic == 0x000A0000u && fmt == 6 && offset + 4 <= m.vertex_stride) {
+      color_offset = int32_t(offset);
     }
   }
   if (pos_offset < 0) {
     return false;
   }
+  has_skin_attrs_out = (weight_offset >= 0 && idx_offset >= 0);
 
   const uint32_t vert_count = m.vertex_byte_size / m.vertex_stride;
   if (vert_count == 0 || vert_count > 131072) {
     return false;
   }
 
-  // Decode 16-bit big-endian indices into a clean triangle list.
   const uint32_t total_ib_indices = m.index_byte_size / 2;
   const bool is_strip = (draw.prim_type == 5 || draw.prim_type == 6);
   const uint32_t needed_indices = is_strip ? (draw.prim_count + 2) : (draw.prim_count * 3);
@@ -323,7 +426,6 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
       }
     }
   }
-
   if (indices_out.empty()) {
     return false;
   }
@@ -349,11 +451,55 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
       dst.uv[0] = 0.0f;
       dst.uv[1] = 0.0f;
     }
+
+    if (weight_offset >= 0) {
+      if (weight_fmt == 6) {
+        const uint8_t* w = GuestToHost(base, va + uint32_t(weight_offset));
+        dst.weights[0] = float(w[0]) / 255.0f;
+        dst.weights[1] = float(w[1]) / 255.0f;
+        dst.weights[2] = float(w[2]) / 255.0f;
+        dst.weights[3] = float(w[3]) / 255.0f;
+      } else if (weight_fmt == 26) {
+        const uint8_t* w = GuestToHost(base, va + uint32_t(weight_offset));
+        dst.weights[0] = float(LoadBe16(w + 0)) / 65535.0f;
+        dst.weights[1] = float(LoadBe16(w + 2)) / 65535.0f;
+        dst.weights[2] = float(LoadBe16(w + 4)) / 65535.0f;
+        dst.weights[3] = float(LoadBe16(w + 6)) / 65535.0f;
+      } else {
+        dst.weights[0] = LoadGuestFloat(base, va + uint32_t(weight_offset) + 0);
+        dst.weights[1] = LoadGuestFloat(base, va + uint32_t(weight_offset) + 4);
+        dst.weights[2] = LoadGuestFloat(base, va + uint32_t(weight_offset) + 8);
+        dst.weights[3] = LoadGuestFloat(base, va + uint32_t(weight_offset) + 12);
+      }
+    } else {
+      dst.weights[0] = 1.0f;
+      dst.weights[1] = dst.weights[2] = dst.weights[3] = 0.0f;
+    }
+
+    if (idx_offset >= 0) {
+      const uint8_t* bi = GuestToHost(base, va + uint32_t(idx_offset));
+      dst.indices[0] = bi[0];
+      dst.indices[1] = bi[1];
+      dst.indices[2] = bi[2];
+      dst.indices[3] = bi[3];
+    } else {
+      dst.indices[0] = dst.indices[1] = dst.indices[2] = dst.indices[3] = 0;
+    }
+
+    if (color_offset >= 0) {
+      const uint8_t* c = GuestToHost(base, va + uint32_t(color_offset));
+      // Xbox 360 D3DCOLOR is big-endian ARGB (bytes A, R, G, B).
+      dst.color[0] = c[1];
+      dst.color[1] = c[2];
+      dst.color[2] = c[3];
+      dst.color[3] = c[0];
+    } else {
+      dst.color[0] = dst.color[1] = dst.color[2] = dst.color[3] = 255;
+    }
   }
   return true;
 }
 
-// Builds a procedural cel-shaded Springfield donut torus for live RHI verification.
 void BuildDonutMesh(std::vector<NativeVertex>& verts, std::vector<uint32_t>& indices) {
   constexpr int kSegU = 40;
   constexpr int kSegV = 24;
@@ -378,6 +524,8 @@ void BuildDonutMesh(std::vector<NativeVertex>& verts, std::vector<uint32_t>& ind
       nv.normal[2] = cv * su;
       nv.uv[0] = float(i) / float(kSegU);
       nv.uv[1] = float(j) / float(kSegV);
+      nv.weights[0] = 1.0f;
+      nv.color[0] = nv.color[1] = nv.color[2] = nv.color[3] = 255;
       verts.push_back(nv);
     }
   }
@@ -406,27 +554,53 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     device_ = device;
     if (!device_) return false;
 
-    // 1. Scene binding layout: b0 FrameCB, b1 DrawCB
-    const nrhi::BindingParam scene_params[2] = {
+    if (!texture_cache_.Initialize(device_)) {
+      Shutdown();
+      return false;
+    }
+
+    // 1. Scene binding layout: b0 FrameCB, b1 DrawCB, t0 AlbedoTex, t1 BoneBuffer, s0 AnisoWrap
+    const nrhi::BindingParam scene_params[4] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kConstantBuffer, 1, 0, 1, nrhi::Visibility::kAll},
+        {nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel},
+        {nrhi::BindingParamKind::kBufferSrv, 1, 0, 1, nrhi::Visibility::kVertex},
     };
+    const nrhi::StaticSamplerDesc scene_sampler{0,
+                                                0,
+                                                nrhi::Filter::kAnisotropic,
+                                                nrhi::AddressMode::kWrap,
+                                                nrhi::AddressMode::kWrap,
+                                                nrhi::AddressMode::kWrap,
+                                                8,
+                                                false,
+                                                nrhi::CompareFunc::kAlways,
+                                                nrhi::Visibility::kPixel};
     nrhi::BindingLayoutDesc scene_ld{};
     scene_ld.params = scene_params;
-    scene_ld.param_count = 2;
+    scene_ld.param_count = 4;
+    scene_ld.samplers = &scene_sampler;
+    scene_ld.sampler_count = 1;
     scene_layout_ = device_->CreateBindingLayout(scene_ld);
-    if (!scene_layout_) return false;
+    if (!scene_layout_) {
+      Shutdown();
+      return false;
+    }
 
     // 2. Composite binding layout: b0 CompositeCB, t0..t1 (HDR + Edge), s0 linear clamp
     const nrhi::BindingParam comp_params[2] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kPixel},
         {nrhi::BindingParamKind::kTextureTable, 0, 0, 2, nrhi::Visibility::kPixel},
     };
-    const nrhi::StaticSamplerDesc comp_sampler{0, 0, nrhi::Filter::kLinear,
+    const nrhi::StaticSamplerDesc comp_sampler{0,
+                                               0,
+                                               nrhi::Filter::kLinear,
                                                nrhi::AddressMode::kClamp,
                                                nrhi::AddressMode::kClamp,
                                                nrhi::AddressMode::kClamp,
-                                               1, false, nrhi::CompareFunc::kAlways,
+                                               1,
+                                               false,
+                                               nrhi::CompareFunc::kAlways,
                                                nrhi::Visibility::kPixel};
     nrhi::BindingLayoutDesc comp_ld{};
     comp_ld.params = comp_params;
@@ -434,7 +608,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_ld.samplers = &comp_sampler;
     comp_ld.sampler_count = 1;
     composite_layout_ = device_->CreateBindingLayout(comp_ld);
-    if (!composite_layout_) return false;
+    if (!composite_layout_) {
+      Shutdown();
+      return false;
+    }
 
     // 3. Compile/create clean-room shaders (HLSL on D3D12, GLSL 450 on Vulkan)
     auto make_shader = [&](nrhi::ShaderStage stage, const char* hlsl, size_t hlsl_len,
@@ -468,30 +645,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return false;
     }
 
-    // 4. Graphics pipelines (Reversed-Z scene pipeline + fullscreen ink composite)
-    const nrhi::VertexAttr attrs[3] = {
-        {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
-        {"NORMAL", 0, 1, nrhi::Format::kR32G32B32_FLOAT, 0, 12},
-        {"TEXCOORD", 0, 2, nrhi::Format::kR32G32_FLOAT, 0, 24},
-    };
-    nrhi::GraphicsPipelineDesc scene_pd{};
-    scene_pd.layout = scene_layout_;
-    scene_pd.vertex_shader = scene_vs_;
-    scene_pd.pixel_shader = scene_ps_;
-    scene_pd.vertex_attrs = attrs;
-    scene_pd.vertex_attr_count = 3;
-    scene_pd.vertex_strides[0] = sizeof(NativeVertex);
-    scene_pd.vertex_stride_count = 1;
-    scene_pd.cull_mode = nrhi::CullMode::kNone;
-    scene_pd.depth_stencil.depth_test = true;
-    scene_pd.depth_stencil.depth_write = true;
-    scene_pd.depth_stencil.depth_func = nrhi::CompareFunc::kGreaterEqual;  // Reversed-Z!
-    scene_pd.color_formats[0] = nrhi::Format::kR16G16B16A16_FLOAT;
-    scene_pd.color_formats[1] = nrhi::Format::kR8G8B8A8_UNORM;
-    scene_pd.color_format_count = 2;
-    scene_pd.depth_format = nrhi::Format::kD32_FLOAT;
-    scene_pipeline_ = device_->CreateGraphicsPipeline(scene_pd);
-
+    // 4. Composite pipeline (scene pipelines are created per MSAA sample count on demand)
     nrhi::GraphicsPipelineDesc comp_pd{};
     comp_pd.layout = composite_layout_;
     comp_pd.vertex_shader = comp_vs_;
@@ -502,28 +656,38 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
     comp_pd.color_format_count = 1;
     composite_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
-
-    if (!scene_pipeline_ || !composite_pipeline_) {
+    if (!composite_pipeline_ || !GetOrCreateScenePipeline(1)) {
       REXGPU_ERROR("SimpsonsNativeRenderer: pipeline creation failed");
       Shutdown();
       return false;
     }
 
-    // 5. Per-frame upload ring constant buffer (FrameCB + CompositeCB + DrawCB[N])
-    const uint64_t ring_bytes = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload);
+    // 5. Per-frame upload rings (CBs + GPU Bone Palettes)
+    const uint64_t cb_ring_bytes = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload);
+    const uint64_t bone_ring_bytes = uint64_t(kMaxBonesPerFrameUpload) * 64ull;
     for (uint32_t i = 0; i < kUploadRingFrames; ++i) {
-      nrhi::BufferDesc bd{ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull};
-      cb_rings_[i] = device_->CreateBuffer(bd);
-      if (!cb_rings_[i]) {
+      cb_rings_[i] = device_->CreateBuffer(
+          {cb_ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull});
+      bone_rings_[i] = device_->CreateBuffer(
+          {bone_ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull});
+      if (!cb_rings_[i] || !bone_rings_[i]) {
         Shutdown();
         return false;
       }
       cb_mapped_[i] = static_cast<uint8_t*>(device_->Map(cb_rings_[i]));
+      bone_mapped_[i] = static_cast<uint8_t*>(device_->Map(bone_rings_[i]));
+      // Seed slot 0 with identity bone matrix.
+      static constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+      std::memcpy(bone_mapped_[i], kIdentity, sizeof(kIdentity));
     }
 
-    // 6. Create procedural test-scene donut mesh (upload buffer stays valid via device-local copy)
     BuildDonutMesh(test_verts_, test_indices_);
-    REXGPU_INFO("SimpsonsNativeRenderer initialized on {} backend",
+    const std::string cap_path = REXCVAR_GET(native_capture_frame_path);
+    if (!cap_path.empty()) {
+      pending_capture_path_ = cap_path;
+      capture_requested_ = true;
+    }
+    REXGPU_INFO("SimpsonsNativeRenderer initialized on {} backend (textures + GPU skinning + MSAA)",
                 device_->backend() == nrhi::Backend::kD3D12 ? "Direct3D 12" : "Vulkan");
     return true;
   }
@@ -531,6 +695,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   void Shutdown() override {
     if (!device_) return;
     DestroyTargets();
+    texture_cache_.Shutdown();
     for (auto& [k, mesh] : mesh_cache_) {
       device_->DestroyBuffer(mesh.vb);
       device_->DestroyBuffer(mesh.ib);
@@ -544,6 +709,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       device_->DestroyBuffer(test_ib_);
       test_ib_ = nullptr;
     }
+    if (readback_buf_) {
+      device_->DestroyBuffer(readback_buf_);
+      readback_buf_ = nullptr;
+      readback_bytes_ = 0;
+    }
     for (auto* s : transient_uploads_) {
       device_->DestroyBuffer(s);
     }
@@ -555,8 +725,19 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         cb_rings_[i] = nullptr;
         cb_mapped_[i] = nullptr;
       }
+      if (bone_rings_[i]) {
+        device_->Unmap(bone_rings_[i]);
+        device_->DestroyBuffer(bone_rings_[i]);
+        bone_rings_[i] = nullptr;
+        bone_mapped_[i] = nullptr;
+      }
     }
-    device_->DestroyGraphicsPipeline(scene_pipeline_);
+    for (auto& p : scene_pipelines_) {
+      if (p) {
+        device_->DestroyGraphicsPipeline(p);
+        p = nullptr;
+      }
+    }
     device_->DestroyGraphicsPipeline(composite_pipeline_);
     device_->DestroyShader(scene_vs_);
     device_->DestroyShader(scene_ps_);
@@ -564,7 +745,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     device_->DestroyShader(comp_ps_);
     device_->DestroyBindingLayout(scene_layout_);
     device_->DestroyBindingLayout(composite_layout_);
-    scene_pipeline_ = nullptr;
     composite_pipeline_ = nullptr;
     scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = nullptr;
     scene_layout_ = composite_layout_ = nullptr;
@@ -572,61 +752,38 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   }
 
   void OnResize(uint32_t width, uint32_t height) override {
-    if (!device_ || width == 0 || height == 0) return;
-    if (width == target_w_ && height == target_h_ && hdr_tex_) return;
-    DestroyTargets();
+    EnsureTargets(width, height, SanitizeMsaa(REXCVAR_GET(native_render_msaa)));
+  }
 
-    nrhi::TextureDesc hdr_td{};
-    hdr_td.width = width;
-    hdr_td.height = height;
-    hdr_td.format = nrhi::Format::kR16G16B16A16_FLOAT;
-    hdr_td.usage = nrhi::kTextureUsageRenderTarget;
-    hdr_td.initial_state = nrhi::ResourceState::kCommon;
-    hdr_tex_ = device_->CreateTexture(hdr_td);
-
-    nrhi::TextureDesc edge_td{};
-    edge_td.width = width;
-    edge_td.height = height;
-    edge_td.format = nrhi::Format::kR8G8B8A8_UNORM;
-    edge_td.usage = nrhi::kTextureUsageRenderTarget;
-    edge_td.initial_state = nrhi::ResourceState::kCommon;
-    edge_tex_ = device_->CreateTexture(edge_td);
-
-    nrhi::TextureDesc depth_td{};
-    depth_td.width = width;
-    depth_td.height = height;
-    depth_td.format = nrhi::Format::kD32_FLOAT;
-    depth_td.usage = nrhi::kTextureUsageDepthStencil;
-    depth_td.initial_state = nrhi::ResourceState::kCommon;
-    depth_tex_ = device_->CreateTexture(depth_td);
-
-    if (hdr_tex_ && edge_tex_ && depth_tex_) {
-      nrhi::TextureViewDesc v0{};
-      v0.texture = hdr_tex_;
-      v0.format = nrhi::Format::kR16G16B16A16_FLOAT;
-      hdr_view_ = device_->CreateTextureView(v0);
-
-      nrhi::TextureViewDesc v1{};
-      v1.texture = edge_tex_;
-      v1.format = nrhi::Format::kR8G8B8A8_UNORM;
-      edge_view_ = device_->CreateTextureView(v1);
-
-      target_w_ = width;
-      target_h_ = height;
-      targets_initialized_ = false;
-    }
+  void RequestScreenshot(const std::string& path) {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    pending_capture_path_ = path;
+    capture_requested_ = true;
   }
 
   bool RenderFrame(const rex::graphics::NativeGuestFrameInfo& frame) override {
-    if (!device_ || !frame.cmd || !frame.guest_output || !hdr_tex_ || !edge_tex_ || !depth_tex_) {
+    if (!device_ || !frame.cmd || !frame.guest_output) {
       return false;
     }
 
-    // Update wide aspect ratio dynamically if user requested ultrawide.
+    const uint32_t desired_msaa = SanitizeMsaa(REXCVAR_GET(native_render_msaa));
+    EnsureTargets(frame.output_width, frame.output_height, desired_msaa);
+    if (!hdr_tex_ || !edge_tex_ || !depth_tex_) {
+      return false;
+    }
+    nrhi::Pipeline* active_scene_pipe = GetOrCreateScenePipeline(active_msaa_);
+    if (!active_scene_pipe) {
+      return false;
+    }
+
+    // Complete any pending readback screenshot once its GPU submission finishes.
+    PollScreenshotReadback();
+
     const double forced_aspect = REXCVAR_GET(native_render_ultrawide_aspect);
     rex::graphics::SetNativeGuestOutputWideAspect(forced_aspect);
 
-    // Reclaim finished staging upload buffers from earlier frames.
+    // Reclaim finished staging buffers.
+    texture_cache_.BeginFrame();
     if (!transient_uploads_.empty()) {
       for (auto* b : transient_uploads_) {
         device_->DestroyBuffer(b);
@@ -638,8 +795,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const bool has_game_scene = ConsumeCapturedScene(scene);
     const bool use_test_scene = !has_game_scene && REXCVAR_GET(native_render_test_scene);
     if (!has_game_scene && !use_test_scene) {
-      // Gracefully yield boot FMVs, 2D menus, and loading screens to emulated Xenos.
-      UpdateStats(0, 0, frame.output_width, frame.output_height, false);
+      UpdateStats(0, 0, 0, frame.output_width, frame.output_height, false);
       return false;
     }
 
@@ -647,26 +803,23 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const uint32_t ring = uint32_t(frame.frame_index % kUploadRingFrames);
     nrhi::Buffer* cb_buf = cb_rings_[ring];
     uint8_t* cb_ptr = cb_mapped_[ring];
+    nrhi::Buffer* bone_buf = bone_rings_[ring];
+    uint8_t* bone_ptr = bone_mapped_[ring];
 
-    // Prepare offscreen targets.
-    const nrhi::ResourceState prev_hdr_state =
-        targets_initialized_ ? nrhi::ResourceState::kPixelShaderResource
-                             : nrhi::ResourceState::kCommon;
-    const nrhi::ResourceState prev_depth_state =
-        targets_initialized_ ? nrhi::ResourceState::kDepthWrite : nrhi::ResourceState::kCommon;
-    cmd->Transition(hdr_tex_, prev_hdr_state, nrhi::ResourceState::kRenderTarget);
-    cmd->Transition(edge_tex_, prev_hdr_state, nrhi::ResourceState::kRenderTarget);
-    if (prev_depth_state != nrhi::ResourceState::kDepthWrite) {
-      cmd->Transition(depth_tex_, prev_depth_state, nrhi::ResourceState::kDepthWrite);
+    // Upload animated bone palettes for all skinned characters in this frame.
+    uint64_t bone_upload_bytes = 64ull;
+    if (has_game_scene && !scene.bones.empty()) {
+      const size_t count = std::min<size_t>(scene.bones.size(), kMaxBonesPerFrameUpload);
+      bone_upload_bytes = uint64_t(count) * 64ull;
+      std::memcpy(bone_ptr, scene.bones.data(), size_t(bone_upload_bytes));
     }
-    targets_initialized_ = true;
 
     // Upload procedural test mesh on first use.
     if (use_test_scene && (!test_vb_ || !test_ib_)) {
       UploadMeshToGpu(cmd, test_verts_, test_indices_, test_vb_, test_ib_);
     }
 
-    // Build FrameCB (reversed-Z projection + Springfield sun lighting).
+    // Build FrameCB (reversed-Z projection + Springfield lighting).
     FrameConstants fcb{};
     if (has_game_scene) {
       float view[16]{};
@@ -686,7 +839,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       fcb.camera_pos[2] = cam_pos[2];
       fcb.camera_pos[3] = 1.0f;
     } else {
-      // Orbiting camera looking at the Springfield pink donut at origin.
       const float angle = float(frame.frame_index) * 0.02f;
       const float dist = 4.6f;
       const float cx = std::sin(angle) * dist;
@@ -695,7 +847,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       const float fx = -cx, fy = -cy, fz = -cz;
       const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
       const float ax = fx / flen, ay = fy / flen, az = fz / flen;
-      // right = normalize(cross(world_up, at))
       float rx = az, ry = 0.0f, rz = -ax;
       const float rlen = std::sqrt(rx * rx + rz * rz);
       rx /= rlen;
@@ -731,28 +882,67 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     fcb.ground_color[3] = float(frame.frame_index) * (1.0f / 60.0f);
     std::memcpy(cb_ptr + 0, &fcb, sizeof(fcb));
 
-    // ---- Pass 1: 3D Cel-Shaded Reversed-Z Scene ----
-    nrhi::Texture* rts[2] = {hdr_tex_, edge_tex_};
+    // Pre-upload any newly encountered EA textures and meshes BEFORE opening the
+    // Vulkan render pass so copies don't split the scene pass mid-frame!
+    std::vector<std::pair<CachedGpuMesh*, nrhi::TextureView*>> prepared_draws;
+    if (has_game_scene) {
+      prepared_draws.reserve(scene.draws.size());
+      for (const auto& item : scene.draws) {
+        if (prepared_draws.size() >= kMaxDrawsPerFrameUpload) break;
+        CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
+        nrhi::TextureView* tex_view = texture_cache_.GetOrUpload(cmd, item.albedo_tex);
+        prepared_draws.push_back({gpu_mesh, tex_view});
+      }
+    } else {
+      // Ensure 1x1 white fallback texture is uploaded before the render pass.
+      texture_cache_.GetOrUpload(cmd, {});
+    }
+
+    // ---- Pass 1: 3D Textured Cel-Shaded Reversed-Z Scene (1x or MSAA 2x/4x/8x) ----
+    const bool use_msaa = active_msaa_ > 1 && hdr_msaa_tex_ && edge_msaa_tex_;
+    nrhi::Texture* pass1_hdr = use_msaa ? hdr_msaa_tex_ : hdr_tex_;
+    nrhi::Texture* pass1_edge = use_msaa ? edge_msaa_tex_ : edge_tex_;
+
+    if (use_msaa) {
+      const nrhi::ResourceState prev_msaa =
+          targets_initialized_ ? nrhi::ResourceState::kCopySource : nrhi::ResourceState::kCommon;
+      cmd->Transition(hdr_msaa_tex_, prev_msaa, nrhi::ResourceState::kRenderTarget);
+      cmd->Transition(edge_msaa_tex_, prev_msaa, nrhi::ResourceState::kRenderTarget);
+    } else {
+      const nrhi::ResourceState prev_hdr = targets_initialized_
+                                               ? nrhi::ResourceState::kPixelShaderResource
+                                               : nrhi::ResourceState::kCommon;
+      cmd->Transition(hdr_tex_, prev_hdr, nrhi::ResourceState::kRenderTarget);
+      cmd->Transition(edge_tex_, prev_hdr, nrhi::ResourceState::kRenderTarget);
+    }
+    if (!targets_initialized_) {
+      cmd->Transition(depth_tex_, nrhi::ResourceState::kCommon, nrhi::ResourceState::kDepthWrite);
+    }
+
+    nrhi::Texture* rts[2] = {pass1_hdr, pass1_edge};
     cmd->SetRenderTargets(rts, 2, depth_tex_);
-    const float sky_clear[4] = {0.36f, 0.69f, 0.96f, 1.0f};  // Classic Springfield blue sky!
+    const float sky_clear[4] = {0.36f, 0.69f, 0.96f, 1.0f};
     const float edge_clear[4] = {0.5f, 0.5f, 1.0f, 0.0f};
-    cmd->ClearRenderTarget(hdr_tex_, sky_clear);
-    cmd->ClearRenderTarget(edge_tex_, edge_clear);
+    cmd->ClearRenderTarget(pass1_hdr, sky_clear);
+    cmd->ClearRenderTarget(pass1_edge, edge_clear);
     cmd->ClearDepthStencil(depth_tex_, 0.0f);  // Reversed-Z far plane = 0.0!
 
     cmd->SetViewport(0.0f, 0.0f, float(frame.output_width), float(frame.output_height), 0.0f, 1.0f);
     cmd->SetScissor(0, 0, int32_t(frame.output_width), int32_t(frame.output_height));
     cmd->SetBindingLayout(scene_layout_);
-    cmd->SetPipeline(scene_pipeline_);
+    cmd->SetPipeline(active_scene_pipe);
     cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
     cmd->SetConstantBuffer(0, cb_buf, 0, sizeof(FrameConstants));
+    cmd->SetBufferSrv(3, bone_buf, 0, bone_upload_bytes);
 
     uint32_t draw_slot = 0;
+    uint32_t skinned_draws = 0;
     uint32_t total_tris = 0;
     if (has_game_scene) {
-      for (const auto& item : scene.draws) {
-        if (draw_slot >= kMaxDrawsPerFrameUpload) break;
-        CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
+      for (size_t i = 0; i < prepared_draws.size(); ++i) {
+        const auto& item = scene.draws[i];
+        CachedGpuMesh* gpu_mesh = prepared_draws[i].first;
+        nrhi::TextureView* tex_view = prepared_draws[i].second;
         if (!gpu_mesh || gpu_mesh->failed || !gpu_mesh->vb || !gpu_mesh->ib ||
             gpu_mesh->index_count == 0) {
           continue;
@@ -761,10 +951,21 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         std::memcpy(dcb.world, item.world.data(), sizeof(dcb.world));
         std::memcpy(dcb.base_color, item.base_color, sizeof(dcb.base_color));
         dcb.object_meta[0] = float((item.object_id % 251) + 1) / 255.0f;
+        dcb.object_meta[1] = 0.0f;
+        dcb.object_meta[2] = 0.0f;
+        const bool apply_skin =
+            item.skinned && item.bone_count > 0 && gpu_mesh->has_skin_attrs &&
+            (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
+        dcb.object_meta[3] = apply_skin ? float(item.bone_offset) : 0.0f;
+        dcb.skin_meta[0] = apply_skin ? float(item.bone_count) : 0.0f;
+        if (apply_skin) ++skinned_draws;
+
         const uint64_t cb_off = uint64_t(kCbStride) * (2 + draw_slot);
         std::memcpy(cb_ptr + cb_off, &dcb, sizeof(dcb));
 
         cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
+        nrhi::TextureView* albedo[1] = {tex_view ? tex_view : texture_cache_.white_view()};
+        cmd->SetTextureTable(2, albedo, 1);
         cmd->SetVertexBuffer(0, gpu_mesh->vb, 0, sizeof(NativeVertex),
                              uint64_t(gpu_mesh->vertex_count) * sizeof(NativeVertex));
         cmd->SetIndexBuffer(gpu_mesh->ib, 0, uint64_t(gpu_mesh->index_count) * sizeof(uint32_t),
@@ -774,13 +975,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         ++draw_slot;
       }
     } else if (test_vb_ && test_ib_) {
-      // Draw the spinning pink frosted Springfield donut!
       const float spin = float(frame.frame_index) * 0.015f;
       const float cs = std::cos(spin), sn = std::sin(spin);
       DrawConstants dcb{};
       const float world[16] = {cs, 0, sn, 0, 0, 1, 0, 0, -sn, 0, cs, 0, 0, 0, 0, 1};
       std::memcpy(dcb.world, world, sizeof(world));
-      dcb.base_color[0] = 0.98f;  // Homer's pink donut frosting!
+      dcb.base_color[0] = 0.98f;
       dcb.base_color[1] = 0.45f;
       dcb.base_color[2] = 0.68f;
       dcb.base_color[3] = 1.0f;
@@ -789,6 +989,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       std::memcpy(cb_ptr + cb_off, &dcb, sizeof(dcb));
 
       cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
+      nrhi::TextureView* albedo[1] = {texture_cache_.white_view()};
+      cmd->SetTextureTable(2, albedo, 1);
       cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
                            uint64_t(test_verts_.size()) * sizeof(NativeVertex));
       cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
@@ -797,13 +999,33 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       draw_slot = 1;
     }
 
-    // ---- Pass 2: Simpsons Ink-Outline & Tone-Map Composite -> Guest Output ----
+    // Resolve MSAA -> 1x HDR + Edge targets when MSAA > 1.
     cmd->SetRenderTargets(nullptr, 0, nullptr);
-    cmd->Transition(hdr_tex_, nrhi::ResourceState::kRenderTarget,
-                    nrhi::ResourceState::kPixelShaderResource);
-    cmd->Transition(edge_tex_, nrhi::ResourceState::kRenderTarget,
-                    nrhi::ResourceState::kPixelShaderResource);
+    if (use_msaa) {
+      const nrhi::ResourceState prev_1x = targets_initialized_
+                                              ? nrhi::ResourceState::kPixelShaderResource
+                                              : nrhi::ResourceState::kCommon;
+      cmd->Transition(hdr_msaa_tex_, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kCopySource);
+      cmd->Transition(edge_msaa_tex_, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kCopySource);
+      cmd->Transition(hdr_tex_, prev_1x, nrhi::ResourceState::kCopyDest);
+      cmd->Transition(edge_tex_, prev_1x, nrhi::ResourceState::kCopyDest);
+      cmd->ResolveTexture(hdr_tex_, hdr_msaa_tex_);
+      cmd->ResolveTexture(edge_tex_, edge_msaa_tex_);
+      cmd->Transition(hdr_tex_, nrhi::ResourceState::kCopyDest,
+                      nrhi::ResourceState::kPixelShaderResource);
+      cmd->Transition(edge_tex_, nrhi::ResourceState::kCopyDest,
+                      nrhi::ResourceState::kPixelShaderResource);
+    } else {
+      cmd->Transition(hdr_tex_, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kPixelShaderResource);
+      cmd->Transition(edge_tex_, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kPixelShaderResource);
+    }
+    targets_initialized_ = true;
 
+    // ---- Pass 2: Simpsons Ink-Outline & Tone-Map Composite -> Guest Output ----
     const nrhi::ResourceState guest_entry_state =
         frame.guest_output_is_new ? nrhi::ResourceState::kCommon
                                   : nrhi::ResourceState::kGuestOutput;
@@ -831,16 +1053,168 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     nrhi::TextureView* views[2] = {hdr_view_, edge_view_};
     cmd->SetTextureTable(1, views, 2);
     cmd->Draw(3, 0);
-
     cmd->SetRenderTargets(nullptr, 0, nullptr);
-    cmd->Transition(frame.guest_output, nrhi::ResourceState::kRenderTarget,
-                    nrhi::ResourceState::kGuestOutput);
 
-    UpdateStats(draw_slot, total_tris, frame.output_width, frame.output_height, true);
+    // Optional GPU screenshot readback (for F5 parity & visual regression checks).
+    bool issued_capture = false;
+    {
+      std::lock_guard<std::mutex> lock(capture_mutex_);
+      if (capture_requested_ && !readback_in_flight_ && native_frames_rendered_ >= 3 &&
+          !pending_capture_path_.empty()) {
+        const uint32_t pitch =
+            (frame.output_width * 4u + (nrhi::kRowPitchAlignment - 1u)) &
+            ~(nrhi::kRowPitchAlignment - 1u);
+        const uint64_t needed = uint64_t(pitch) * frame.output_height;
+        if (!readback_buf_ || readback_bytes_ < needed) {
+          if (readback_buf_) device_->DestroyBuffer(readback_buf_);
+          readback_buf_ = device_->CreateBuffer(
+              {needed, nrhi::HeapKind::kReadback, nrhi::BufferBindClass::kCopySrc});
+          readback_bytes_ = readback_buf_ ? needed : 0;
+        }
+        if (readback_buf_) {
+          cmd->Transition(frame.guest_output, nrhi::ResourceState::kRenderTarget,
+                          nrhi::ResourceState::kCopySource);
+          cmd->CopyTextureToBuffer(readback_buf_, 0, pitch, frame.guest_output, frame.output_width,
+                                   frame.output_height);
+          cmd->Transition(frame.guest_output, nrhi::ResourceState::kCopySource,
+                          nrhi::ResourceState::kGuestOutput);
+          readback_in_flight_ = true;
+          readback_submission_ = device_->GetCurrentSubmission();
+          readback_w_ = frame.output_width;
+          readback_h_ = frame.output_height;
+          readback_pitch_ = pitch;
+          in_flight_capture_path_ = pending_capture_path_;
+          capture_requested_ = false;
+          issued_capture = true;
+        }
+      }
+    }
+    if (!issued_capture) {
+      cmd->Transition(frame.guest_output, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kGuestOutput);
+    }
+
+    ++native_frames_rendered_;
+    UpdateStats(draw_slot, skinned_draws, total_tris, frame.output_width, frame.output_height,
+                true);
     return true;
   }
 
  private:
+  void PollScreenshotReadback() {
+    if (!readback_in_flight_ || !readback_buf_ || !device_) return;
+    if (device_->GetCompletedSubmission() < readback_submission_) return;
+    device_->InvalidateForRead(readback_buf_, 0, readback_bytes_);
+    if (void* ptr = device_->Map(readback_buf_)) {
+      const bool ok = WriteR10G10B10A2ToBmp(in_flight_capture_path_,
+                                            static_cast<const uint8_t*>(ptr), readback_w_,
+                                            readback_h_, readback_pitch_);
+      device_->Unmap(readback_buf_);
+      if (ok) {
+        REXGPU_INFO("SimpsonsNativeRenderer captured native frame ({}x{}) -> {}", readback_w_,
+                    readback_h_, in_flight_capture_path_);
+      } else {
+        REXGPU_WARN("SimpsonsNativeRenderer failed writing screenshot -> {}",
+                    in_flight_capture_path_);
+      }
+    }
+    readback_in_flight_ = false;
+  }
+
+  nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples) {
+    const uint32_t slot = MsaaSlot(samples);
+    if (scene_pipelines_[slot]) return scene_pipelines_[slot];
+
+    const nrhi::VertexAttr attrs[6] = {
+        {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
+        {"NORMAL", 0, 1, nrhi::Format::kR32G32B32_FLOAT, 0, 12},
+        {"TEXCOORD", 0, 2, nrhi::Format::kR32G32_FLOAT, 0, 24},
+        {"BLENDWEIGHT", 0, 3, nrhi::Format::kR32G32B32A32_FLOAT, 0, 32},
+        {"BLENDINDICES", 0, 4, nrhi::Format::kR8G8B8A8_UINT, 0, 48},
+        {"COLOR", 0, 5, nrhi::Format::kR8G8B8A8_UNORM, 0, 52},
+    };
+    nrhi::GraphicsPipelineDesc pd{};
+    pd.layout = scene_layout_;
+    pd.vertex_shader = scene_vs_;
+    pd.pixel_shader = scene_ps_;
+    pd.vertex_attrs = attrs;
+    pd.vertex_attr_count = 6;
+    pd.vertex_strides[0] = sizeof(NativeVertex);
+    pd.vertex_stride_count = 1;
+    pd.cull_mode = nrhi::CullMode::kNone;
+    pd.depth_stencil.depth_test = true;
+    pd.depth_stencil.depth_write = true;
+    pd.depth_stencil.depth_func = nrhi::CompareFunc::kGreaterEqual;  // Reversed-Z!
+    pd.color_formats[0] = nrhi::Format::kR16G16B16A16_FLOAT;
+    pd.color_formats[1] = nrhi::Format::kR8G8B8A8_UNORM;
+    pd.color_format_count = 2;
+    pd.depth_format = nrhi::Format::kD32_FLOAT;
+    pd.sample_count = samples;
+    scene_pipelines_[slot] = device_->CreateGraphicsPipeline(pd);
+    return scene_pipelines_[slot];
+  }
+
+  void EnsureTargets(uint32_t width, uint32_t height, uint32_t samples) {
+    if (!device_ || width == 0 || height == 0) return;
+    if (width == target_w_ && height == target_h_ && samples == active_msaa_ && hdr_tex_) return;
+    DestroyTargets();
+
+    nrhi::TextureDesc hdr_td{};
+    hdr_td.width = width;
+    hdr_td.height = height;
+    hdr_td.format = nrhi::Format::kR16G16B16A16_FLOAT;
+    hdr_td.usage = nrhi::kTextureUsageRenderTarget;
+    hdr_td.initial_state = nrhi::ResourceState::kCommon;
+    hdr_tex_ = device_->CreateTexture(hdr_td);
+
+    nrhi::TextureDesc edge_td{};
+    edge_td.width = width;
+    edge_td.height = height;
+    edge_td.format = nrhi::Format::kR8G8B8A8_UNORM;
+    edge_td.usage = nrhi::kTextureUsageRenderTarget;
+    edge_td.initial_state = nrhi::ResourceState::kCommon;
+    edge_tex_ = device_->CreateTexture(edge_td);
+
+    if (samples > 1) {
+      hdr_td.sample_count = samples;
+      edge_td.sample_count = samples;
+      hdr_msaa_tex_ = device_->CreateTexture(hdr_td);
+      edge_msaa_tex_ = device_->CreateTexture(edge_td);
+      if (!hdr_msaa_tex_ || !edge_msaa_tex_) {
+        if (hdr_msaa_tex_) device_->DestroyTexture(hdr_msaa_tex_);
+        if (edge_msaa_tex_) device_->DestroyTexture(edge_msaa_tex_);
+        hdr_msaa_tex_ = edge_msaa_tex_ = nullptr;
+        samples = 1;
+      }
+    }
+
+    nrhi::TextureDesc depth_td{};
+    depth_td.width = width;
+    depth_td.height = height;
+    depth_td.sample_count = samples;
+    depth_td.format = nrhi::Format::kD32_FLOAT;
+    depth_td.usage = nrhi::kTextureUsageDepthStencil;
+    depth_td.initial_state = nrhi::ResourceState::kCommon;
+    depth_tex_ = device_->CreateTexture(depth_td);
+
+    if (hdr_tex_ && edge_tex_ && depth_tex_) {
+      nrhi::TextureViewDesc v0{};
+      v0.texture = hdr_tex_;
+      v0.format = nrhi::Format::kR16G16B16A16_FLOAT;
+      hdr_view_ = device_->CreateTextureView(v0);
+
+      nrhi::TextureViewDesc v1{};
+      v1.texture = edge_tex_;
+      v1.format = nrhi::Format::kR8G8B8A8_UNORM;
+      edge_view_ = device_->CreateTextureView(v1);
+
+      target_w_ = width;
+      target_h_ = height;
+      active_msaa_ = samples;
+      targets_initialized_ = false;
+    }
+  }
+
   void DestroyTargets() {
     if (!device_) return;
     if (hdr_view_) {
@@ -850,6 +1224,14 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     if (edge_view_) {
       device_->DestroyTextureView(edge_view_);
       edge_view_ = nullptr;
+    }
+    if (hdr_msaa_tex_) {
+      device_->DestroyTexture(hdr_msaa_tex_);
+      hdr_msaa_tex_ = nullptr;
+    }
+    if (edge_msaa_tex_) {
+      device_->DestroyTexture(edge_msaa_tex_);
+      edge_msaa_tex_ = nullptr;
     }
     if (hdr_tex_) {
       device_->DestroyTexture(hdr_tex_);
@@ -865,6 +1247,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
     target_w_ = 0;
     target_h_ = 0;
+    active_msaa_ = 1;
     targets_initialized_ = false;
   }
 
@@ -875,10 +1258,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const uint64_t ib_bytes = uint64_t(indices.size()) * sizeof(uint32_t);
     if (!vb_bytes || !ib_bytes) return false;
 
-    nrhi::Buffer* vb_dev =
-        device_->CreateBuffer({vb_bytes, nrhi::HeapKind::kDefault, nrhi::BufferBindClass::kVertexIndex});
-    nrhi::Buffer* ib_dev =
-        device_->CreateBuffer({ib_bytes, nrhi::HeapKind::kDefault, nrhi::BufferBindClass::kVertexIndex});
+    nrhi::Buffer* vb_dev = device_->CreateBuffer(
+        {vb_bytes, nrhi::HeapKind::kDefault, nrhi::BufferBindClass::kVertexIndex});
+    nrhi::Buffer* ib_dev = device_->CreateBuffer(
+        {ib_bytes, nrhi::HeapKind::kDefault, nrhi::BufferBindClass::kVertexIndex});
     nrhi::Buffer* stage = device_->CreateBuffer(
         {vb_bytes + ib_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kCopySrc});
     if (!vb_dev || !ib_dev || !stage) {
@@ -909,7 +1292,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return &it->second;
     }
     if (mesh_cache_.size() >= 4096) {
-      // Bound cache memory cleanly on very long multi-episode sessions.
       for (auto& [k, m] : mesh_cache_) {
         device_->DestroyBuffer(m.vb);
         device_->DestroyBuffer(m.ib);
@@ -919,7 +1301,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     CachedGpuMesh entry{};
     std::vector<NativeVertex> verts;
     std::vector<uint32_t> indices;
-    if (!DecodeEaMesh(item, verts, indices) ||
+    if (!DecodeEaMesh(item, verts, indices, entry.has_skin_attrs) ||
         !UploadMeshToGpu(cmd, verts, indices, entry.vb, entry.ib)) {
       entry.failed = true;
     } else {
@@ -930,14 +1312,18 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     return &inserted->second;
   }
 
-  void UpdateStats(uint32_t draws, uint32_t tris, uint32_t w, uint32_t h, bool served) {
+  void UpdateStats(uint32_t draws, uint32_t skinned_draws, uint32_t tris, uint32_t w, uint32_t h,
+                   bool served) {
     std::lock_guard<std::mutex> lock(stats_mutex_);
     stats_.active = rex::graphics::IsNativeRenderActive();
     stats_.served_last_frame = served;
-    if (served) ++stats_.native_frames_rendered;
+    stats_.native_frames_rendered = native_frames_rendered_;
     stats_.last_captured_draws = draws;
+    stats_.last_skinned_draws = skinned_draws;
     stats_.last_drawn_triangles = tris;
     stats_.cached_meshes = uint32_t(mesh_cache_.size());
+    stats_.cached_textures = texture_cache_.cached_count();
+    stats_.msaa_samples = active_msaa_;
     stats_.output_width = w;
     stats_.output_height = h;
     stats_.backend_name =
@@ -952,26 +1338,32 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
  private:
   nrhi::Device* device_ = nullptr;
+  NativeTextureCache texture_cache_;
   nrhi::BindingLayout* scene_layout_ = nullptr;
   nrhi::BindingLayout* composite_layout_ = nullptr;
   nrhi::Shader* scene_vs_ = nullptr;
   nrhi::Shader* scene_ps_ = nullptr;
   nrhi::Shader* comp_vs_ = nullptr;
   nrhi::Shader* comp_ps_ = nullptr;
-  nrhi::Pipeline* scene_pipeline_ = nullptr;
+  nrhi::Pipeline* scene_pipelines_[4]{};  // 1x, 2x, 4x, 8x
   nrhi::Pipeline* composite_pipeline_ = nullptr;
 
   nrhi::Texture* hdr_tex_ = nullptr;
   nrhi::Texture* edge_tex_ = nullptr;
+  nrhi::Texture* hdr_msaa_tex_ = nullptr;
+  nrhi::Texture* edge_msaa_tex_ = nullptr;
   nrhi::Texture* depth_tex_ = nullptr;
   nrhi::TextureView* hdr_view_ = nullptr;
   nrhi::TextureView* edge_view_ = nullptr;
   uint32_t target_w_ = 0;
   uint32_t target_h_ = 0;
+  uint32_t active_msaa_ = 1;
   bool targets_initialized_ = false;
 
   nrhi::Buffer* cb_rings_[kUploadRingFrames]{};
   uint8_t* cb_mapped_[kUploadRingFrames]{};
+  nrhi::Buffer* bone_rings_[kUploadRingFrames]{};
+  uint8_t* bone_mapped_[kUploadRingFrames]{};
   std::vector<nrhi::Buffer*> transient_uploads_;
   std::unordered_map<MeshKey, CachedGpuMesh, MeshKeyHash> mesh_cache_;
 
@@ -980,9 +1372,25 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Buffer* test_vb_ = nullptr;
   nrhi::Buffer* test_ib_ = nullptr;
 
+  // Screenshot readback state
+  std::mutex capture_mutex_;
+  bool capture_requested_ = false;
+  std::string pending_capture_path_;
+  bool readback_in_flight_ = false;
+  uint64_t readback_submission_ = 0;
+  uint32_t readback_w_ = 0;
+  uint32_t readback_h_ = 0;
+  uint32_t readback_pitch_ = 0;
+  std::string in_flight_capture_path_;
+  nrhi::Buffer* readback_buf_ = nullptr;
+  uint64_t readback_bytes_ = 0;
+
+  uint64_t native_frames_rendered_ = 0;
   mutable std::mutex stats_mutex_;
   NativeRendererStats stats_;
 };
+
+std::unique_ptr<SimpsonsNativeRenderer> g_renderer;
 
 class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
  public:
@@ -995,7 +1403,7 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
     }
     const auto stats = GetStats();
     ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowBgAlpha(0.78f);
+    ImGui::SetNextWindowBgAlpha(0.80f);
     if (ImGui::Begin("Native Renderer Inspector (F5 Toggle)", nullptr,
                      ImGuiWindowFlags_AlwaysAutoResize)) {
       const bool native_on = rex::graphics::IsNativeRenderActive();
@@ -1003,16 +1411,30 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
       ImGui::Text("Mode: %s",
                   fallback ? "FALLBACK -> Emulated (Xenos)"
                            : (native_on ? "Native RW4.5 (F5 to compare)" : "Emulated (Xenos)"));
-      ImGui::Text("RHI Backend: %s (%ux%u)", stats.backend_name, stats.output_width,
-                  stats.output_height);
+      ImGui::Text("RHI Backend: %s (%ux%u, %ux MSAA)", stats.backend_name, stats.output_width,
+                  stats.output_height, stats.msaa_samples);
       ImGui::Text("Native Frames: %llu | Served Last: %s",
                   static_cast<unsigned long long>(stats.native_frames_rendered),
                   stats.served_last_frame ? "yes" : "yielded");
-      ImGui::Text("Captured Submeshes: %u | Triangles: %u | Mesh Cache: %u",
-                  stats.last_captured_draws, stats.last_drawn_triangles, stats.cached_meshes);
+      ImGui::Text("Submeshes: %u (skinned: %u) | Triangles: %u", stats.last_captured_draws,
+                  stats.last_skinned_draws, stats.last_drawn_triangles);
+      ImGui::Text("GPU Caches: %u meshes, %u textures", stats.cached_meshes, stats.cached_textures);
+
       if (ImGui::Button("Toggle Native / Emulated (F5)")) {
         rex::graphics::ToggleNativeRender();
       }
+      ImGui::SameLine();
+      if (ImGui::Button("Save BMP Screenshot") && g_renderer) {
+        g_renderer->RequestScreenshot("simpsons_native_capture.bmp");
+      }
+
+      int msaa_idx = int(MsaaSlot(SanitizeMsaa(REXCVAR_GET(native_render_msaa))));
+      const char* msaa_labels[] = {"1x (Off)", "2x MSAA", "4x MSAA", "8x MSAA"};
+      const int32_t msaa_vals[] = {1, 2, 4, 8};
+      if (ImGui::Combo("Native MSAA", &msaa_idx, msaa_labels, 4)) {
+        REXCVAR_SET(native_render_msaa, msaa_vals[msaa_idx]);
+      }
+
       float ink = float(REXCVAR_GET(native_render_ink_strength));
       if (ImGui::SliderFloat("Ink Outlines", &ink, 0.0f, 1.0f)) {
         REXCVAR_SET(native_render_ink_strength, double(ink));
@@ -1031,7 +1453,6 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
   }
 };
 
-std::unique_ptr<SimpsonsNativeRenderer> g_renderer;
 NativeInspectorDialog* g_inspector = nullptr;
 
 }  // namespace

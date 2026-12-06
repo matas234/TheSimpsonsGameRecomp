@@ -18,6 +18,7 @@ import ctypes
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -122,6 +123,46 @@ def run_case(
     }
 
 
+def analyze_bmp(path: Path) -> dict | None:
+    if not path.exists():
+        return None
+    data = path.read_bytes()
+    if len(data) < 54 or data[:2] != b"BM":
+        return None
+    w, h = struct.unpack_from("<ii", data, 18)
+    h = abs(h)
+    if w <= 0 or h <= 0:
+        return None
+    stride = (w * 3 + 3) & ~3
+    pixels = data[54:]
+    if len(pixels) < stride * h:
+        return None
+    non_black = 0
+    r_sum = g_sum = b_sum = 0
+    # Sample every 4th pixel for fast verification.
+    samples = 0
+    for y in range(0, h, 4):
+        row = pixels[y * stride : y * stride + w * 3]
+        for x in range(0, w, 4):
+            b, g, r = row[x * 3], row[x * 3 + 1], row[x * 3 + 2]
+            r_sum += r
+            g_sum += g
+            b_sum += b
+            if r > 5 or g > 5 or b > 5:
+                non_black += 1
+            samples += 1
+    return {
+        "width": w,
+        "height": h,
+        "non_black_ratio": round(non_black / max(samples, 1), 4),
+        "mean_rgb": [
+            round(r_sum / max(samples, 1), 1),
+            round(g_sum / max(samples, 1), 1),
+            round(b_sum / max(samples, 1), 1),
+        ],
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True, help="Path to simpsons.exe")
@@ -140,14 +181,18 @@ def main() -> int:
     )
 
     log_dir = Path(tempfile.mkdtemp(prefix="simpsons_native_bench_"))
+    d3d12_bmp = log_dir / "d3d12_native_4xmsaa.bmp"
+    vulkan_bmp = log_dir / "vulkan_native_4xmsaa.bmp"
     cases = [
         (
-            "d3d12_native_16x9",
+            "d3d12_native_16x9_4xmsaa",
             [
                 "--gpu=d3d12",
                 "--native_guest_renderer=true",
                 "--native_render_test_scene=true",
+                "--native_render_msaa=4",
                 "--native_render_hud=true",
+                f"--native_capture_frame_path={d3d12_bmp}",
             ],
             [r"SimpsonsNativeRenderer initialized on Direct3D 12 backend"],
             [],
@@ -158,18 +203,21 @@ def main() -> int:
                 "--gpu=d3d12",
                 "--native_guest_renderer=true",
                 "--native_render_test_scene=true",
+                "--native_render_msaa=2",
                 "--native_render_ultrawide_aspect=2.3333",
             ],
             [r"SimpsonsNativeRenderer initialized on Direct3D 12 backend"],
             [],
         ),
         (
-            "vulkan_native_16x9",
+            "vulkan_native_16x9_4xmsaa",
             [
                 "--gpu=vulkan",
                 "--native_guest_renderer=true",
                 "--native_render_test_scene=true",
+                "--native_render_msaa=4",
                 "--native_render_hud=true",
+                f"--native_capture_frame_path={vulkan_bmp}",
             ],
             [r"SimpsonsNativeRenderer initialized on Vulkan backend"],
             [],
@@ -180,6 +228,7 @@ def main() -> int:
                 "--gpu=vulkan",
                 "--native_guest_renderer=true",
                 "--native_render_test_scene=true",
+                "--native_render_msaa=2",
                 "--native_render_ultrawide_aspect=2.3333",
             ],
             [r"SimpsonsNativeRenderer initialized on Vulkan backend"],
@@ -206,7 +255,15 @@ def main() -> int:
         if not res["passed"]:
             all_ok = False
 
-    print(json.dumps({"passed": all_ok, "results": results}, indent=2))
+    captures = {
+        "d3d12_4xmsaa": analyze_bmp(d3d12_bmp),
+        "vulkan_4xmsaa": analyze_bmp(vulkan_bmp),
+    }
+    for cap_name, info in captures.items():
+        if not info or info["non_black_ratio"] < 0.8:
+            all_ok = False
+
+    print(json.dumps({"passed": all_ok, "captures": captures, "results": results}, indent=2))
     return 0 if all_ok else 1
 
 

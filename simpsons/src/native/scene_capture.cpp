@@ -20,11 +20,12 @@
 #include "../console_mode.h"
 #include "../guest_memory.h"
 
-// RenderWare 4.5 Xbox 360 mesh draw entry points (all call sub_826FF250):
+// RenderWare 4.5 Xbox 360 mesh draw & skinning palette entry points:
 //  - sub_82701220: primary static/material/alpha mesh draw
 //  - sub_82700318: skinned character mesh draw
 //  - sub_82701448: secondary/variant mesh draw
 //  - sub_82701638: special/effect mesh draw
+//  - sub_826FE7C8: skinning bone matrix palette builder (returns ptr to 64-byte matrices)
 REX_EXTERN(__imp__sub_82701220);
 REX_EXTERN(sub_82701220);
 REX_EXTERN(__imp__sub_82700318);
@@ -33,6 +34,8 @@ REX_EXTERN(__imp__sub_82701448);
 REX_EXTERN(sub_82701448);
 REX_EXTERN(__imp__sub_82701638);
 REX_EXTERN(sub_82701638);
+REX_EXTERN(__imp__sub_826FE7C8);
+REX_EXTERN(sub_826FE7C8);
 
 namespace simpsons::native {
 
@@ -55,9 +58,18 @@ constexpr uint32_t kFrameLtmOffset = 80;
 constexpr uint32_t kAtomicFrameOffset = 4;
 constexpr uint32_t kAtomicGeometryOffset = 24;
 constexpr uint32_t kGeometryMaterialsOffset = 36;
+constexpr uint32_t kMaterialTextureOffset = 0;
 constexpr uint32_t kMaterialColorOffset = 4;
 
 constexpr size_t kMaxCapturedDrawsPerFrame = 4096;
+constexpr size_t kMaxCapturedBonesPerFrame = 16384;
+
+struct LastSkinPalette {
+  uint32_t atomic = 0;
+  uint32_t bone_count = 0;
+  uint32_t palette_addr = 0;
+};
+thread_local LastSkinPalette t_last_skin_palette{};
 
 rex::Runtime* g_runtime = nullptr;
 std::atomic<bool> g_capture_ready{false};
@@ -74,7 +86,6 @@ bool LoadRwMatrix(const uint8_t* base, uint32_t addr, std::array<float, 16>& out
   if (!IsGuestRangeReadable(addr, 64)) {
     return false;
   }
-  // RwMatrix layout: right(3f) + pad(u32), up(3f) + pad, at(3f) + pad, pos(3f) + pad
   const float rx = LoadGuestFloat(base, addr + 0);
   const float ry = LoadGuestFloat(base, addr + 4);
   const float rz = LoadGuestFloat(base, addr + 8);
@@ -92,13 +103,72 @@ bool LoadRwMatrix(const uint8_t* base, uint32_t addr, std::array<float, 16>& out
       !IsFinite(py) || !IsFinite(pz)) {
     return false;
   }
-  // Reject degenerate zero-basis matrices.
   const float basis_len_sq = rx * rx + ry * ry + rz * rz + uy * uy + az * az;
   if (basis_len_sq < 1e-6f) {
     return false;
   }
   out = {rx, ry, rz, 0.0f, ux, uy, uz, 0.0f, ax, ay, az, 0.0f, px, py, pz, 1.0f};
   return true;
+}
+
+bool LoadBoneMatrix4x4(const uint8_t* base, uint32_t addr, std::array<float, 16>& out) {
+  if (!IsGuestRangeReadable(addr, 64)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < 16; ++i) {
+    const float v = LoadGuestFloat(base, addr + i * 4);
+    if (!IsFinite(v)) {
+      return false;
+    }
+    out[i] = v;
+  }
+  return true;
+}
+
+void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
+  if (!mat_ptr || !IsGuestRangeReadable(mat_ptr, 12)) {
+    return;
+  }
+  const uint32_t rw_tex = LoadGuestU32(base, mat_ptr + kMaterialTextureOffset);
+  if (!rw_tex || !IsGuestRangeReadable(rw_tex, 16)) {
+    return;
+  }
+  const uint32_t rw_raster = LoadGuestU32(base, rw_tex + 0);
+  if (!rw_raster || !IsGuestRangeReadable(rw_raster, 136)) {
+    return;
+  }
+  const uint32_t w = LoadGuestU32(base, rw_raster + 12);
+  const uint32_t h = LoadGuestU32(base, rw_raster + 16);
+  const uint32_t alloc = LoadGuestU32(base, rw_raster + 68);
+  uint32_t pixels = LoadGuestU32(base, rw_raster + 72);
+  if (w == 0 || w > 4096 || h == 0 || h > 4096 || alloc == 0 || alloc > (32u << 20)) {
+    return;
+  }
+  std::array<uint32_t, 6> fetch{};
+  for (uint32_t i = 0; i < 6; ++i) {
+    fetch[i] = LoadGuestU32(base, rw_raster + 112 + i * 4);
+  }
+  // Verify fetch header dimensions agree with raster dimensions.
+  const uint32_t fetch_w = (fetch[2] & 8191u) + 1u;
+  const uint32_t fetch_h = ((fetch[2] >> 13) & 8191u) + 1u;
+  if (fetch_w != w || fetch_h != h) {
+    return;
+  }
+  if (!pixels || !IsGuestRangeReadable(pixels, alloc)) {
+    const uint32_t phys = (fetch[1] & ~4095u) | 0xA0000000u;
+    if (IsGuestRangeReadable(phys, alloc)) {
+      pixels = phys;
+    } else {
+      return;
+    }
+  }
+  tex_out.valid = true;
+  tex_out.raster_addr = rw_raster;
+  tex_out.pixels_addr = pixels;
+  tex_out.allocation_bytes = alloc;
+  tex_out.width = w;
+  tex_out.height = h;
+  tex_out.fetch = fetch;
 }
 
 void CaptureCameraLocked(const uint8_t* base, CapturedCamera& cam) {
@@ -158,13 +228,17 @@ void CaptureCameraLocked(const uint8_t* base, CapturedCamera& cam) {
   }
 }
 
+void RecordSkinPaletteResult(uint32_t atomic, uint32_t bone_count, uint32_t palette_addr) {
+  t_last_skin_palette = {atomic, bone_count, palette_addr};
+}
+
 void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
                            int32_t start_submesh, int32_t submesh_count, bool skinned) {
   if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
       !rex::graphics::IsNativeRenderActive()) {
     return;
   }
-  if (!mesh_section || !atomic || !IsGuestRangeReadable(mesh_section, 28) ||
+  if (!mesh_section || !atomic || !IsGuestRangeReadable(mesh_section, 44) ||
       !IsGuestRangeReadable(atomic, 32)) {
     return;
   }
@@ -172,6 +246,7 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
   const uint32_t alloc_addr = LoadGuestU32(base, mesh_section + 12);
   const uint32_t total_submeshes = LoadGuestU32(base, mesh_section + 16);
   const uint32_t submesh_array = LoadGuestU32(base, mesh_section + 20);
+  const uint32_t section_bone_count = LoadGuestU32(base, mesh_section + 36);
   if (!alloc_addr || !total_submeshes || total_submeshes > 512 || !submesh_array ||
       !IsGuestRangeReadable(alloc_addr, 48)) {
     return;
@@ -195,7 +270,6 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
     return;
   }
 
-  // Resolve RpAtomic's RwFrame world matrix (LTM at +80, fallback to modelling at +16).
   std::array<float, 16> world = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
   const uint32_t frame = LoadGuestU32(base, atomic + kAtomicFrameOffset);
   if (frame) {
@@ -218,9 +292,36 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
     return;
   }
 
+  const bool has_skin_palette = skinned && t_last_skin_palette.atomic == atomic &&
+                                t_last_skin_palette.palette_addr != 0 && section_bone_count > 0 &&
+                                section_bone_count <= 256;
+
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   if (!g_accumulating.camera.valid) {
     CaptureCameraLocked(base, g_accumulating.camera);
+  }
+
+  // Upload whole-skeleton bone palette once if <= 64 bones.
+  uint32_t shared_bone_offset = 0;
+  uint32_t shared_bone_count = 0;
+  if (has_skin_palette && section_bone_count <= 64 &&
+      g_accumulating.bones.size() + section_bone_count <= kMaxCapturedBonesPerFrame) {
+    const uint32_t base_off = uint32_t(g_accumulating.bones.size());
+    bool ok = true;
+    for (uint32_t b = 0; b < section_bone_count; ++b) {
+      std::array<float, 16> m{};
+      if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + b * 64, m)) {
+        ok = false;
+        break;
+      }
+      g_accumulating.bones.push_back(m);
+    }
+    if (ok) {
+      shared_bone_offset = base_off;
+      shared_bone_count = section_bone_count;
+    } else {
+      g_accumulating.bones.resize(base_off);
+    }
   }
 
   for (uint32_t i = begin_idx; i < end_idx; ++i) {
@@ -228,7 +329,7 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
       break;
     }
     const uint32_t sub_addr = submesh_array + i * 36;
-    if (!IsGuestRangeReadable(sub_addr, 28)) {
+    if (!IsGuestRangeReadable(sub_addr, 36)) {
       continue;
     }
     const uint32_t mat_index = LoadGuestU32(base, sub_addr + 0);
@@ -250,12 +351,51 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
     item.prim_count = prim_count;
     item.skinned = skinned;
 
-    // Extract RpMaterial base RGBA color when available; otherwise derive a
-    // clean deterministic Springfield pastel hue per material for clear visual parity.
+    if (shared_bone_count > 0) {
+      item.bone_offset = shared_bone_offset;
+      item.bone_count = shared_bone_count;
+    } else if (has_skin_palette && section_bone_count > 64) {
+      // Per-submesh bone-run remap matching sub_826FE710(run_count, run_table, palette).
+      const uint32_t run_count = LoadGuestU32(base, sub_addr + 28);
+      const uint32_t run_table = LoadGuestU32(base, sub_addr + 32);
+      if (run_count > 0 && run_count <= 64 && run_table &&
+          IsGuestRangeReadable(run_table, run_count * 2)) {
+        const uint32_t base_off = uint32_t(g_accumulating.bones.size());
+        const uint8_t* runs = GuestToHost(base, run_table);
+        uint32_t copied = 0;
+        bool ok = true;
+        for (uint32_t r = 0; r < run_count && ok; ++r) {
+          const uint32_t first_bone = runs[r * 2 + 0];
+          const uint32_t count = runs[r * 2 + 1];
+          for (uint32_t k = 0; k < count; ++k) {
+            if (copied >= 64 || g_accumulating.bones.size() >= kMaxCapturedBonesPerFrame) {
+              ok = false;
+              break;
+            }
+            std::array<float, 16> m{};
+            if (!LoadBoneMatrix4x4(base, t_last_skin_palette.palette_addr + (first_bone + k) * 64,
+                                   m)) {
+              ok = false;
+              break;
+            }
+            g_accumulating.bones.push_back(m);
+            ++copied;
+          }
+        }
+        if (ok && copied > 0) {
+          item.bone_offset = base_off;
+          item.bone_count = copied;
+        } else {
+          g_accumulating.bones.resize(base_off);
+        }
+      }
+    }
+
     bool got_color = false;
     if (mat_list && mat_index < 256 && IsGuestRangeReadable(mat_list + mat_index * 4, 4)) {
       const uint32_t mat_ptr = LoadGuestU32(base, mat_list + mat_index * 4);
       if (mat_ptr && IsGuestRangeReadable(mat_ptr, 12)) {
+        CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
         const uint8_t* rgba = GuestToHost(base, mat_ptr + kMaterialColorOffset);
         if (rgba[0] || rgba[1] || rgba[2]) {
           item.base_color[0] = float(rgba[0]) / 255.0f;
@@ -267,11 +407,15 @@ void CaptureMeshSubmission(const uint8_t* base, uint32_t mesh_section, uint32_t 
       }
     }
     if (!got_color) {
-      const uint32_t h = (alloc_addr >> 4) ^ (mat_index * 0x9E3779B9u);
-      item.base_color[0] = 0.45f + 0.45f * float((h >> 0) & 0xFF) / 255.0f;
-      item.base_color[1] = 0.45f + 0.45f * float((h >> 8) & 0xFF) / 255.0f;
-      item.base_color[2] = 0.40f + 0.45f * float((h >> 16) & 0xFF) / 255.0f;
-      item.base_color[3] = 1.0f;
+      if (item.albedo_tex.valid) {
+        item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
+      } else {
+        const uint32_t h = (alloc_addr >> 4) ^ (mat_index * 0x9E3779B9u);
+        item.base_color[0] = 0.45f + 0.45f * float((h >> 0) & 0xFF) / 255.0f;
+        item.base_color[1] = 0.45f + 0.45f * float((h >> 8) & 0xFF) / 255.0f;
+        item.base_color[2] = 0.40f + 0.45f * float((h >> 16) & 0xFF) / 255.0f;
+        item.base_color[3] = 1.0f;
+      }
     }
 
     g_accumulating.draws.push_back(item);
@@ -294,7 +438,9 @@ void ShutdownSceneCapture() {
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   g_runtime = nullptr;
   g_accumulating.draws.clear();
+  g_accumulating.bones.clear();
   g_published.draws.clear();
+  g_published.bones.clear();
 }
 
 const uint8_t* GetGuestMemBase() {
@@ -333,7 +479,9 @@ bool ConsumeCapturedScene(NativeFrameScene& out) {
     g_published.sequence = ++g_sequence;
     g_published.camera = g_accumulating.camera;
     g_published.draws.swap(g_accumulating.draws);
+    g_published.bones.swap(g_accumulating.bones);
     g_accumulating.draws.clear();
+    g_accumulating.bones.clear();
     g_accumulating.camera = {};
   }
   out = g_published;
@@ -342,8 +490,14 @@ bool ConsumeCapturedScene(NativeFrameScene& out) {
 
 }  // namespace simpsons::native
 
-// Strong RenderWare 4.5 mesh draw hooks (always invoke the original routine so
-// live F5 Native<->Emulated switching stays 100% consistent).
+REX_FUNC(sub_826FE7C8) {
+  const uint32_t atomic = ctx.r3.u32;
+  const uint32_t bone_count = ctx.r4.u32;
+  __imp__sub_826FE7C8(ctx, base);
+  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive()) {
+    simpsons::native::RecordSkinPaletteResult(atomic, bone_count, ctx.r3.u32);
+  }
+}
 
 REX_FUNC(sub_82701220) {
   simpsons::native::CaptureMeshSubmission(base, ctx.r3.u32, ctx.r4.u32, int32_t(ctx.r6.u32),
@@ -352,9 +506,13 @@ REX_FUNC(sub_82701220) {
 }
 
 REX_FUNC(sub_82700318) {
-  simpsons::native::CaptureMeshSubmission(base, ctx.r3.u32, ctx.r4.u32, int32_t(ctx.r6.u32),
-                                          int32_t(ctx.r7.u32), true);
+  const uint32_t mesh_section = ctx.r3.u32;
+  const uint32_t atomic = ctx.r4.u32;
+  const int32_t start_sub = int32_t(ctx.r6.u32);
+  const int32_t count = int32_t(ctx.r7.u32);
+  // Run original first so sub_826FE7C8 populates the live animated bone palette.
   __imp__sub_82700318(ctx, base);
+  simpsons::native::CaptureMeshSubmission(base, mesh_section, atomic, start_sub, count, true);
 }
 
 REX_FUNC(sub_82701448) {
