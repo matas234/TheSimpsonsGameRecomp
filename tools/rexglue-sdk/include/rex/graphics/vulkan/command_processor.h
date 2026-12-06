@@ -229,6 +229,16 @@ class VulkanCommandProcessor : public CommandProcessor {
     return submission_completed_ + uint64_t(submissions_in_flight_fences_.size()) + 1;
   }
   uint64_t GetCompletedSubmission() const { return submission_completed_; }
+  uint64_t PollCompletedSubmission() {
+    CheckSubmissionFenceAndDeviceLoss(0);
+    return submission_completed_;
+  }
+  void AwaitSubmission(uint64_t submission) { CheckSubmissionFenceAndDeviceLoss(submission); }
+  void InvalidateExternalGraphicsState() {
+    dynamic_viewport_update_needed_ = true;
+    dynamic_scissor_update_needed_ = true;
+    current_external_graphics_pipeline_ = VK_NULL_HANDLE;
+  }
 
   // Sparse binds are:
   // - In a single submission, all submitted in one vkQueueBindSparse.

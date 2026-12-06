@@ -27,8 +27,9 @@ class VulkanNativeRhi final {
 
   // Prepares the frame-scoped command recorder and guest-output texture wrapper
   // for NativeGuestRenderer::RenderFrame.
-  nrhi::Cmd* BeginFrame(VkImage guest_output_image, VkImageView guest_output_view, uint32_t width,
-                        uint32_t height, nrhi::Texture*& guest_output_out);
+  nrhi::Cmd* BeginFrame(VkImage guest_output_image, VkImageView guest_output_view,
+                        uint64_t guest_output_version, uint32_t width, uint32_t height,
+                        nrhi::Texture*& guest_output_out);
   void EndFrame();
 
  private:

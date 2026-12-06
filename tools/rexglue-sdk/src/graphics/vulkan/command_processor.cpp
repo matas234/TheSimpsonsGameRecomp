@@ -3018,8 +3018,8 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
             SubmitBarriers(true);
             nrhi::Texture* guest_output_tex = nullptr;
             nrhi::Cmd* cmd = native_rhi_->BeginFrame(
-                vulkan_context.image(), vulkan_context.image_view(), guest_output_width,
-                guest_output_height, guest_output_tex);
+                vulkan_context.image(), vulkan_context.image_view(), vulkan_context.image_version(),
+                guest_output_width, guest_output_height, guest_output_tex);
             NativeGuestFrameInfo frame_info{};
             frame_info.frame_index = frame_current_;
             frame_info.output_width = guest_output_width;

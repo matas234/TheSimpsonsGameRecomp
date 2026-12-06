@@ -1139,6 +1139,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       const size_t count = std::min<size_t>(scene.bones.size(), kMaxBonesPerFrameUpload);
       bone_upload_bytes = uint64_t(count) * 64ull;
       std::memcpy(bone_ptr, scene.bones.data(), size_t(bone_upload_bytes));
+      device_->FlushForWrite(bone_buf, 0, bone_upload_bytes);
     }
 
     // Upload procedural test mesh on first use.
@@ -1328,6 +1329,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           uint32_t(std::min<size_t>(scene.overlay_vertices.size(), kMaxOverlayVerticesUpload));
       std::memcpy(overlay_vb_mapped_[ring], scene.overlay_vertices.data(),
                   size_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
+      device_->FlushForWrite(overlay_vb_rings_[ring], 0,
+                             uint64_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
       const float out_aspect =
           frame.output_height ? float(frame.output_width) / float(frame.output_height) : (16.0f / 9.0f);
       const size_t batch_count =
@@ -1362,6 +1365,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
             {cb_slot, tv ? tv : texture_cache_.white_view(), b.first_vertex, b.vertex_count});
       }
     }
+
+    // Flush CPU writes to the frame/draw/overlay constant buffer ring before Pass 0 reads it.
+    const uint64_t cb_used_bytes =
+        uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + prepared_overlays.size());
+    device_->FlushForWrite(cb_buf, 0, cb_used_bytes);
 
     // ---- Pass 0: Real-Time 2048x2048 Reversed-Z Directional Shadow Map ----
     if (shadow_tex_ && shadow_view_) {
@@ -1423,6 +1431,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
     if (!targets_initialized_) {
       cmd->Transition(depth_tex_, nrhi::ResourceState::kCommon, nrhi::ResourceState::kDepthWrite);
+    } else {
+      // Explicit inter-frame depth execution/memory barrier so consecutive frames
+      // cannot overlap depth clear/tests with the previous frame's depth writes.
+      cmd->Transition(depth_tex_, nrhi::ResourceState::kDepthWrite,
+                      nrhi::ResourceState::kDepthWrite);
     }
 
     nrhi::Texture* rts[2] = {pass1_hdr, pass1_edge};
@@ -1528,6 +1541,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     ccb.ink_color[2] = 0.03f;
     ccb.ink_color[3] = 1.05f;
     std::memcpy(cb_ptr + kCbStride, &ccb, sizeof(ccb));
+    device_->FlushForWrite(cb_buf, kCbStride, sizeof(ccb));
 
     nrhi::Texture* out_rt[1] = {frame.guest_output};
     cmd->SetRenderTargets(out_rt, 1, nullptr);
