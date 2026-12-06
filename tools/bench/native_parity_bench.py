@@ -163,11 +163,105 @@ def analyze_bmp(path: Path) -> dict | None:
     }
 
 
+def run_live_3d_case(
+    exe: Path,
+    game_data_root: Path,
+    backend: str,
+    level: str,
+    render_scale: float,
+    out_bmp: Path,
+    log_dir: Path,
+    timeout_sec: float = 35.0,
+) -> dict:
+    name = f"{backend}_live3d_{level.lower()}"
+    log_path = log_dir / f"{name}.log"
+    inj_path = log_dir / f"{name}_inject.txt"
+    cmd = [
+        str(exe),
+        f"--log_file={log_path}",
+        f"--game_data_root={game_data_root}",
+        f"--gpu={backend}",
+        "--native_guest_renderer=true",
+        "--native_render_msaa=4",
+        f"--native_render_scale={render_scale}",
+        "--native_render_shadows=true",
+        "--native_render_overlay_2d=true",
+        "--native_capture_frame_delay=70",
+        f"--native_capture_frame_path={out_bmp}",
+        f"--quick_launch_level={level}",
+        f"--input_inject_file={inj_path}",
+    ]
+    t0 = time.monotonic()
+    proc = subprocess.Popen(cmd, cwd=str(game_data_root.parent))
+    press_schedule = [(7.0, "START 0.25\n"), (10.5, "A 0.25\n"), (13.0, "A 0.25\n"), (15.5, "A 0.25\n")]
+    sent = [False] * len(press_schedule)
+    exited_early = False
+    captured = False
+    while time.monotonic() - t0 < timeout_sec:
+        elapsed = time.monotonic() - t0
+        for i, (when, text) in enumerate(press_schedule):
+            if not sent[i] and elapsed >= when:
+                tmp = inj_path.with_suffix(".tmp")
+                tmp.write_text(text, encoding="utf-8")
+                os.replace(tmp, inj_path)
+                sent[i] = True
+        if out_bmp.exists() and out_bmp.stat().st_size > 10000:
+            captured = True
+            time.sleep(0.3)
+            break
+        if proc.poll() is not None:
+            exited_early = True
+            break
+        time.sleep(0.2)
+
+    t_close = time.monotonic()
+    if not exited_early:
+        for _ in range(10):
+            close_process_windows(proc.pid)
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+        try:
+            proc.wait(timeout=10.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+    shutdown_ms = int((time.monotonic() - t_close) * 1000)
+    rc = proc.returncode
+
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    fatal_hits = [m.group(0) for pat in FATAL_PATTERNS if (m := pat.search(log_text))]
+    summary_m = re.search(r"SimpsonsNativeRenderer live 3D summary.*", log_text)
+    bmp_info = analyze_bmp(out_bmp) if captured else None
+    passed = (
+        rc == 0
+        and not exited_early
+        and not fatal_hits
+        and captured
+        and bmp_info is not None
+        and bmp_info["non_black_ratio"] >= 0.85
+    )
+    return {
+        "case": name,
+        "passed": passed,
+        "exit_code": rc,
+        "shutdown_ms": shutdown_ms,
+        "fatal_hits": fatal_hits,
+        "summary": summary_m.group(0) if summary_m else "",
+        "capture": bmp_info,
+        "bmp_path": str(out_bmp),
+        "log_path": str(log_path),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", required=True, help="Path to simpsons.exe")
     ap.add_argument("--game-data", default="", help="Path to extracted game data root")
     ap.add_argument("--dwell", type=float, default=4.5, help="Dwell time per mode (seconds)")
+    ap.add_argument("--live-3d", action="store_true", help="Also run live 3D gameplay parity on D3D12 & Vulkan")
+    ap.add_argument("--level", default="LAND_OF_CHOCOLATE", help="Episode for --live-3d mode")
+    ap.add_argument("--render-scale", type=float, default=1.25, help="Native 3D render scale for --live-3d")
     args = ap.parse_args()
 
     exe = Path(args.exe).resolve()
@@ -263,7 +357,34 @@ def main() -> int:
         if not info or info["non_black_ratio"] < 0.8:
             all_ok = False
 
-    print(json.dumps({"passed": all_ok, "captures": captures, "results": results}, indent=2))
+    live3d_results = []
+    if args.live_3d:
+        for backend in ("d3d12", "vulkan"):
+            bmp_out = log_dir / f"live3d_{backend}.bmp"
+            lres = run_live_3d_case(
+                exe, game_data_root, backend, args.level, args.render_scale, bmp_out, log_dir
+            )
+            live3d_results.append(lres)
+            if not lres["passed"]:
+                all_ok = False
+        if len(live3d_results) == 2 and live3d_results[0]["capture"] and live3d_results[1]["capture"]:
+            rgb0 = live3d_results[0]["capture"]["mean_rgb"]
+            rgb1 = live3d_results[1]["capture"]["mean_rgb"]
+            max_rgb_diff = max(abs(a - b) for a, b in zip(rgb0, rgb1))
+            if max_rgb_diff > 12.0:
+                all_ok = False
+
+    print(
+        json.dumps(
+            {
+                "passed": all_ok,
+                "captures": captures,
+                "results": results,
+                "live_3d": live3d_results,
+            },
+            indent=2,
+        )
+    )
     return 0 if all_ok else 1
 
 
