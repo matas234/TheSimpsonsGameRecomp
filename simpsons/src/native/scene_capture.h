@@ -49,6 +49,7 @@ struct CapturedDrawItem {
   CapturedTextureInfo albedo_tex;
   std::array<float, 16> world{};  // Row-major 4x4 affine world matrix
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float alpha_cutout = 0.0f;
   uint32_t object_id = 0;
   uint32_t prim_type = 4;  // 4 = triangle list, 5/6 = triangle strip
   int32_t base_vertex = 0;
@@ -57,6 +58,9 @@ struct CapturedDrawItem {
   uint32_t bone_offset = 0;  // Index into NativeFrameScene::bones
   uint32_t bone_count = 0;   // 0 = static mesh, 1..64 = GPU-skinned
   bool skinned = false;
+  bool is_transparent = false;
+  bool two_sided = false;
+  bool casts_shadow = true;
 };
 
 struct NativeFrameScene {
@@ -69,13 +73,25 @@ struct NativeFrameScene {
 void InitSceneCapture(rex::Runtime* runtime);
 void ShutdownSceneCapture();
 
-// Copies the most recently captured scene into `out` and advances the capture
-// bucket for the next game frame. Returns true if a non-empty valid scene was
-// obtained.
+// Invoked from D3DDevice_SetTexture (sub_824408E0) and D3DDevice_DrawIndexedVertices
+// (sub_8244D360) so each RenderWare submesh captures its exact bound Xenos texture
+// and material render state without guessing EA shader parameter layouts.
+void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_addr);
+void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                                    uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
+                                    uint32_t prim_count);
+
+// Publishes the completed game-thread scene buffer at the true frame boundary
+// (right before VdSwap / sub_82453EB0) so the GPU thread never reads a partial frame.
+void PublishCapturedScene();
+
+// Copies the most recently published complete scene into `out`. Returns true if
+// a non-empty valid scene is available.
 bool ConsumeCapturedScene(NativeFrameScene& out);
 
-// Returns the guest memory base pointer registered by InitSceneCapture.
+// Returns the guest memory base pointers registered by InitSceneCapture.
 const uint8_t* GetGuestMemBase();
+const uint8_t* GetPhysicalMemBase();
 bool IsGuestRangeReadable(uint32_t addr, uint32_t size);
 
 }  // namespace simpsons::native

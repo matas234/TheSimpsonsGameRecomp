@@ -69,22 +69,28 @@ bool MapXenosTextureFormat(uint32_t xenos_fmt, nrhi::Format& nrhi_fmt, uint32_t&
       block_w = 1;
       block_bytes = 2;
       return true;
-    case 6:  // k_8_8_8_8
+    case 6:   // k_8_8_8_8
+    case 14:  // k_8_8_8_8_A
+    case 50:  // k_8_8_8_8_AS_16_16_16_16
+    case 62:  // k_8_8_8_8_GAMMA_EDRAM
       nrhi_fmt = nrhi::Format::kR8G8B8A8_UNORM;
       block_w = 1;
       block_bytes = 4;
       return true;
     case 18:  // k_DXT1
+    case 51:  // k_DXT1_AS_16_16_16_16
       nrhi_fmt = nrhi::Format::kBC1_UNORM;
       block_w = 4;
       block_bytes = 8;
       return true;
     case 19:  // k_DXT2_3
+    case 52:  // k_DXT2_3_AS_16_16_16_16
       nrhi_fmt = nrhi::Format::kBC2_UNORM;
       block_w = 4;
       block_bytes = 16;
       return true;
     case 20:  // k_DXT4_5
+    case 53:  // k_DXT4_5_AS_16_16_16_16
       nrhi_fmt = nrhi::Format::kBC3_UNORM;
       block_w = 4;
       block_bytes = 16;
@@ -321,18 +327,32 @@ nrhi::TextureView* NativeTextureCache::GetOrUpload(nrhi::Cmd* cmd,
   }
 
   Entry entry{};
-  const uint8_t* base = GetGuestMemBase();
-  if (!base || !IsGuestRangeReadable(info.pixels_addr, info.allocation_bytes)) {
-    entry.failed = true;
-    entries_.emplace(key, entry);
-    return white_view_;
+  const uint8_t* src_host = nullptr;
+  uint32_t src_avail = info.allocation_bytes;
+  if (info.is_physical) {
+    const uint8_t* phys_base = GetPhysicalMemBase();
+    const uint32_t phys = info.pixels_addr & 0x1FFFFFFFu;
+    if (!phys_base || phys >= 0x20000000u) {
+      entry.failed = true;
+      entries_.emplace(key, entry);
+      return white_view_;
+    }
+    src_host = phys_base + phys;
+    src_avail = std::min<uint32_t>(info.allocation_bytes, 0x20000000u - phys);
+  } else {
+    const uint8_t* base = GetGuestMemBase();
+    if (!base || !IsGuestRangeReadable(info.pixels_addr, info.allocation_bytes)) {
+      entry.failed = true;
+      entries_.emplace(key, entry);
+      return white_view_;
+    }
+    src_host = GuestToHost(base, info.pixels_addr);
   }
 
-  const uint8_t* src_host = GuestToHost(base, info.pixels_addr);
   nrhi::Format nrhi_fmt = nrhi::Format::kUnknown;
   uint32_t mip0_w = 0, mip0_h = 0, mip0_pitch = 0;
   std::vector<uint8_t> mip0_linear;
-  if (!UntileXbox360TextureLevel(src_host, info.allocation_bytes, info, 0, nrhi_fmt, mip0_w, mip0_h,
+  if (!UntileXbox360TextureLevel(src_host, src_avail, info, 0, nrhi_fmt, mip0_w, mip0_h,
                                  mip0_pitch, mip0_linear)) {
     entry.failed = true;
     entries_.emplace(key, entry);
@@ -349,11 +369,14 @@ nrhi::TextureView* NativeTextureCache::GetOrUpload(nrhi::Cmd* cmd,
   };
   std::vector<DecodedMip> mips;
   mips.push_back({mip0_w, mip0_h, mip0_pitch, std::move(mip0_linear)});
-  for (uint32_t lv = 1; lv <= max_level; ++lv) {
+  const uint32_t base_phys = info.fetch[1] & ~4095u;
+  const uint32_t mip_phys = info.fetch[5] & ~4095u;
+  const bool can_read_mips = !info.is_physical || (mip_phys >= base_phys && mip_phys < 0x20000000u);
+  for (uint32_t lv = 1; can_read_mips && lv <= max_level; ++lv) {
     nrhi::Format lv_fmt = nrhi::Format::kUnknown;
     DecodedMip m{};
-    if (!UntileXbox360TextureLevel(src_host, info.allocation_bytes, info, lv, lv_fmt, m.w, m.h,
-                                   m.row_pitch, m.bytes)) {
+    if (!UntileXbox360TextureLevel(src_host, src_avail, info, lv, lv_fmt, m.w, m.h, m.row_pitch,
+                                   m.bytes)) {
       break;
     }
     mips.push_back(std::move(m));

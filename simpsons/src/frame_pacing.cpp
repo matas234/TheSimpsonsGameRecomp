@@ -33,6 +33,7 @@
 #include "game_menu.h"
 #include "game_thread.h"
 #include "frame_wait.h"
+#include "native/scene_capture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -323,6 +324,7 @@ REX_FUNC(sub_82453EB0) {
     __imp__sub_82453EB0(ctx, base);
     return;
   }
+  simpsons::native::PublishCapturedScene();
   if (FractionalVblanks()) {
     // Present interval 0 (bits 8-11): frames are paced by the limiter, not the
     // 60 Hz guest vblank, so the swap is released now.
