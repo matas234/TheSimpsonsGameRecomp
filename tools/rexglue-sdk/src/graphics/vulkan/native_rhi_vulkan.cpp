@@ -11,6 +11,8 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -1071,13 +1073,31 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
   }
 
   nrhi::Shader* CreateShader(const nrhi::ShaderDesc& desc) override {
-    if (!desc.spirv || desc.spirv_size == 0 || (desc.spirv_size % 4) != 0) {
-      REXGPU_ERROR("VulkanNativeRhi::CreateShader: valid SPIR-V bytecode required");
+    std::vector<uint32_t> compiled_spirv;
+    const uint32_t* spirv_words = nullptr;
+    size_t spirv_bytes = 0;
+    if (desc.spirv && desc.spirv_size > 0 && (desc.spirv_size % 4) == 0) {
+      spirv_words = static_cast<const uint32_t*>(desc.spirv);
+      spirv_bytes = desc.spirv_size;
+    } else if (desc.glsl_source && desc.glsl_source_size > 0) {
+      const VkShaderStageFlagBits vk_stage = desc.stage == nrhi::ShaderStage::kVertex
+                                                 ? VK_SHADER_STAGE_VERTEX_BIT
+                                                 : VK_SHADER_STAGE_FRAGMENT_BIT;
+      std::string err;
+      if (!cp_.CompileGlslToSpirv(vk_stage,
+                                  std::string_view(desc.glsl_source, desc.glsl_source_size),
+                                  compiled_spirv, err)) {
+        REXGPU_ERROR("VulkanNativeRhi::CreateShader GLSL compile failed: {}", err);
+        return nullptr;
+      }
+      spirv_words = compiled_spirv.data();
+      spirv_bytes = compiled_spirv.size() * sizeof(uint32_t);
+    } else {
+      REXGPU_ERROR("VulkanNativeRhi::CreateShader: valid SPIR-V or GLSL source required");
       return nullptr;
     }
     auto* vdev = cp_.GetVulkanDevice();
-    VkShaderModule mod = ui::vulkan::util::CreateShaderModule(
-        vdev, static_cast<const uint32_t*>(desc.spirv), desc.spirv_size);
+    VkShaderModule mod = ui::vulkan::util::CreateShaderModule(vdev, spirv_words, spirv_bytes);
     if (mod == VK_NULL_HANDLE) {
       REXGPU_ERROR("VulkanNativeRhi::CreateShader: vkCreateShaderModule failed");
       return nullptr;
@@ -1085,7 +1105,7 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     auto s = std::make_unique<VkShaderImpl>();
     s->stage = desc.stage;
     s->module = mod;
-    s->entry_point = desc.entry_point ? desc.entry_point : "main";
+    s->entry_point = (desc.spirv && desc.entry_point) ? desc.entry_point : "main";
     return s.release();
   }
 

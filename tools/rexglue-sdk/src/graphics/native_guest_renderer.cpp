@@ -28,6 +28,7 @@ namespace rex::graphics {
 namespace {
 
 std::mutex g_native_renderer_mutex;
+std::mutex g_render_call_mutex;
 std::atomic<NativeGuestRenderer*> g_renderer{nullptr};
 std::atomic<bool> g_enabled{false};
 std::atomic<bool> g_in_fallback{false};
@@ -44,7 +45,7 @@ uint32_t g_last_height = 0;
 }  // namespace
 
 void RegisterNativeGuestRenderer(NativeGuestRenderer* renderer) {
-  std::lock_guard<std::mutex> lock(g_native_renderer_mutex);
+  std::scoped_lock lock(g_render_call_mutex, g_native_renderer_mutex);
   if (g_initialized_renderer && g_initialized_renderer != renderer) {
     g_initialized_renderer->Shutdown();
     g_initialized_renderer = nullptr;
@@ -96,6 +97,7 @@ bool TryRenderNativeGuestOutput(const NativeGuestFrameInfo& frame) {
     g_served_last_frame.store(false, std::memory_order_release);
     return false;
   }
+  std::lock_guard<std::mutex> render_lock(g_render_call_mutex);
   NativeGuestRenderer* renderer = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_native_renderer_mutex);
@@ -141,7 +143,7 @@ bool TryRenderNativeGuestOutput(const NativeGuestFrameInfo& frame) {
 }
 
 void NotifyNativeGuestRendererDeviceShutdown(nrhi::Device* device) {
-  std::lock_guard<std::mutex> lock(g_native_renderer_mutex);
+  std::scoped_lock lock(g_render_call_mutex, g_native_renderer_mutex);
   if (g_initialized_renderer && (device == nullptr || g_initialized_device == device)) {
     g_initialized_renderer->Shutdown();
     g_initialized_renderer = nullptr;

@@ -347,6 +347,8 @@ struct ShaderDesc {
   size_t spirv_size = 0;
   const char* hlsl_source = nullptr;
   size_t hlsl_source_size = 0;
+  const char* glsl_source = nullptr;
+  size_t glsl_source_size = 0;
   const char* entry_point = "main";
 };
 
