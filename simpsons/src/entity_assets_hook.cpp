@@ -1,3 +1,4 @@
+#include "console_mode.h"
 #include "entity_assets.h"
 #include "modkit_meshes.h"
 
@@ -6,6 +7,10 @@
 REX_EXTERN(__imp__sub_82711B28);
 
 extern "C" REX_FUNC(sub_82711B28) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82711B28(ctx, base);
+    return;
+  }
   try {
     modkit_meshes::Apply(base, ctx.r4.u32);
   } catch (...) {

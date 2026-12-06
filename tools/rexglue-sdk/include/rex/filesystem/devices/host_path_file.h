@@ -24,7 +24,9 @@ class HostPathEntry;
 class HostPathFile : public File {
  public:
   HostPathFile(uint32_t file_access, HostPathEntry* entry,
-               std::unique_ptr<rex::filesystem::FileHandle> file_handle);
+               std::unique_ptr<rex::filesystem::FileHandle> file_handle,
+               std::filesystem::path staging_temp_path = {},
+               std::filesystem::path commit_target_path = {});
   ~HostPathFile() override;
 
   void Destroy() override;
@@ -36,6 +38,8 @@ class HostPathFile : public File {
 
  private:
   std::unique_ptr<rex::filesystem::FileHandle> file_handle_;
+  std::filesystem::path staging_temp_path_;
+  std::filesystem::path commit_target_path_;
 };
 
 }  // namespace rex::filesystem

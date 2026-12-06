@@ -1496,6 +1496,8 @@ size_t CollectChunks(const std::filesystem::path& chunks,
 }
 
 #if REX_PLATFORM_LINUX
+struct sigaction g_prev_sigxcpu{};
+
 // Development: names the thread a CPU-time signal (SIGXCPU) hits before the
 // default action ends the process.
 void OnCpuTimeSignal(int signal) {
@@ -1506,6 +1508,11 @@ void OnCpuTimeSignal(int signal) {
                                    long(syscall(SYS_gettid)), name);
   if (length > 0)
     (void)!write(2, line, size_t(length));
+  if (g_prev_sigxcpu.sa_handler != SIG_DFL && g_prev_sigxcpu.sa_handler != SIG_IGN &&
+      g_prev_sigxcpu.sa_handler != OnCpuTimeSignal) {
+    g_prev_sigxcpu.sa_handler(signal);
+    return;
+  }
   ::signal(signal, SIG_DFL);
   raise(signal);
 }
@@ -1518,7 +1525,11 @@ void Init(rex::Runtime* runtime) {
   // isn't this process's parent, and say which thread a CPU-time limit hits.
   if (!REXCVAR_GET(snapshot_test_file).empty()) {
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
-    ::signal(SIGXCPU, OnCpuTimeSignal);
+    struct sigaction action{};
+    action.sa_handler = OnCpuTimeSignal;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGXCPU, &action, &g_prev_sigxcpu);
   }
 #endif
 }

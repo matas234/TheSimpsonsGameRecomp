@@ -16,7 +16,9 @@ permissions:
   contents: read
 
 env:
-  LLVM_VERSION: "20.1.8"
+  # Windows runners (windows-latest / windows-2025) ship VS 2026 / MSVC 14.52,
+  # whose STL enforces Clang 22+ (STL1000). Linux pins clang-20 on ubuntu-24.04.
+  LLVM_VERSION: "22.1.8"
 
 jobs:
   linux:
@@ -26,10 +28,14 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
         run: python3 tools/bench/launcher_patch_check.py
+      - name: Check launcher XEX verification
+        run: python3 tools/bench/xex_verify_check.py
       - name: Check updating from an older launcher and the example mods
         run: python3 tools/bench/launcher_update_check.py
       - name: Check installing with the launcher's own ISO extractor
         run: python3 tools/bench/xiso_extract_check.py
+      - name: Check atomic save crash-safety (T7 fault injection)
+        run: python3 tools/bench/save_fault_injection_check.py --iterations 25
       # A translator change makes the game ignore the shipped shader set until
       # it is rebuilt on a machine with the game (build_translated_set.sh).
       - name: Check the shader set matches the translator
@@ -54,23 +60,75 @@ jobs:
         run: |
           cmake --preset linux-amd64-relwithdebinfo \
             -DREXSDK_DIR="$GITHUB_WORKSPACE/tools/rexglue-sdk" \
+            -DREXGLUE_BUILD_TESTS=ON \
             -DSIMPSONS_MODKIT_TOOLS=ON \
             -DSDL_DBUS=ON \
             -DREXGLUE_ENABLE_LTO=ON \
             "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
-          cmake --build --preset linux-amd64-relwithdebinfo --target simpsons modkit_streams
+          targets="rexglue modkit_streams unit_tests ppc_tests ppc_tests_O0 ppc_tests_ubsan"
+          if [ -f generated/default/sources.cmake ]; then
+            targets="simpsons $targets"
+          fi
+          cmake --build --preset linux-amd64-relwithdebinfo --target $targets
+      - name: Run T0 static & compiler-flag accuracy gates
+        run: |
+          python3 tools/bench/recomp_gates.py \
+            --build simpsons/out/build/linux-amd64-relwithdebinfo
+      - name: Run T1 PPC instruction tests (-O3, -O0, UBSan) and T3/PPC unit tests
+        run: |
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[ppc]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[dispatcher]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[xex]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[graphics]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[filesystem]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[kernel]"
+          tools/rexglue-sdk/out/linux-amd64/unit_tests "[shutdown]"
+          tools/rexglue-sdk/out/linux-amd64/ppc_tests
+          tools/rexglue-sdk/out/linux-amd64/ppc_tests_O0
+          tools/rexglue-sdk/out/linux-amd64/ppc_tests_ubsan
+      - name: Check guest setjmp/longjmp unwind and native CRT hooks
+        run: |
+          clang++-20 -std=c++23 -O2 -Wall -Wextra -pthread \
+            tools/bench/jump_context_check.cpp -o "$RUNNER_TEMP/jump_context_check"
+          "$RUNNER_TEMP/jump_context_check"
+          clang++-20 -std=c++23 -O2 -Wall -Wextra -DSPDLOG_FMT_EXTERNAL \
+            -Isimpsons/src -Itools/rexglue-sdk/include \
+            -Itools/rexglue-sdk/thirdparty/simde -Itools/rexglue-sdk/thirdparty/simde/simde \
+            -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include \
+            tools/bench/crt_native_check.cpp -o "$RUNNER_TEMP/crt_native_check"
+          "$RUNNER_TEMP/crt_native_check"
+          clang++-20 -std=c++23 -O2 -Wall -Wextra \
+            -Isimpsons/src tools/bench/gameplay_timing_check.cpp \
+            -o "$RUNNER_TEMP/gameplay_timing_check"
+          "$RUNNER_TEMP/gameplay_timing_check"
+          clang++-20 -std=c++23 -O2 -Wall -Wextra \
+            -Isimpsons/src tools/bench/ragdoll_and_ui_check.cpp \
+            -o "$RUNNER_TEMP/ragdoll_and_ui_check"
+          "$RUNNER_TEMP/ragdoll_and_ui_check"
       - name: Check high-FPS camera input through the generated handlers
         run: |
-          python3 tools/bench/camera_input_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/camera-input-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/camera_input_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/camera-input-check"
+          else
+            echo "Skipping camera_input_check (requires local simpsons/generated/default from default.xex)"
+          fi
       - name: Check keyframed collision bodies at high FPS
         run: |
-          python3 tools/bench/physics_keyframes_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/physics-keyframes-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/physics_keyframes_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/physics-keyframes-check"
+          else
+            echo "Skipping physics_keyframes_check (requires local simpsons/generated/default from default.xex)"
+          fi
       - name: Check animation catalogs against the original native lookup
         run: |
-          python3 tools/bench/animation_catalog_check.py --cxx clang++-20 \
-            --output "$RUNNER_TEMP/animation-catalog-check"
+          if [ -f simpsons/generated/default/simpsons_init.h ]; then
+            python3 tools/bench/animation_catalog_check.py --cxx clang++-20 \
+              --output "$RUNNER_TEMP/animation-catalog-check"
+          else
+            echo "Skipping animation_catalog_check (requires local simpsons/generated/default from default.xex)"
+          fi
 
   windows:
     name: Windows (x86_64)
@@ -79,8 +137,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
         run: python tools/bench/launcher_patch_check.py
+      - name: Check launcher XEX verification
+        run: python tools/bench/xex_verify_check.py
       - name: Check installing with the launcher's own ISO extractor
         run: python tools/bench/xiso_extract_check.py
+      - name: Check atomic save crash-safety (T7 fault injection)
+        run: python tools/bench/save_fault_injection_check.py --iterations 25
       - name: Install LLVM/Clang ${{ env.LLVM_VERSION }}
         shell: pwsh
         run: |
@@ -96,8 +158,51 @@ jobs:
         run: |
           cmake --preset win-amd64-relwithdebinfo `
             -DREXSDK_DIR="$env:GITHUB_WORKSPACE/tools/rexglue-sdk" `
+            -DREXGLUE_BUILD_TESTS=ON `
             -DSIMPSONS_MODKIT_TOOLS=ON `
             -DREXGLUE_USE_D3D11=ON `
             -DREXGLUE_ENABLE_LTO=ON `
             "-DCMAKE_C_FLAGS=-march=x86-64-v3" "-DCMAKE_CXX_FLAGS=-march=x86-64-v3"
-          cmake --build --preset win-amd64-relwithdebinfo --target simpsons modkit_streams
+          $targets = @("rexglue", "modkit_streams", "unit_tests", "ppc_tests", "ppc_tests_O0", "ppc_tests_ubsan")
+          if (Test-Path generated/default/sources.cmake) {
+            $targets = @("simpsons") + $targets
+          }
+          cmake --build --preset win-amd64-relwithdebinfo --target @targets
+      - name: Run T0 static & compiler-flag accuracy gates
+        shell: pwsh
+        run: |
+          python tools/bench/recomp_gates.py `
+            --build simpsons/out/build/win-amd64-relwithdebinfo
+      - name: Run T1 PPC instruction tests (-O3, -O0, UBSan) and T3/PPC unit tests
+        shell: pwsh
+        run: |
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[ppc]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[dispatcher]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[xex]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[graphics]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[filesystem]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[kernel]"
+          tools/rexglue-sdk/out/win-amd64/unit_tests.exe "[shutdown]"
+          tools/rexglue-sdk/out/win-amd64/ppc_tests.exe
+          tools/rexglue-sdk/out/win-amd64/ppc_tests_O0.exe
+          tools/rexglue-sdk/out/win-amd64/ppc_tests_ubsan.exe
+      - name: Check guest setjmp/longjmp unwind and native CRT hooks
+        shell: pwsh
+        run: |
+          clang++ -std=c++23 -O2 -Wall -Wextra `
+            tools/bench/jump_context_check.cpp -o "$env:RUNNER_TEMP\jump_context_check.exe"
+          & "$env:RUNNER_TEMP\jump_context_check.exe"
+          clang++ -std=c++23 -O2 -Wall -Wextra -DREX_PLATFORM_WIN32=1 -DSPDLOG_FMT_EXTERNAL `
+            -Isimpsons/src -Itools/rexglue-sdk/include `
+            -Itools/rexglue-sdk/thirdparty/simde -Itools/rexglue-sdk/thirdparty/simde/simde `
+            -Itools/rexglue-sdk/thirdparty/fmt/include -Itools/rexglue-sdk/thirdparty/spdlog/include `
+            tools/bench/crt_native_check.cpp -o "$env:RUNNER_TEMP\crt_native_check.exe"
+          & "$env:RUNNER_TEMP\crt_native_check.exe"
+          clang++ -std=c++23 -O2 -Wall -Wextra `
+            -Isimpsons/src tools/bench/gameplay_timing_check.cpp `
+            -o "$env:RUNNER_TEMP\gameplay_timing_check.exe"
+          & "$env:RUNNER_TEMP\gameplay_timing_check.exe"
+          clang++ -std=c++23 -O2 -Wall -Wextra `
+            -Isimpsons/src tools/bench/ragdoll_and_ui_check.cpp `
+            -o "$env:RUNNER_TEMP\ragdoll_and_ui_check.exe"
+          & "$env:RUNNER_TEMP\ragdoll_and_ui_check.exe"

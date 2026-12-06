@@ -48,9 +48,9 @@ void DebugPrint(fmt::string_view format, const Args&... args) {
 #include <tracy/Tracy.hpp>
 
 // CPU profiling zones
-#define SCOPE_profile_cpu_f(name) ZoneNamedN(___tracy_cpu_zone, name, true)
-#define SCOPE_profile_cpu_i(name, detail)      \
-  ZoneNamedN(___tracy_cpu_zone_i, name, true); \
+#define SCOPE_profile_cpu_f(name) ZoneNamedN(___tracy_cpu_zone, name, TracyIsStarted)
+#define SCOPE_profile_cpu_i(name, detail)                \
+  ZoneNamedN(___tracy_cpu_zone_i, name, TracyIsStarted); \
   ZoneTextV(___tracy_cpu_zone_i, detail, std::strlen(detail))
 
 // GPU profiling stubs -- backend code uses TracyVkZone/TracyD3D12Zone directly.

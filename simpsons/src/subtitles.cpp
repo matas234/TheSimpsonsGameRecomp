@@ -6,6 +6,8 @@
 // options menu, which a new game's first cutscene plays before (issue #27).
 // With `subtitles` on, that read always reports subtitles as enabled.
 
+#include "console_mode.h"
+
 #include <rex/cvar.h>
 #include <rex/ppc.h>
 
@@ -18,7 +20,7 @@ REX_EXTERN(__imp__sub_823A0C08);
 REX_EXTERN(sub_823A0C08);
 
 REX_FUNC(sub_823A0C08) {
-  if (ctx.r4.u32 == 0 && REXCVAR_GET(subtitles)) {
+  if (!simpsons::ConsoleAccurateMode() && ctx.r4.u32 == 0 && REXCVAR_GET(subtitles)) {
     ctx.r3.u64 = 1;
     return;
   }

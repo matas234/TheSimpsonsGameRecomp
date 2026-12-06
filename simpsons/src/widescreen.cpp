@@ -12,7 +12,9 @@
 // Keep this development option off until that work is qualified. Stretching
 // presentation does not change the camera raster and does not enable it.
 
+#include "console_mode.h"
 #include "guest_memory.h"
+#include "widescreen_math.h"
 
 #include <algorithm>
 #include <cmath>
@@ -59,7 +61,7 @@ REX_FUNC(sub_82714588) {
   const uint32_t output = ctx.r7.u32;
   const bool wide = (ctx.r5.u32 & 0xFF) != 0;
   const bool vertical_fov = (ctx.r6.u32 & 0xFF) != 0;
-  const bool enabled = REXCVAR_GET(widescreen_camera);
+  const bool enabled = !simpsons::ConsoleAccurateMode() && REXCVAR_GET(widescreen_camera);
 
   __imp__sub_82714588(ctx, base);
 
@@ -76,44 +78,12 @@ REX_FUNC(sub_82714588) {
       base, wide ? kWideVerticalFactor : kStandardVerticalFactor);
   const float original_x = simpsons::LoadGuestFloat(base, output);
   const float original_y = simpsons::LoadGuestFloat(base, output + 4);
-  if (width <= 0 || height <= 0 || !std::isfinite(factor) || factor <= 0.0f ||
-      !std::isfinite(original_x) || !std::isfinite(original_y) || original_x <= 0.0f ||
-      original_y <= 0.0f) {
+  const simpsons::widescreen::ViewWindow original{original_x, original_y};
+  const auto adjusted = simpsons::widescreen::AdjustViewWindowForAspect(
+      original, width, height, wide, vertical_fov, factor, enabled, true);
+  if (adjusted.x == original.x && adjusted.y == original.y) {
     return;
   }
-
-  // The shipped helper already accounts for interlaced raster heights.
-  // Its output ratio is therefore the effective raster aspect, even when
-  // the raw height is the height of one field.
-  const float aspect = original_x / original_y;
-  const float reference_aspect = 1.0f / factor;
-  if (aspect < 0.75f || aspect > 4.0f ||
-      std::abs(aspect - 16.0f / 9.0f) < 0.00001f ||
-      std::abs(aspect - 4.0f / 3.0f) < 0.00001f ||
-      std::abs(aspect - reference_aspect) < 0.00001f) {
-    // In particular, the stock 16:9 and 4:3 paths remain byte-for-byte the
-    // game's own calculation, regardless of the director's FOV flags.
-    // Split-screen and auxiliary cameras also keep their original framing.
-    return;
-  }
-  if ((vertical_fov && aspect >= reference_aspect) ||
-      (!vertical_fov && aspect <= reference_aspect)) {
-    // These conventions already expose more of the scene on the changed
-    // axis. Preserve the game's exact result, including its float rounding.
-    return;
-  }
-
-  // Recover the shipped mode's horizontal view from the original helper,
-  // regardless of which FOV convention the current director requested.
-  const float reference_x = vertical_fov ? original_y / factor : original_x;
-  const float reference_y = reference_x * factor;
-  // Wider screens show more horizontally; taller screens show more
-  // vertically. Neither axis loses any of the original framing.
-  const float x = std::max(reference_x, reference_y * aspect);
-  const float y = std::max(reference_y, reference_x / aspect);
-  if (!std::isfinite(x) || !std::isfinite(y)) {
-    return;
-  }
-  simpsons::StoreGuestFloat(base, output, x);
-  simpsons::StoreGuestFloat(base, output + 4, y);
+  simpsons::StoreGuestFloat(base, output, adjusted.x);
+  simpsons::StoreGuestFloat(base, output + 4, adjusted.y);
 }

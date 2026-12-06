@@ -7,6 +7,7 @@ project(simpsons LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(generated/rexglue.cmake)
 
@@ -35,6 +36,7 @@ set(SIMPSONS_SOURCES
     src/modkit_filesystem.cpp
     src/native_gpu_calls.cpp
     src/native_gpu_constants.cpp
+    src/native_gpu_recomp_overrides.cpp
     src/native_gpu_vertices.cpp
     src/native_gpu_state.cpp
     src/achievements.cpp
@@ -178,6 +180,16 @@ endif()
 # x86-64-v2 build for older CPUs (release.yml sets SIMPSONS_X86_MARCH).
 set(SIMPSONS_X86_MARCH "x86-64-v3" CACHE STRING
     "x86-64 microarchitecture level to compile the game for (x86-64-v3 or x86-64-v2)")
+# Strict aliasing / FP / contraction flags are also applied via
+# rexglue_apply_target_settings(simpsons), but keep them explicit on the
+# target so packaged/out-of-tree SDK builds never silently drop them.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(simpsons PRIVATE
+        -fno-strict-aliasing
+        -ffp-model=strict
+        -ffp-contract=off
+    )
+endif()
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU"
    AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     target_compile_options(simpsons PRIVATE
@@ -186,20 +198,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU"
     )
 endif()
 
-# Recompiled functions keep the guest condition register fields, CTR, XER and
-# the reservation in locals instead of the shared context, so the compiler can
-# hold them in host registers (register_locals.py). The compiled units are
-# rewritten copies of the generated ones, which keep their hand patches.
-option(SIMPSONS_REGISTER_LOCALS "Keep guest condition registers, CTR and XER in function locals" ON)
-# mfmsr/mtmsrd only read or set the interrupt-enable bit and are not memory
-# barriers on the console; the global lock mtmsrd takes already orders its
-# section. The copies drop the full fence emitted before each (see
-# register_locals.py). Needs SIMPSONS_REGISTER_LOCALS, which makes the copies.
-option(SIMPSONS_ELIDE_MSR_FENCES "Drop the full memory fence before guest mfmsr/mtmsrd" ON)
-set(register_locals_flags)
-if(SIMPSONS_ELIDE_MSR_FENCES)
-    list(APPEND register_locals_flags --elide-msr-fences)
-endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 set(recomp_units)
 foreach(source ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES})
@@ -209,25 +207,10 @@ foreach(source ${REXGLUE_ENTRYPOINT_GENERATED_SOURCES})
     endif()
 endforeach()
 set(recomp_compiled_units ${recomp_units})
-if(SIMPSONS_REGISTER_LOCALS AND Python3_Interpreter_FOUND)
-    set(locals_dir "${CMAKE_CURRENT_BINARY_DIR}/register_locals")
-    set(recomp_compiled_units)
-    foreach(source ${recomp_units})
-        get_filename_component(name "${source}" NAME)
-        list(APPEND recomp_compiled_units "${locals_dir}/${name}")
-    endforeach()
-    set_source_files_properties(${recomp_units} PROPERTIES HEADER_FILE_ONLY TRUE)
-    add_custom_command(
-        OUTPUT "${locals_dir}/stamp"
-        BYPRODUCTS ${recomp_compiled_units}
-        COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/register_locals.py"
-            --out "${locals_dir}" --stamp "${locals_dir}/stamp" ${register_locals_flags} ${recomp_units}
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/register_locals.py" ${recomp_units}
-        COMMENT "Moving guest condition registers, CTR and XER into function locals"
-        VERBATIM)
-    add_custom_target(simpsons_register_locals DEPENDS "${locals_dir}/stamp")
-    add_dependencies(simpsons simpsons_register_locals)
-    target_sources(simpsons PRIVATE ${recomp_compiled_units})
+if(NOT recomp_units)
+    message(STATUS
+        "simpsons: generated/default/ not present (gitignored; generated from extracted/default.xex). "
+        "SDK/test/modkit targets are ready; run '--target simpsons_codegen' then reconfigure to build 'simpsons'.")
 endif()
 
 # Calls between recompiled functions go straight to their implementations
@@ -235,7 +218,7 @@ endif()
 # them (direct_calls.py). Without this every guest call is a real call through
 # a weak alias.
 option(SIMPSONS_DIRECT_GUEST_CALLS "Let the compiler inline calls between recompiled functions" ON)
-if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
+if(SIMPSONS_DIRECT_GUEST_CALLS AND recomp_units AND Python3_Interpreter_FOUND
    AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
     set(direct_dir "${CMAKE_CURRENT_BINARY_DIR}/direct_calls")
     set(direct_units ${recomp_units})
@@ -248,10 +231,18 @@ if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
             COMPILE_OPTIONS "-include;${direct_dir}/${header}"
             OBJECT_DEPENDS "${direct_dir}/${header}")
     endforeach()
-    set(direct_scan "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/../modkit")
+    set(direct_scan
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/include")
     file(GLOB_RECURSE direct_scanned CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/*" "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.c*"
-        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.h*")
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.c*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/*.h*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src/*.c*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/src/*.h*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tools/rexglue-sdk/include/*.h*")
     set(direct_args)
     foreach(dir ${direct_scan})
         list(APPEND direct_args --scan "${dir}")
@@ -268,10 +259,7 @@ if(SIMPSONS_DIRECT_GUEST_CALLS AND Python3_Interpreter_FOUND
     add_dependencies(simpsons simpsons_direct_calls)
 endif()
 
-# Windows POSIX shims for the few generated TUs that reference <sys/mman.h>
-# (mprotect, neutered/no-op) and <unistd.h> (usleep). Scoped to this target.
 if(WIN32)
-    target_include_directories(simpsons PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/compat_win)
     # simpsons.map beside simpsons.exe: a PE image has no symbol table for
     # llvm-nm, so tools/native-renderer/check_gpu_hook_linkage.py --map reads
     # the linker's map to check that the native GPU hooks replaced their

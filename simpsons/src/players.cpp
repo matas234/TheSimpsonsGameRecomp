@@ -14,6 +14,7 @@
 // 2 means it is ignored, as for a component that is already down.
 
 #include "players.h"
+#include "console_mode.h"
 #include "player_control.h"
 #include "feature_clock.h"
 #include "entity_transform.h"
@@ -859,6 +860,10 @@ void TickFeatures(PPCContext& ctx, uint8_t* base) {
 
 // Damage against the family is ignored while god mode is on.
 REX_FUNC(sub_82957208) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82957208(ctx, base);
+    return;
+  }
   const uint32_t component = ctx.r3.u32;
   bool is_player_health = false;
   for (const auto& player : players::List(base)) {

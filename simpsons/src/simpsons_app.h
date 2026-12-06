@@ -8,6 +8,7 @@
 #include <rex/rex_app.h>
 #include <rex/runtime.h>
 #include "achievements.h"
+#include "console_mode.h"
 #include "game_menu.h"
 #include "game_prompts.h"
 #include "game_canvas.h"
@@ -44,6 +45,9 @@ void ApplyEyeShadingOptions(rex::memory::Memory* memory);
 // physics_step.cpp: sets the Havok step threshold in the loaded image.
 void ApplyPhysicsStepOptions(rex::memory::Memory* memory);
 
+// frame_pacing.cpp: master pure console-accurate 30 FPS toggle.
+REXCVAR_DECLARE(bool, original_console_mode);
+
 class SimpsonsApp : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -67,15 +71,31 @@ class SimpsonsApp : public rex::ReXApp {
       rex::cvar::SetFlagByName("saves_screen", "false");
     }
   }
+  void OnPreSetup(rex::RuntimeConfig& config) override {
+    (void)config;
+    simpsons::SetConsoleAccurateMode(REXCVAR_GET(original_console_mode));
+  }
   void OnPostLoadXexImage() override {
+    simpsons::SetConsoleAccurateMode(REXCVAR_GET(original_console_mode));
+    if (simpsons::ConsoleAccurateMode()) {
+      REXLOG_INFO("original_console_mode enabled: skipping image constant patches");
+      return;
+    }
     ApplyInkOutlineOptions(runtime()->memory());
     ApplyEyeShadingOptions(runtime()->memory());
     ApplyPhysicsStepOptions(runtime()->memory());
   }
   void OnLoadXexImage(std::string& image) override {
-    modkit_game::Prepare(runtime());
+    simpsons::SetConsoleAccurateMode(REXCVAR_GET(original_console_mode));
+    if (!simpsons::ConsoleAccurateMode()) {
+      modkit_game::Prepare(runtime());
+    }
   }
   void OnPostSetup() override {
+    if (simpsons::ConsoleAccurateMode()) {
+      REXLOG_INFO("original_console_mode enabled: skipping enhancement, modkit, and UI hooks");
+      return;
+    }
     // Before anything takes guest memory for itself.
     host_memory::Init(runtime()->memory());
     modkit_game::InitText(runtime());
@@ -95,6 +115,9 @@ class SimpsonsApp : public rex::ReXApp {
     InitCutsceneSkip(runtime(), window());
   }
   void OnShutdown() override {
+    if (simpsons::ConsoleAccurateMode()) {
+      return;
+    }
     ShutdownCutsceneSkip();
     spawner::Shutdown();
     modkit_game::Shutdown();
@@ -108,6 +131,9 @@ class SimpsonsApp : public rex::ReXApp {
   }
   void OnConfigureFonts(ImFontAtlas* atlas) override { overlay::ConfigureFonts(atlas); }
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
+    if (simpsons::ConsoleAccurateMode()) {
+      return;
+    }
     overlay::Init(window(), drawer, immediate_drawer());
   }
 

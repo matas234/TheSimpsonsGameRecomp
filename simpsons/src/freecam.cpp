@@ -35,6 +35,7 @@
 // out/in, 2 resets the zoom, Shift faster, Ctrl slower.
 
 #include "freecam.h"
+#include "console_mode.h"
 #include "guest_memory.h"
 #include "debug_menu.h"
 #include "game_ui.h"
@@ -575,6 +576,10 @@ void ShutdownFreecam(rex::ui::Window* window) {
 }
 
 REX_FUNC(sub_8269D8F8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8269D8F8(ctx, base);
+    return;
+  }
   const uint32_t manager = ctx.r3.u32;
   // The handler that calls this serves the camera manager only, but its
   // pointer is checked against the singleton all the same.
@@ -710,6 +715,10 @@ REX_FUNC(sub_8269D8F8) {
 }
 
 REX_FUNC(sub_82B766A8) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82B766A8(ctx, base);
+    return;
+  }
   modkit_input::Observation observation(ctx, base);
   const uint32_t user = ctx.r3.u32;
   const uint32_t state = ctx.r4.u32;
@@ -816,6 +825,10 @@ void HintTextTick(PPCContext& ctx, uint8_t* base);
 void CharactersTick(PPCContext& ctx, uint8_t* base);
 
 REX_FUNC(sub_82691540) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82691540(ctx, base);
+    return;
+  }
   CharactersTick(ctx, base);
   HintTextTick(ctx, base);
   const bool want = g_requests.Read().photo && g_applied.load() &&
@@ -837,6 +850,10 @@ REX_FUNC(sub_82691540) {
 }
 
 REX_FUNC(sub_82691530) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82691530(ctx, base);
+    return;
+  }
   if (ctx.r3.u32 == 0) {
     // Restore/remove owned ragdolls before source lifetimes are invalidated.
     // Any locked-world cleanup remains owned by the native rig service.
@@ -874,6 +891,10 @@ static bool HudHidden() {
 }
 
 REX_FUNC(sub_826D5CB0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826D5CB0(ctx, base);
+    return;
+  }
   // With a screen of game_ui.cpp open the HUD pass still runs, to draw it, and
   // only the HUD's own movies are left out (sub_8272BA10).
   if (HudHidden() && !game_ui::IsOpen()) {
@@ -884,6 +905,10 @@ REX_FUNC(sub_826D5CB0) {
 }
 
 REX_FUNC(sub_8272BA10) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8272BA10(ctx, base);
+    return;
+  }
   if (HudHidden())
     return;
   __imp__sub_8272BA10(ctx, base);

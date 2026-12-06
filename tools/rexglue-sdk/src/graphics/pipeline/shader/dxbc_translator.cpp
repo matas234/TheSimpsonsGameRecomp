@@ -28,6 +28,11 @@ REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader", "Use switch statements in D
 
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
 
+REXCVAR_DECLARE(int32_t, gpu_shader_max_cf_iterations);
+REXCVAR_DECLARE(bool, gpu_sanitize_vertex_position);
+REXCVAR_DECLARE(double, gpu_vertex_position_min_abs_w);
+REXCVAR_DECLARE(double, gpu_vertex_position_magnitude_limit);
+
 namespace rex::graphics {
 using namespace ucode;
 
@@ -165,6 +170,8 @@ void DxbcShaderTranslator::Reset() {
 
   std::memset(&shader_feature_info_, 0, sizeof(shader_feature_info_));
   std::memset(&statistics_, 0, sizeof(statistics_));
+  system_temp_cf_iteration_guard_ = UINT32_MAX;
+  main_cf_iteration_budget_ = 0;
 }
 
 uint32_t DxbcShaderTranslator::GetModificationRegisterCount() const {
@@ -889,6 +896,13 @@ void DxbcShaderTranslator::StartTranslation() {
     system_temp_loop_count_ = PushSystemTemp(0b1111);
     system_temp_grad_h_lod_ = PushSystemTemp(0b1111);
     system_temp_grad_v_vfetch_address_ = PushSystemTemp(0b1111);
+    main_cf_iteration_budget_ =
+        uint32_t(std::max(int32_t(0), REXCVAR_GET(gpu_shader_max_cf_iterations)));
+    if (main_cf_iteration_budget_) {
+      system_temp_cf_iteration_guard_ = PushSystemTemp(0b0001);
+    } else {
+      system_temp_cf_iteration_guard_ = UINT32_MAX;
+    }
   }
 
   // Write stage-specific prologue.
@@ -905,6 +919,20 @@ void DxbcShaderTranslator::StartTranslation() {
 
   // Start the main loop (for jumping to labels by setting pc and continuing).
   a_.OpLoop();
+  // Bound main control-flow loop iterations (parity with SPIR-V translator) so
+  // malformed/livelocked shaders cannot hang the GPU until TDR.
+  if (system_temp_cf_iteration_guard_ != UINT32_MAX) {
+    a_.OpIAdd(dxbc::Dest::R(system_temp_cf_iteration_guard_, 0b0001),
+              dxbc::Src::R(system_temp_cf_iteration_guard_, dxbc::Src::kXXXX), dxbc::Src::LU(1));
+    uint32_t cf_cmp_temp = PushSystemTemp();
+    a_.OpUGE(dxbc::Dest::R(cf_cmp_temp, 0b0001),
+             dxbc::Src::R(system_temp_cf_iteration_guard_, dxbc::Src::kXXXX),
+             dxbc::Src::LU(main_cf_iteration_budget_));
+    a_.OpIf(true, dxbc::Src::R(cf_cmp_temp, dxbc::Src::kXXXX));
+    a_.OpBreak();
+    a_.OpEndIf();
+    PopSystemTemp();
+  }
   // Switch and the first label (pc == 0).
   if (UseSwitchForControlFlow()) {
     a_.OpSwitch(dxbc::Src::R(system_temp_ps_pc_p0_a0_, dxbc::Src::kYYYY));
@@ -1008,6 +1036,61 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
     }
   }
 
+  // Sanitize clip-space vertex positions (parity with SPIR-V translator):
+  // neutralize NaN/Inf, w == 0, implausible huge magnitudes, or tiny |w| by
+  // replacing the vertex with (0, 0, 2, 1) past the far plane so it clips cleanly.
+  if (REXCVAR_GET(gpu_sanitize_vertex_position)) {
+    uint32_t sanitize_temp = PushSystemTemp();
+    dxbc::Dest sanitize_xyzw_dest(dxbc::Dest::R(sanitize_temp));
+    dxbc::Src sanitize_xyzw_src(dxbc::Src::R(sanitize_temp));
+    dxbc::Src pos_src(dxbc::Src::R(system_temp_position_));
+
+    // NaN / Inf check: (asuint(pos) & 0x7F800000) == 0x7F800000.
+    a_.OpAnd(sanitize_xyzw_dest, pos_src, dxbc::Src::LU(0x7F800000u));
+    a_.OpIEq(sanitize_xyzw_dest, sanitize_xyzw_src, dxbc::Src::LU(0x7F800000u));
+
+    // Optional magnitude limit: abs(pos) > limit.
+    const double magnitude_limit = REXCVAR_GET(gpu_vertex_position_magnitude_limit);
+    if (magnitude_limit > 0.0) {
+      uint32_t mag_temp = PushSystemTemp();
+      a_.OpLT(dxbc::Dest::R(mag_temp), dxbc::Src::LF(float(magnitude_limit)), pos_src.Abs());
+      a_.OpOr(sanitize_xyzw_dest, sanitize_xyzw_src, dxbc::Src::R(mag_temp));
+      PopSystemTemp();
+    }
+
+    // Horizontal OR of lanes x|y|z|w into sanitize_temp.x.
+    a_.OpOr(dxbc::Dest::R(sanitize_temp, 0b0011),
+            dxbc::Src::R(sanitize_temp, 0b00000100),  // .xy -> .xy
+            dxbc::Src::R(sanitize_temp, 0b00001110)); // .zw -> .xy
+    a_.OpOr(dxbc::Dest::R(sanitize_temp, 0b0001),
+            dxbc::Src::R(sanitize_temp, dxbc::Src::kXXXX),
+            dxbc::Src::R(sanitize_temp, dxbc::Src::kYYYY));
+
+    // w == 0 check -> OR into sanitize_temp.x.
+    a_.OpEq(dxbc::Dest::R(sanitize_temp, 0b0010),
+            dxbc::Src::R(system_temp_position_, dxbc::Src::kWWWW), dxbc::Src::LF(0.0f));
+    a_.OpOr(dxbc::Dest::R(sanitize_temp, 0b0001),
+            dxbc::Src::R(sanitize_temp, dxbc::Src::kXXXX),
+            dxbc::Src::R(sanitize_temp, dxbc::Src::kYYYY));
+
+    // Optional |w| < min_abs_w check -> OR into sanitize_temp.x.
+    const double min_abs_w = REXCVAR_GET(gpu_vertex_position_min_abs_w);
+    if (min_abs_w > 0.0) {
+      a_.OpLT(dxbc::Dest::R(sanitize_temp, 0b0010),
+              dxbc::Src::R(system_temp_position_, dxbc::Src::kWWWW).Abs(),
+              dxbc::Src::LF(float(min_abs_w)));
+      a_.OpOr(dxbc::Dest::R(sanitize_temp, 0b0001),
+              dxbc::Src::R(sanitize_temp, dxbc::Src::kXXXX),
+              dxbc::Src::R(sanitize_temp, dxbc::Src::kYYYY));
+    }
+
+    // Replace poisoned vertices with (0, 0, 2, 1) (clipped away past far plane).
+    a_.OpMovC(dxbc::Dest::R(system_temp_position_),
+              dxbc::Src::R(sanitize_temp, dxbc::Src::kXXXX),
+              dxbc::Src::LF(0.0f, 0.0f, 2.0f, 1.0f), pos_src);
+    PopSystemTemp();
+  }
+
   // Write the position to the output.
   a_.OpMov(dxbc::Dest::O(out_reg_vs_position_), dxbc::Src::R(system_temp_position_));
 
@@ -1038,12 +1121,16 @@ void DxbcShaderTranslator::CompleteShaderCode() {
     a_.OpEndLoop();
 
     // Release the following system temporary values so epilogue can reuse them:
+    // - system_temp_cf_iteration_guard_ (optional).
     // - system_temp_result_.
     // - system_temp_ps_pc_p0_a0_.
     // - system_temp_aL_.
     // - system_temp_loop_count_.
     // - system_temp_grad_h_lod_.
     // - system_temp_grad_v_vfetch_address_.
+    if (system_temp_cf_iteration_guard_ != UINT32_MAX) {
+      PopSystemTemp();
+    }
     PopSystemTemp(6);
   }
 

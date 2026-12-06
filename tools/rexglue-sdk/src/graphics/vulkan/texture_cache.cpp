@@ -36,7 +36,7 @@
 REXCVAR_DEFINE_BOOL(non_seamless_cube_map, false, "GPU", "Use non-seamless cube map sampling");
 
 REXCVAR_DEFINE_BOOL(
-    native_texture_uploads, false, "GPU/Vulkan",
+    native_texture_uploads, true, "GPU/Vulkan",
     "Decode CPU-owned textures from native upload buffers instead of the memory mirror")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 

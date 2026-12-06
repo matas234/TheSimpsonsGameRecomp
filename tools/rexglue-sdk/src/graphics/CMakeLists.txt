@@ -20,7 +20,6 @@ set(REXGRAPHICS_SYSTEM_SOURCES
     graphics_system.cpp
     shader_storage.cpp
     command_processor.cpp
-    native_records.cpp
     native_gpu_calls.cpp
     native_gpu_diagnostics.cpp
     trace_writer.cpp

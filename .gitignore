@@ -12,6 +12,9 @@ extracted/
 # extracted guest shader microcode (dump_shaders debug cvar output) -- this
 # is the game's own copyrighted shader bytecode, not project source
 shader_dumps/
+# statically recompiled C++ generated from the player's own default.xex via
+# rexglue codegen (keep simpsons/generated/rexglue.cmake tracked)
+simpsons/generated/default/
 
 # Prebuilt toolchains / SDK binaries (downloaded separately, multi-GB)
 tools/clang20/

@@ -120,6 +120,16 @@ class Entry {
   // file->Destroy()
   virtual X_STATUS Open(uint32_t desired_access, File** out_file) = 0;
 
+  // Opens an existing file for atomic overwrite: writes go to a sibling temp
+  // file and atomically replace the target on close, so an abrupt crash never
+  // leaves an existing file deleted or zero-length. Devices that do not
+  // support atomic overwrite return X_STATUS_NOT_SUPPORTED.
+  virtual X_STATUS OpenAtomicOverwrite(uint32_t desired_access, File** out_file) {
+    (void)desired_access;
+    (void)out_file;
+    return X_STATUS_NOT_SUPPORTED;
+  }
+
   virtual bool can_map() const { return false; }
   virtual std::unique_ptr<memory::MappedMemory> OpenMapped(memory::MappedMemory::Mode mode,
                                                            size_t offset = 0, size_t length = 0) {

@@ -642,11 +642,16 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
     }).detach();
   }
   if (runtime_ && runtime_->kernel_state()) {
-    // Finish audio callbacks while the guest threads they may wait for still
-    // run. Keep drivers and decoder state alive until those threads stop.
+    // Finish audio and GPU guest callbacks while the guest threads they may
+    // synchronize with are still alive. Keep drivers and decoder/presenter
+    // objects alive until those threads stop.
     if (auto* audio = dynamic_cast<audio::AudioSystem*>(runtime_->audio_system())) {
       REXLOG_INFO("Shutdown: pause audio callbacks");
       audio->Pause();
+    }
+    if (auto* graphics = dynamic_cast<graphics::GraphicsSystem*>(runtime_->graphics_system())) {
+      REXLOG_INFO("Shutdown: stop GPU guest callbacks");
+      graphics->StopGuestCallbacks();
     }
     runtime_->kernel_state()->TerminateTitle();
   }

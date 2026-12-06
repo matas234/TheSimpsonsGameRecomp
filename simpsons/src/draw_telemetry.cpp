@@ -51,7 +51,9 @@
 #include <rex/perf/frame_index.h>
 #include <rex/ppc.h>
 
+#include "console_mode.h"
 #include "native_gpu_calls.h"
+#include "native_gpu_recomp_overrides.h"
 
 REXCVAR_DEFINE_BOOL(draw_telemetry, false, "GPU",
                     "Log per-frame draw-call attribution (which guest function issues "
@@ -264,21 +266,35 @@ void RecordDraw(size_t hook, uint32_t lr, uint32_t r4, uint32_t r5) {
       __imp__##function(ctx, base);                                                      \
   }
 
+#define DRAW_TELEMETRY_OVERRIDE_HOOK(index, function)                                    \
+  REX_FUNC(function) {                                                                   \
+    if (TelemetryEnabled()) {                                                            \
+      RecordDraw(index, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);                       \
+    }                                                                                    \
+    if (simpsons::ConsoleAccurateMode()) {                                               \
+      __imp__##function(ctx, base);                                                      \
+      return;                                                                            \
+    }                                                                                    \
+    if (!simpsons::native_gpu_calls::TrySimpleDraw(                                      \
+            simpsons::native_gpu_calls::FunctionAddress(kHooks[index].name), ctx, base)) \
+      simpsons::native_gpu_overrides::Run_##function(ctx, base);                         \
+  }
+
 DRAW_TELEMETRY_HOOK(0, sub_82462810)
 DRAW_TELEMETRY_HOOK(1, sub_824646E8)
 DRAW_TELEMETRY_HOOK(2, sub_824626B8)
-DRAW_TELEMETRY_HOOK(3, sub_82463E60)
+DRAW_TELEMETRY_OVERRIDE_HOOK(3, sub_82463E60)
 DRAW_TELEMETRY_HOOK(4, sub_82464590)
-DRAW_TELEMETRY_HOOK(5, sub_82455570)
+DRAW_TELEMETRY_OVERRIDE_HOOK(5, sub_82455570)
 DRAW_TELEMETRY_HOOK(6, sub_82444A48)
 DRAW_TELEMETRY_HOOK(7, sub_82444A80)
-DRAW_TELEMETRY_HOOK(8, sub_8244C450)
-DRAW_TELEMETRY_HOOK(9, sub_8244C970)
-DRAW_TELEMETRY_HOOK(10, sub_8244CF78)
-DRAW_TELEMETRY_HOOK(11, sub_8244D360)
-DRAW_TELEMETRY_HOOK(12, sub_8244D7B8)
-DRAW_TELEMETRY_HOOK(13, sub_8244DC30)
-DRAW_TELEMETRY_HOOK(14, sub_824529C0)
-DRAW_TELEMETRY_HOOK(15, sub_8246AEF0)
-DRAW_TELEMETRY_HOOK(16, sub_8246AF58)
-DRAW_TELEMETRY_HOOK(17, sub_8246C750)
+DRAW_TELEMETRY_OVERRIDE_HOOK(8, sub_8244C450)
+DRAW_TELEMETRY_OVERRIDE_HOOK(9, sub_8244C970)
+DRAW_TELEMETRY_OVERRIDE_HOOK(10, sub_8244CF78)
+DRAW_TELEMETRY_OVERRIDE_HOOK(11, sub_8244D360)
+DRAW_TELEMETRY_OVERRIDE_HOOK(12, sub_8244D7B8)
+DRAW_TELEMETRY_OVERRIDE_HOOK(13, sub_8244DC30)
+DRAW_TELEMETRY_OVERRIDE_HOOK(14, sub_824529C0)
+DRAW_TELEMETRY_OVERRIDE_HOOK(15, sub_8246AEF0)
+DRAW_TELEMETRY_OVERRIDE_HOOK(16, sub_8246AF58)
+DRAW_TELEMETRY_OVERRIDE_HOOK(17, sub_8246C750)

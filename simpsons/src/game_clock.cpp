@@ -21,6 +21,7 @@
 // physics_log also reports every 5 s how the frames the clock counted compare
 // with real time, in either mode.
 
+#include "console_mode.h"
 #include "guest_memory.h"
 
 #include <algorithm>
@@ -66,8 +67,6 @@ constexpr uint32_t kGameTimeSeconds = 0x82D572C0;
 constexpr uint32_t kFrameMs = 0x82CED74C;
 constexpr uint32_t kFrameDt = 0x82CED748;
 constexpr uint32_t kFrameCount = 0x82D572B8;
-// A frame counts at least this many vblanks (0.83 ms), so its time is never 0.
-constexpr float kMinVblanks = 0.05f;
 
 uint64_t LoadGuestU64(const uint8_t* base, uint32_t address) {
   return (uint64_t(LoadGuestU32(base, address)) << 32) | LoadGuestU32(base, address + 4);
@@ -89,7 +88,7 @@ uint32_t Truncate32(double value) {
 // Only the game's main thread runs the clock.
 uint32_t g_clock = 0;
 uint64_t g_last_guest_ticks = 0;
-double g_vblank_fraction = 0.0;
+simpsons::FractionalVblankAccumulator g_vblank_accumulator;
 
 // The clock's frames against real time, for physics_log.
 struct ClockStats {
@@ -137,8 +136,13 @@ void RecordClock(const uint8_t* base, uint32_t clock, uint64_t now, bool fractio
 }  // namespace
 
 REX_FUNC(sub_82690D60) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82690D60(ctx, base);
+    return;
+  }
   if (!FractionalVblanks()) {
     g_clock = 0;
+    g_vblank_accumulator.Reset();
     const uint32_t clock = ctx.r3.u32;
     __imp__sub_82690D60(ctx, base);
     if (REXCVAR_GET(physics_log)) {
@@ -159,16 +163,15 @@ REX_FUNC(sub_82690D60) {
           double(now - g_last_guest_ticks) / double(rex::chrono::Clock::guest_tick_frequency());
     } else {
       // The first frame, or after switching from whole vblanks.
+      g_vblank_accumulator.Reset();
       seconds = double(ticks - LoadGuestU32(base, clock + 12)) * 0.001;
     }
-    const float max_vblanks = float(std::max<uint32_t>(LoadGuestU32(base, kMaxVblanks), 1));
-    float vblanks = float(seconds * 1000.0 / double(ms_per_vblank));
-    vblanks = std::clamp(vblanks, kMinVblanks, max_vblanks);
+    const auto step = g_vblank_accumulator.Step(clock, seconds, ms_per_vblank,
+                                                LoadGuestU32(base, kMaxVblanks));
+    const float vblanks = step.vblanks;
+    const uint32_t whole = step.whole;
     StoreGuestFloat(base, kCarry, 0.0f);
     // The whole vblanks the fractions have added up to.
-    g_vblank_fraction += double(vblanks);
-    const uint32_t whole = uint32_t(g_vblank_fraction);
-    g_vblank_fraction -= double(whole);
     const uint32_t total = LoadGuestU32(base, kTotalVblanks) + whole;
     StoreGuestU32(base, kTotalVblanks, total);
     const float raw_dt = float(vblanks * ms_per_vblank) * 0.001f;

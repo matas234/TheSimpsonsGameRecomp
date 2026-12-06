@@ -1,5 +1,6 @@
 set(REXKERNEL_SOURCES
     kernel_init.cpp
+    stub_telemetry.cpp
 
     # XAM subsystem - provides __imp__Xam* symbols
     xam/xam_module.cpp

@@ -72,6 +72,10 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
     if (!child) {
       auto child_infos = rex::filesystem::ListFiles(current_entry->host_path());
       auto match = std::find_if(child_infos.begin(), child_infos.end(), [&](const auto& info) {
+        if (info.type == rex::filesystem::FileInfo::Type::kFile &&
+            rex::path_to_utf8(info.name).find(".rextmp.") != std::string::npos) {
+          return false;
+        }
         return rex::string::utf8_equal_case(rex::path_to_utf8(info.name), part);
       });
       if (match == child_infos.end()) {
@@ -96,6 +100,11 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
   auto child_infos = rex::filesystem::ListFiles(parent_entry->host_path());
   for (auto& child_info : child_infos) {
+    // Skip orphaned atomic-overwrite staging files left behind by a prior crash.
+    if (child_info.type == rex::filesystem::FileInfo::Type::kFile &&
+        rex::path_to_utf8(child_info.name).find(".rextmp.") != std::string::npos) {
+      continue;
+    }
     auto child = HostPathEntry::Create(this, parent_entry,
                                        parent_entry->host_path() / child_info.name, child_info);
     parent_entry->children_.push_back(std::unique_ptr<Entry>(child));

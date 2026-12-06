@@ -28,6 +28,7 @@
 // (see sub_82867D60). Their UI (APT) movies advance by time, but the time
 // they were given lost up to a millisecond per frame (see sub_827C0F78).
 
+#include "console_mode.h"
 #include "guest_memory.h"
 #include "game_menu.h"
 #include "game_thread.h"
@@ -48,6 +49,12 @@
 #include <rex/platform.h>
 #include <rex/platform/performance_hint.h>
 #include <rex/ppc.h>
+
+REXCVAR_DEFINE_BOOL(original_console_mode, false, "Game",
+                    "Run with pure Xbox 360 console behavior: 30 FPS (two-vblank cadence), "
+                    "original Havok physics step, unpatched image constants, and all enhancement, "
+                    "modkit, and UI hooks disabled")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(frame_rate, 60, "GPU",
                      "Frame rate while a level runs (0 = unlimited). 60 and whole fractions of it "
@@ -82,9 +89,15 @@ bool FreecamWorldFrozen();
 
 // Steps the Havok world by f1 seconds of frame time. Runs every frame while a
 // level is live and never in the front end.
+REX_EXTERN(__imp__sub_827A55C0);
 REX_EXTERN(sub_827A55C0);
 // physics_step.cpp: the step itself, through the shipped code.
 void HavokStep(PPCContext& ctx, uint8_t* base);
+
+// Sets the frame scheduler's swap-interval divisor (r4 = vblanks per frame).
+// Called from sub_82867A48 (lr = 0x82867A78) with the shipped r4 = 2 (30 FPS).
+REX_EXTERN(__imp__sub_82718D48);
+REX_EXTERN(sub_82718D48);
 
 // The XDK's swap callback (D3D's swap queue), called by the GPU interrupt the
 // command stream raises when it reaches a Swap, right before the GPU waits
@@ -165,8 +178,11 @@ constexpr int64_t kMenuAfterNs = 750'000'000;
 std::atomic<int64_t> g_last_level_step_ns{0};
 // Whether the last scheduled frame was in the front end. Main thread only.
 bool g_in_menu = true;
-// The clock's running flag (sub_826917A0).
+// The clock's running flag (sub_826917A0) and pause state.
 constexpr uint32_t kClockRunning = 0x82CED760;
+constexpr uint32_t kClockPaused = 0x82D572DC;
+constexpr uint32_t kFrontendState = 0x82D08C98;
+constexpr uint32_t kCameraManager = 0x82D08B10;
 // The game's refresh rate (float, 59.94) and its timebase scale (float,
 // milliseconds per tick).
 constexpr uint32_t kRefreshHz = 0x82CF0394;
@@ -227,6 +243,9 @@ void SetFrameRateCap(int32_t fps) {
 }
 
 bool FractionalVblanks() {
+  if (simpsons::ConsoleAccurateMode()) {
+    return false;
+  }
   return !WholeVblankRate(ActiveFrameRate());
 }
 
@@ -267,7 +286,17 @@ void WaitFrameSlack(double remaining_s) {
 
 }  // namespace
 
+REX_FUNC(sub_82718D48) {
+  ctx.r4.u64 = simpsons::ResolveSwapIntervalArg(simpsons::ConsoleAccurateMode(), uint32_t(ctx.lr),
+                                                ctx.r4.u32);
+  __imp__sub_82718D48(ctx, base);
+}
+
 REX_FUNC(sub_82453EB0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82453EB0(ctx, base);
+    return;
+  }
   if (FractionalVblanks()) {
     // Present interval 0 (bits 8-11): frames are paced by the limiter, not the
     // 60 Hz guest vblank, so the swap is released now.
@@ -279,6 +308,10 @@ REX_FUNC(sub_82453EB0) {
 }
 
 REX_FUNC(sub_826B7B70) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826B7B70(ctx, base);
+    return;
+  }
   if (!LoadGuestU32(base, kClockRunning)) {
 #if REX_PLATFORM_ANDROID
     g_frame_work_start_ns = 0;
@@ -380,11 +413,19 @@ bool LevelStepped(int64_t within_ms) {
 }
 
 REX_FUNC(sub_827A55C0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_827A55C0(ctx, base);
+    return;
+  }
   g_last_level_step_ns.store(NowNs(), std::memory_order_relaxed);
   HavokStep(ctx, base);
 }
 
 REX_FUNC(sub_82718710) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82718710(ctx, base);
+    return;
+  }
   // Only the game's main thread runs the scheduler.
   static uint32_t game_periods = 0;
   static uint32_t applied_periods = 0;
@@ -403,8 +444,13 @@ REX_FUNC(sub_82718710) {
     }
     int64_t last_step = g_last_level_step_ns.load(std::memory_order_relaxed);
     // The photo mode pauses the level, which stops the physics step too; it is
-    // still a level and keeps the gameplay frame rate.
-    g_in_menu = (!last_step || NowNs() - last_step > kMenuAfterNs) && !FreecamWorldFrozen();
+    // still a level and keeps the gameplay frame rate. Likewise, a >750 ms
+    // loading or shader hitch during an active unpaused level must not flip
+    // the scheduler into menu rate.
+    g_in_menu = simpsons::IsFramePacingInMenu(
+        NowNs(), last_step, kMenuAfterNs, FreecamWorldFrozen(), LoadGuestU32(base, kFrontendState),
+        LoadGuestU32(base, kClockPaused) == 1, LoadGuestU32(base, kCameraManager) != 0,
+        LoadGuestU32(base, kClockRunning) != 0);
     uint32_t refresh_bits = LoadGuestU32(base, kSchedulerRefreshHz);
     float refresh_hz;
     std::memcpy(&refresh_hz, &refresh_bits, sizeof(refresh_hz));
@@ -476,6 +522,10 @@ REX_FUNC(sub_82718710) {
 }
 
 REX_FUNC(sub_82718788) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82718788(ctx, base);
+    return;
+  }
   TickGameMenu(ctx, base);
   TickGameThread(ctx, base);
   __imp__sub_82718788(ctx, base);
@@ -485,11 +535,19 @@ REX_FUNC(sub_82718788) {
 }
 
 REX_FUNC(sub_826B8068) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_826B8068(ctx, base);
+    return;
+  }
   g_frame_flag = ctx.r3.u32;
   __imp__sub_826B8068(ctx, base);
 }
 
 REX_FUNC(sub_82867D60) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82867D60(ctx, base);
+    return;
+  }
   const uint64_t now = rex::chrono::Clock::QueryGuestTickCount();
   const uint64_t period =
       uint64_t(double(rex::chrono::Clock::guest_tick_frequency()) / kMenuLogicHz);
@@ -523,6 +581,10 @@ REX_FUNC(sub_82867D60) {
 }
 
 REX_FUNC(sub_827C0F78) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_827C0F78(ctx, base);
+    return;
+  }
   // The UI tick handler passes the clock's raw frame time * 1000 truncated to
   // whole milliseconds: movies lost up to 1 ms a frame (1% slow at 30 fps, 4%
   // at 60 and 120) and stood still above 1000 fps. Carry the fraction.

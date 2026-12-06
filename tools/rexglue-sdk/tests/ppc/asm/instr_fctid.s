@@ -1,0 +1,35 @@
+# fctid edge cases (including 2^63 boundary, -2^63, NaN, and 2^63 - 1024)
+
+test_fctid_2pow63:
+  # 2^63 (0x43E0000000000000) -> clamps to LLONG_MAX (0x7FFFFFFFFFFFFFFF)
+  #_ REGISTER_IN f0 0x43E0000000000000
+  fctid f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x7FFFFFFFFFFFFFFF
+
+test_fctid_neg_2pow63:
+  # -2^63 (0xC3E0000000000000) -> LLONG_MIN (0x8000000000000000)
+  #_ REGISTER_IN f0 0xC3E0000000000000
+  fctid f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x8000000000000000
+
+test_fctid_below_neg_2pow63:
+  # -2^64 (0xC3F0000000000000) -> clamps to LLONG_MIN (0x8000000000000000)
+  #_ REGISTER_IN f0 0xC3F0000000000000
+  fctid f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x8000000000000000
+
+test_fctid_largest_in_range:
+  # 2^63 - 1024 (0x43DFFFFFFFFFFFFF) -> exact 0x7FFFFFFFFFFFFC00
+  #_ REGISTER_IN f0 0x43DFFFFFFFFFFFFF
+  fctid f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x7FFFFFFFFFFFFC00
+
+test_fctid_qnan:
+  #_ REGISTER_IN f0 0x7FF8000000000000
+  fctid f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x8000000000000000

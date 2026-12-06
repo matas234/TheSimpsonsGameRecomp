@@ -1,4 +1,5 @@
 #include "native_ragdoll_body.h"
+#include "native_ragdoll_filter.h"
 #include "guest_memory.h"
 #include "game_thread.h"
 #include "guest_call_frame.h"
@@ -305,10 +306,19 @@ int main() {
             "The game's unfiltered collision case remains enabled");
 
     info = valid;
-    info.collision_filter = owned;
+    const auto ragdoll_filter =
+        make_filter(filter_a, native_ragdoll::kRagdollCollisionLayer, 123,
+                    native_ragdoll::kRagdollCollisionLayerMask);
+    info.collision_filter = ragdoll_filter;
     Require(native_ragdoll::InitializeCapsuleBodyInfo(ctx, memory, shape, config, info) &&
-                Word(config) == owned,
+                Word(config) == ragdoll_filter,
             "The body receives the actual native tagged collision token");
+    // Verify that the legacy layer-0 wildcard filter is rejected (it matched
+    // layer-26 Interactable Sensor phantoms and froze the AI partner).
+    const auto legacy_layer0 = make_filter(filter_a, 0, 123, UINT32_MAX);
+    info.collision_filter = legacy_layer0;
+    Require(!native_ragdoll::InitializeCapsuleBodyInfo(ctx, memory, shape, config, info),
+            "Legacy layer-0 wildcard filter token is rejected");
     std::memcpy(old_shape.data(), memory + shape, old_shape.size());
     std::memcpy(old_config.data(), memory + config, old_config.size());
     for (uint32_t token : {1u, 0x80001800u, 0xC0001800u, 0x40000000u, 0x40003FFFu}) {

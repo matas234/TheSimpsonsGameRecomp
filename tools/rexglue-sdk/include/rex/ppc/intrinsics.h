@@ -19,6 +19,7 @@
 
 #include <simde/x86/avx.h>
 #include <simde/x86/avx2.h>
+#include <simde/x86/fma.h>
 #include <simde/x86/sse.h>
 #include <simde/x86/sse4.1.h>
 
@@ -115,6 +116,102 @@ inline uint8_t VectorShiftTableR[] = {
 //=============================================================================
 // SIMD Helper Functions
 //=============================================================================
+
+// Vector fused multiply-add (AltiVec vmaddfp): vD = round_f32(a * b + c)
+// Uses single-rounding FMA hardware on x86-64-v3 / ARM64 and std::fmaf
+// fallback on non-FMA targets (e.g. x86-64-v2) so rounding never doubles.
+[[gnu::always_inline]] inline simde__m128 simde_mm_vmaddfp(simde__m128 a, simde__m128 b,
+                                                           simde__m128 c) {
+#if defined(SIMDE_X86_FMA_NATIVE)
+  return _mm_fmadd_ps(a, b, c);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  alignas(16) float af[4], bf[4], cf[4], rf[4];
+  simde_mm_store_ps(af, a);
+  simde_mm_store_ps(bf, b);
+  simde_mm_store_ps(cf, c);
+  vst1q_f32(rf, vfmaq_f32(vld1q_f32(cf), vld1q_f32(af), vld1q_f32(bf)));
+  return simde_mm_load_ps(rf);
+#else
+  alignas(16) float af[4], bf[4], cf[4], rf[4];
+  simde_mm_store_ps(af, a);
+  simde_mm_store_ps(bf, b);
+  simde_mm_store_ps(cf, c);
+  for (int i = 0; i < 4; ++i) {
+    rf[i] = std::fmaf(af[i], bf[i], cf[i]);
+  }
+  return simde_mm_load_ps(rf);
+#endif
+}
+
+// Vector negative fused multiply-subtract (AltiVec vnmsubfp):
+// vD = -(round_f32(a * b - c)) with single rounding and sign-bit negation.
+[[gnu::always_inline]] inline simde__m128 simde_mm_vnmsubfp(simde__m128 a, simde__m128 b,
+                                                            simde__m128 c) {
+  const simde__m128 sign_mask = simde_mm_castsi128_ps(simde_mm_set1_epi32(int(0x80000000)));
+#if defined(SIMDE_X86_FMA_NATIVE)
+  return simde_mm_xor_ps(_mm_fmsub_ps(a, b, c), sign_mask);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  alignas(16) float af[4], bf[4], cf[4], rf[4];
+  simde_mm_store_ps(af, a);
+  simde_mm_store_ps(bf, b);
+  simde_mm_store_ps(cf, c);
+  float32x4_t prod_sub = vfmaq_f32(vnegq_f32(vld1q_f32(cf)), vld1q_f32(af), vld1q_f32(bf));
+  vst1q_f32(rf, prod_sub);
+  return simde_mm_xor_ps(simde_mm_load_ps(rf), sign_mask);
+#else
+  alignas(16) float af[4], bf[4], cf[4], rf[4];
+  simde_mm_store_ps(af, a);
+  simde_mm_store_ps(bf, b);
+  simde_mm_store_ps(cf, c);
+  for (int i = 0; i < 4; ++i) {
+    rf[i] = std::fmaf(af[i], bf[i], -cf[i]);
+  }
+  return simde_mm_xor_ps(simde_mm_load_ps(rf), sign_mask);
+#endif
+}
+
+// Scalar FP helpers for PowerISA NaN sign preservation and single-precision FMA
+[[gnu::always_inline]] inline double ppc_neg_non_nan(double v) noexcept {
+  return std::isnan(v) ? v : -v;
+}
+
+[[gnu::always_inline]] inline double ppc_fmadds(double a, double c, double b) noexcept {
+  const float fa = static_cast<float>(a);
+  const float fc = static_cast<float>(c);
+  const float fb = static_cast<float>(b);
+  if (static_cast<double>(fa) == a && static_cast<double>(fc) == c &&
+      static_cast<double>(fb) == b) {
+    return static_cast<double>(std::fmaf(fa, fc, fb));
+  }
+  return static_cast<double>(static_cast<float>(std::fma(a, c, b)));
+}
+
+// Vector 2^x estimate (AltiVec vexptefp) with NaN / +/-Inf / underflow / overflow handling
+[[gnu::always_inline]] inline simde__m128 simde_mm_vexptefp(simde__m128 x) {
+  const simde__m128 nan_mask = simde_mm_cmpunord_ps(x, x);
+  const simde__m128 ovf_mask = simde_mm_cmpge_ps(x, simde_mm_set1_ps(128.0f));
+  const simde__m128 udf_mask = simde_mm_cmplt_ps(x, simde_mm_set1_ps(-126.0f));
+  const simde__m128 xc =
+      simde_mm_min_ps(simde_mm_max_ps(x, simde_mm_set1_ps(-126.0f)), simde_mm_set1_ps(127.99999f));
+  const simde__m128 n =
+      simde_mm_round_ps(xc, SIMDE_MM_FROUND_TO_NEG_INF | SIMDE_MM_FROUND_NO_EXC);
+  const simde__m128 f = simde_mm_sub_ps(xc, n);
+  // 4th-order minimax polynomial for 2^f on [0, 1) (~12-bit accuracy)
+  simde__m128 p = simde_mm_set1_ps(1.8775767e-3f);
+  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(8.9893397e-3f));
+  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(5.5826318e-2f));
+  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(2.4015361e-1f));
+  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(6.9315308e-1f));
+  p = simde_mm_add_ps(simde_mm_mul_ps(p, f), simde_mm_set1_ps(1.0f));
+  const simde__m128i exp_bits =
+      simde_mm_slli_epi32(simde_mm_add_epi32(simde_mm_cvttps_epi32(n), simde_mm_set1_epi32(127)),
+                          23);
+  simde__m128 res = simde_mm_mul_ps(p, simde_mm_castsi128_ps(exp_bits));
+  res = simde_mm_blendv_ps(res, simde_mm_setzero_ps(), udf_mask);
+  res = simde_mm_blendv_ps(res, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7F800000)), ovf_mask);
+  res = simde_mm_blendv_ps(res, simde_mm_castsi128_ps(simde_mm_set1_epi32(0x7FC00000)), nan_mask);
+  return res;
+}
 
 // Unsigned 32-bit saturating add
 inline simde__m128i simde_mm_adds_epu32(simde__m128i a, simde__m128i b) {
@@ -232,7 +329,8 @@ inline simde__m128i simde_mm_vsr(simde__m128i a, simde__m128i b) {
 
 // Vector Shift Left - shift entire 128-bit vector left by bits in low 3 bits of b
 inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
-  int shift = simde_mm_extract_epi8(b, 15) & 0x7;  // Get low 3 bits from byte 15 (BE: byte 0)
+  // PowerISA vsl uses bits 125..127 (BE byte 15 -> host LE byte 0), matching vsr/vslo/vsro.
+  int shift = simde_mm_extract_epi8(b, 0) & 0x7;
   if (shift == 0)
     return a;
 
@@ -245,8 +343,8 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
   return simde_mm_or_si128(low_shifted, high_carry);
 #elif defined(__aarch64__) || defined(_M_ARM64)
   // ARM64 NEON implementation using vld1/vst1 for conversion
-  uint64_t vals[2];
-  uint64_t res[2] = {0, 0};
+  alignas(16) uint64_t vals[2];
+  alignas(16) uint64_t res[2] = {0, 0};
 
   // Store simde__m128i to memory
   simde_mm_store_si128((simde__m128i*)vals, a);
@@ -254,12 +352,12 @@ inline simde__m128i simde_mm_vsl(simde__m128i a, simde__m128i b) {
   // Load as NEON vector
   uint64x2_t va = vld1q_u64(vals);
 
-  // vshlq_u64 accepts variable shift per lane
+  // vshlq_u64 accepts variable shift per lane (positive = left, negative = right)
   int64x2_t shift_vector = vdupq_n_s64(shift);
   uint64x2_t low_shifted = vshlq_u64(va, shift_vector);
 
-  // For the carry, we need right shift
-  int64x2_t rshift_vector = vdupq_n_s64(64 - shift);
+  // For the carry from low qword into high qword, shift right by (64 - shift)
+  int64x2_t rshift_vector = vdupq_n_s64(-(64 - shift));
   uint64x2_t high_carry = vshlq_u64(va, rshift_vector);
 
   // Combine results

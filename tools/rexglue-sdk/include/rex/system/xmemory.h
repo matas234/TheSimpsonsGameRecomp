@@ -225,11 +225,28 @@ class BaseHeap {
 
   void Reset();
 
+  // Computes the host-page-aligned byte range and merged permissive host
+  // PageAccess for a guest page range when host_page_size > page_size_.
+  // Exposed statically for unit testing 16 KiB / 64 KiB host page emulation.
+  struct HostPageSpan {
+    uint64_t host_offset_start = 0;
+    uint64_t host_offset_end = 0;
+    uint32_t first_guest_page = 0;
+    uint32_t last_guest_page = 0;
+  };
+  static HostPageSpan ComputeHostPageSpan(uint32_t start_page_number, uint32_t page_count,
+                                          uint32_t guest_page_shift, uint32_t host_address_offset,
+                                          uint32_t total_guest_pages, size_t host_page_size);
+  static rex::memory::PageAccess MergeGuestProtects(uint32_t combined_guest_protect);
+
  protected:
   BaseHeap();
 
   void Initialize(memory::Memory* memory, uint8_t* membase, HeapType heap_type, uint32_t heap_base,
                   uint32_t heap_size, uint32_t page_size, uint32_t host_address_offset = 0);
+  uint32_t ComputeMergedProtectForHostSpan(uint32_t start_page_number, uint32_t page_count,
+                                           uint32_t override_protect,
+                                           const HostPageSpan& span) const;
 
   memory::Memory* memory_;
   uint8_t* membase_;
@@ -240,6 +257,7 @@ class BaseHeap {
   uint32_t page_size_shift_ = 0;
   uint32_t host_address_offset_;
   uint32_t unreserved_page_count_ = 0;
+  friend class Memory;
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
@@ -505,6 +523,39 @@ class Memory {
 
   // Dumps a map of all allocated memory to the log.
   void DumpMap();
+
+  // RAII guard holding every guest heap mutex (acquired via std::lock for
+  // deadlock avoidance). Used by KernelState::TerminateTitle() before
+  // suspending guest threads so no killed thread can abandon a heap lock.
+  class HeapLockGuard {
+   public:
+    explicit HeapLockGuard(Memory& mem) : mem_(&mem) {
+      std::lock(mem.heaps_.v00000000.heap_mutex_, mem.heaps_.v40000000.heap_mutex_,
+                mem.heaps_.v80000000.heap_mutex_, mem.heaps_.v90000000.heap_mutex_,
+                mem.heaps_.vA0000000.heap_mutex_, mem.heaps_.vC0000000.heap_mutex_,
+                mem.heaps_.vE0000000.heap_mutex_, mem.heaps_.physical.heap_mutex_);
+    }
+    ~HeapLockGuard() {
+      if (mem_) {
+        mem_->heaps_.physical.heap_mutex_.unlock();
+        mem_->heaps_.vE0000000.heap_mutex_.unlock();
+        mem_->heaps_.vC0000000.heap_mutex_.unlock();
+        mem_->heaps_.vA0000000.heap_mutex_.unlock();
+        mem_->heaps_.v90000000.heap_mutex_.unlock();
+        mem_->heaps_.v80000000.heap_mutex_.unlock();
+        mem_->heaps_.v40000000.heap_mutex_.unlock();
+        mem_->heaps_.v00000000.heap_mutex_.unlock();
+      }
+    }
+    HeapLockGuard(const HeapLockGuard&) = delete;
+    HeapLockGuard& operator=(const HeapLockGuard&) = delete;
+    HeapLockGuard(HeapLockGuard&& other) noexcept : mem_(other.mem_) { other.mem_ = nullptr; }
+    HeapLockGuard& operator=(HeapLockGuard&&) = delete;
+
+   private:
+    Memory* mem_ = nullptr;
+  };
+  HeapLockGuard LockAllHeaps() { return HeapLockGuard(*this); }
 
   bool Save(stream::ByteStream* stream);
   bool Restore(stream::ByteStream* stream);

@@ -37,6 +37,13 @@ TEST_CASE("{{ test.name }}", "[ppc][{{ test.category }}][{{ test.stem }}]") {
     uint8_t* memory = mem.virtual_membase();
     PPCContext ctx{};
     ctx.fpscr.loadFromHost();
+    struct FpscrGuard {
+        PPCFPSCRRegister& fpscr;
+        ~FpscrGuard() {
+            fpscr.disableFlushModeUnconditional();
+            fpscr.storeFromGuest(0);
+        }
+    } fpscr_guard_{ctx.fpscr};
 
 ## for reg in test.inputs.registers
 ## if reg.type == "cr"
@@ -48,6 +55,16 @@ TEST_CASE("{{ test.name }}", "[ppc][{{ test.category }}][{{ test.stem }}]") {
     ctx.cr5.set_raw(({{ reg.value }} >> 8) & 0xF);
     ctx.cr6.set_raw(({{ reg.value }} >> 4) & 0xF);
     ctx.cr7.set_raw({{ reg.value }} & 0xF);
+## else if reg.type == "cr_field"
+    ctx.{{ reg.reg }}.set_raw(({{ reg.value }}) & 0xF);
+## else if reg.type == "xer"
+    ctx.xer.so = (({{ reg.value }}) & 0x80000000u) != 0;
+    ctx.xer.ov = (({{ reg.value }}) & 0x40000000u) != 0;
+    ctx.xer.ca = (({{ reg.value }}) & 0x20000000u) != 0;
+## else if reg.type == "fpscr"
+    ctx.fpscr.storeFromGuest({{ reg.value }});
+## else if reg.type == "lr"
+    ctx.lr = {{ reg.value }};
 ## else if reg.type == "vector"
     ctx.{{ reg.reg }}.u32[3] = 0x{{ reg.values.0 }};
     ctx.{{ reg.reg }}.u32[2] = 0x{{ reg.values.1 }};
@@ -73,6 +90,17 @@ TEST_CASE("{{ test.name }}", "[ppc][{{ test.category }}][{{ test.stem }}]") {
         uint32_t cr_actual = (ctx.cr0.raw() << 28) | (ctx.cr1.raw() << 24) | (ctx.cr2.raw() << 20) | (ctx.cr3.raw() << 16) | (ctx.cr4.raw() << 12) | (ctx.cr5.raw() << 8) | (ctx.cr6.raw() << 4) | ctx.cr7.raw();
         REQUIRE(cr_actual == {{ reg.value }});
     }
+## else if reg.type == "cr_field"
+    REQUIRE(ctx.{{ reg.reg }}.raw() == (({{ reg.value }}) & 0xF));
+## else if reg.type == "xer"
+    {
+        uint32_t xer_actual = (uint32_t(ctx.xer.so) << 31) | (uint32_t(ctx.xer.ov) << 30) | (uint32_t(ctx.xer.ca) << 29);
+        REQUIRE(xer_actual == ({{ reg.value }}));
+    }
+## else if reg.type == "fpscr"
+    REQUIRE(ctx.fpscr.loadFromHost() == (({{ reg.value }}) & 0x3u));
+## else if reg.type == "lr"
+    REQUIRE(ctx.lr == {{ reg.value }});
 ## else if reg.type == "vector"
     REQUIRE(ctx.{{ reg.reg }}.u32[3] == 0x{{ reg.values.0 }});
     REQUIRE(ctx.{{ reg.reg }}.u32[2] == 0x{{ reg.values.1 }});

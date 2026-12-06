@@ -110,11 +110,11 @@ REXCVAR_DEFINE_BOOL(vulkan_parallel_command_recording, true, "GPU/Vulkan",
                     "Record each submission's Vulkan command buffer on a separate thread while the "
                     "command processor issues its commands, instead of all at its end");
 
-REXCVAR_DEFINE_BOOL(native_index_buffers, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(native_index_buffers, true, "GPU/Vulkan",
                     "Snapshot CPU index streams into native Vulkan buffers for each draw")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-REXCVAR_DEFINE_BOOL(native_vertex_buffers, false, "GPU/Vulkan",
+REXCVAR_DEFINE_BOOL(native_vertex_buffers, true, "GPU/Vulkan",
                     "Snapshot proven vertex ranges into compact native Vulkan buffers")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
@@ -6726,6 +6726,13 @@ void VulkanCommandProcessor::EvictOldReadbackBuffers(
 }
 
 bool VulkanCommandProcessor::InitializeOcclusionQueryResources() {
+  if (active_viz_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+    if (BeginSubmission(true)) {
+      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, active_viz_query_.host_index);
+      EndSubmission(false);
+    }
+  }
+  active_viz_query_ = {};
   active_occlusion_query_ = {};
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
@@ -6819,6 +6826,13 @@ void VulkanCommandProcessor::DisableHostOcclusionQueries() {
       EndSubmission(false);
     }
   }
+  if (active_viz_query_.valid && occlusion_query_pool_ != VK_NULL_HANDLE) {
+    if (BeginSubmission(true)) {
+      deferred_command_buffer_.CmdVkEndQuery(occlusion_query_pool_, active_viz_query_.host_index);
+      EndSubmission(false);
+    }
+  }
+  active_viz_query_ = {};
   active_occlusion_query_ = {};
   occlusion_query_cursor_ = 0;
   occlusion_query_resources_available_ = false;
@@ -6918,6 +6932,77 @@ uint64_t VulkanCommandProcessor::NormalizeOcclusionSamples(uint64_t samples) con
     return samples;
   }
   return (samples + (scale >> 1)) / scale;
+}
+
+bool VulkanCommandProcessor::SupportsVisibilityQueryDraw() const {
+  return REXCVAR_GET(occlusion_query_enable) && occlusion_query_resources_available_ &&
+         occlusion_query_pool_ != VK_NULL_HANDLE && active_viz_query_.valid;
+}
+
+bool VulkanCommandProcessor::BeginVisibilityQuery(uint32_t id) {
+  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+      occlusion_query_pool_ == VK_NULL_HANDLE || occlusion_query_readback_mapping_ == nullptr ||
+      active_occlusion_query_.valid || active_viz_query_.valid) {
+    return false;
+  }
+  uint32_t host_index = 0;
+  if (!AcquireOcclusionQueryIndex(host_index) || !BeginSubmission(true)) {
+    return false;
+  }
+  EndRenderPass();
+  DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+  command_buffer.CmdVkResetQueryPool(occlusion_query_pool_, host_index, 1);
+  command_buffer.CmdVkBeginQuery(occlusion_query_pool_, host_index, 0);
+  active_viz_query_.valid = true;
+  active_viz_query_.viz_id = id & 0x3Fu;
+  active_viz_query_.host_index = host_index;
+  return true;
+}
+
+std::optional<bool> VulkanCommandProcessor::EndVisibilityQuery(uint32_t id) {
+  if (!REXCVAR_GET(occlusion_query_enable) || !occlusion_query_resources_available_ ||
+      !active_viz_query_.valid || active_viz_query_.viz_id != (id & 0x3Fu) ||
+      occlusion_query_pool_ == VK_NULL_HANDLE || occlusion_query_readback_mapping_ == nullptr) {
+    return std::nullopt;
+  }
+  const uint32_t host_index = active_viz_query_.host_index;
+  active_viz_query_ = {};
+  if (!BeginSubmission(true)) {
+    return std::nullopt;
+  }
+  EndRenderPass();
+  DeferredCommandBuffer& command_buffer = deferred_command_buffer();
+  command_buffer.CmdVkEndQuery(occlusion_query_pool_, host_index);
+  command_buffer.CmdVkCopyQueryPoolResults(occlusion_query_pool_, host_index, 1,
+                                           occlusion_query_readback_buffer_,
+                                           sizeof(uint64_t) * host_index, sizeof(uint64_t),
+                                           VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+  if (!EndSubmission(false) || !AwaitAllQueueOperationsCompletion()) {
+    return std::nullopt;
+  }
+  const ui::vulkan::VulkanDevice* vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  if (!(vulkan_device->memory_types().host_coherent &
+        (uint32_t(1) << occlusion_query_readback_memory_type_))) {
+    VkMappedMemoryRange memory_range = {};
+    memory_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    memory_range.memory = occlusion_query_readback_memory_;
+    memory_range.offset = 0;
+    memory_range.size =
+        std::min(rex::round_up(VkDeviceSize(sizeof(uint64_t) * kMaxOcclusionQueries),
+                               vulkan_device->properties().nonCoherentAtomSize),
+                 occlusion_query_readback_memory_size_);
+    dfn.vkInvalidateMappedMemoryRanges(vulkan_device->device(), 1, &memory_range);
+  }
+  const uint64_t* results = reinterpret_cast<const uint64_t*>(occlusion_query_readback_mapping_);
+  return results[host_index] > 0;
+}
+
+void VulkanCommandProcessor::WaitForBackendIdle() {
+  if (submission_open_ && CanEndSubmissionImmediately()) {
+    EndSubmission(false);
+  }
+  AwaitAllQueueOperationsCompletion();
 }
 
 void VulkanCommandProcessor::WriteGuestOcclusionResult(uint32_t sample_count_address,

@@ -16,6 +16,7 @@
 // save.
 
 #include "saves.h"
+#include "console_mode.h"
 
 #include "game_canvas.h"
 #include "game_thread.h"
@@ -71,7 +72,7 @@ namespace fs = std::filesystem;
 using simpsons::LoadGuestU32;
 using Clock = std::chrono::steady_clock;
 
-constexpr uint32_t kFrontendState = 0x82D08C98;  // 9 while a level runs
+constexpr uint32_t kFrontendState = 0x82D08C98;  // 7 or 9 while a level runs
 // The game flow manager; its current episode at +96 has its name at +244.
 constexpr uint32_t kGameFlowManager = 0x82D08BA8;
 constexpr int kThumbnailWidth = 480;
@@ -1258,7 +1259,7 @@ void Tick(PPCContext& ctx, uint8_t* base) {
     std::lock_guard lock(g_mutex);
     if (g_auto_put && (g_read_state == ReadState::kFailed || g_read_state == ReadState::kOlder ||
                        (g_read_state == ReadState::kReady &&
-                        LoadGuestU32(base, kFrontendState) == 9))) {
+                        simpsons::IsLevelRunningFrontendState(LoadGuestU32(base, kFrontendState))))) {
       failed = g_read_state == ReadState::kFailed || g_read_state == ReadState::kOlder;
       g_auto_put = false;
       done = std::move(g_auto_put_done);

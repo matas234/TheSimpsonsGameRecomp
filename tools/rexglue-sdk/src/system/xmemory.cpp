@@ -1052,13 +1052,19 @@ bool BaseHeap::Save(stream::ByteStream* stream) {
     // TODO(DrChat): write compressed with snappy.
     if (page.state & memory::kMemoryAllocationCommit) {
       void* addr = TranslateRelative(i << page_size_shift_);
+      const size_t host_page = rex::memory::page_size();
+      const uintptr_t aligned_start = reinterpret_cast<uintptr_t>(addr) & ~(host_page - 1);
+      const uintptr_t aligned_end =
+          (reinterpret_cast<uintptr_t>(addr) + page_size_ + host_page - 1) & ~(host_page - 1);
+      void* protect_addr = reinterpret_cast<void*>(aligned_start);
+      const size_t protect_len = aligned_end - aligned_start;
 
       memory::PageAccess old_access;
-      memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, &old_access);
+      memory::Protect(protect_addr, protect_len, memory::PageAccess::kReadWrite, &old_access);
 
       stream->Write(addr, page_size_);
 
-      memory::Protect(addr, page_size_, old_access, nullptr);
+      memory::Protect(protect_addr, protect_len, old_access, nullptr);
     }
   }
 
@@ -1087,8 +1093,18 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
     // Commit the memory if it isn't already. We do not need to reserve any
     // memory, as the mapping has already taken care of that.
     if (page.state & memory::kMemoryAllocationCommit) {
-      rex::memory::AllocFixed(TranslateRelative(i << page_size_shift_), page_size_,
-                              memory::AllocationType::kCommit, memory::PageAccess::kReadWrite);
+      const size_t host_page = rex::memory::page_size();
+      if (host_page <= page_size_) {
+        rex::memory::AllocFixed(TranslateRelative(i << page_size_shift_), page_size_,
+                                memory::AllocationType::kCommit, memory::PageAccess::kReadWrite);
+      } else {
+        auto span = ComputeHostPageSpan(uint32_t(i), 1, page_size_shift_, host_address_offset_,
+                                        uint32_t(page_table_.size()), host_page);
+        rex::memory::AllocFixed(
+            membase_ + heap_base_ + span.host_offset_start,
+            size_t(span.host_offset_end - span.host_offset_start),
+            memory::AllocationType::kCommit, memory::PageAccess::kReadWrite);
+      }
     }
 
     // Now read into memory. We'll set R/W protection first, then set the
@@ -1096,11 +1112,22 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
     // TODO(DrChat): read compressed with snappy.
     if (page.state & memory::kMemoryAllocationCommit) {
       void* addr = TranslateRelative(i << page_size_shift_);
-      rex::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, nullptr);
-
-      stream->Read(addr, page_size_);
-
-      rex::memory::Protect(addr, page_size_, page_access, nullptr);
+      const size_t host_page = rex::memory::page_size();
+      if (host_page <= page_size_) {
+        rex::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, nullptr);
+        stream->Read(addr, page_size_);
+        rex::memory::Protect(addr, page_size_, page_access, nullptr);
+      } else {
+        auto span = ComputeHostPageSpan(uint32_t(i), 1, page_size_shift_, host_address_offset_,
+                                        uint32_t(page_table_.size()), host_page);
+        void* host_ptr = membase_ + heap_base_ + span.host_offset_start;
+        const size_t host_len = size_t(span.host_offset_end - span.host_offset_start);
+        rex::memory::Protect(host_ptr, host_len, memory::PageAccess::kReadWrite, nullptr);
+        stream->Read(addr, page_size_);
+        uint32_t merged =
+            ComputeMergedProtectForHostSpan(uint32_t(i), 1, page.current_protect, span);
+        rex::memory::Protect(host_ptr, host_len, MergeGuestProtects(merged), nullptr);
+      }
     }
   }
 
@@ -1112,6 +1139,67 @@ void BaseHeap::Reset() {
   std::memset(page_table_.data(), 0, sizeof(PageEntry) * page_table_.size());
   // TODO(Triang3l): Remove access callbacks from pages if this is a physical
   // memory heap.
+}
+
+BaseHeap::HostPageSpan BaseHeap::ComputeHostPageSpan(uint32_t start_page_number,
+                                                     uint32_t page_count,
+                                                     uint32_t guest_page_shift,
+                                                     uint32_t host_address_offset,
+                                                     uint32_t total_guest_pages,
+                                                     size_t host_page_size) {
+  HostPageSpan span{};
+  const uint64_t mask = ~uint64_t(host_page_size - 1);
+  const uint64_t byte_start =
+      (uint64_t(start_page_number) << guest_page_shift) + host_address_offset;
+  const uint64_t byte_end =
+      (uint64_t(start_page_number + page_count) << guest_page_shift) + host_address_offset;
+  span.host_offset_start = byte_start & mask;
+  span.host_offset_end = (byte_end + host_page_size - 1) & mask;
+
+  const uint64_t rel_first =
+      span.host_offset_start > host_address_offset ? (span.host_offset_start - host_address_offset) : 0;
+  const uint64_t rel_end =
+      span.host_offset_end > host_address_offset ? (span.host_offset_end - host_address_offset) : 0;
+  span.first_guest_page = uint32_t(rel_first >> guest_page_shift);
+  uint64_t last_exclusive = (rel_end + (uint64_t(1) << guest_page_shift) - 1) >> guest_page_shift;
+  if (last_exclusive == 0) {
+    span.last_guest_page = 0;
+  } else {
+    span.last_guest_page =
+        uint32_t(std::min<uint64_t>(last_exclusive - 1, total_guest_pages - 1));
+  }
+  return span;
+}
+
+rex::memory::PageAccess BaseHeap::MergeGuestProtects(uint32_t combined_guest_protect) {
+  const bool can_write = (combined_guest_protect &
+                          (memory::kMemoryProtectWrite | memory::kMemoryProtectWriteCombine)) != 0;
+  const bool can_read = (combined_guest_protect & memory::kMemoryProtectRead) != 0;
+  if (can_write) {
+    return rex::memory::PageAccess::kReadWrite;
+  }
+  if (can_read) {
+    return rex::memory::PageAccess::kReadOnly;
+  }
+  return rex::memory::PageAccess::kNoAccess;
+}
+
+uint32_t BaseHeap::ComputeMergedProtectForHostSpan(uint32_t start_page_number,
+                                                   uint32_t page_count,
+                                                   uint32_t override_protect,
+                                                   const HostPageSpan& span) const {
+  const uint32_t override_end = start_page_number + page_count;
+  uint32_t merged = override_protect;
+  for (uint32_t p = span.first_guest_page; p <= span.last_guest_page; ++p) {
+    if (p >= start_page_number && p < override_end) {
+      continue;
+    }
+    const auto& entry = page_table_[p];
+    if (entry.state & memory::kMemoryAllocationCommit) {
+      merged |= entry.current_protect;
+    }
+  }
+  return merged;
 }
 
 bool BaseHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_type, uint32_t protect,
@@ -1211,9 +1299,24 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    const size_t host_page = rex::memory::page_size();
+    void* result = nullptr;
+    if (host_page <= page_size_) {
+      result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+                                       page_count << page_size_shift_, alloc_type,
+                                       ToPageAccess(protect));
+    } else {
+      auto span = ComputeHostPageSpan(start_page_number, page_count, page_size_shift_,
+                                      host_address_offset_, uint32_t(page_table_.size()),
+                                      host_page);
+      uint32_t merged =
+          ComputeMergedProtectForHostSpan(start_page_number, page_count, protect, span);
+      void* host_ok = rex::memory::AllocFixed(
+          membase_ + heap_base_ + span.host_offset_start,
+          size_t(span.host_offset_end - span.host_offset_start), alloc_type,
+          MergeGuestProtects(merged));
+      result = host_ok ? TranslateRelative(start_page_number << page_size_shift_) : nullptr;
+    }
     if (!result) {
       REXSYS_ERROR("BaseHeap::AllocFixed failed to alloc range from host");
       return false;
@@ -1365,9 +1468,24 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    const size_t host_page = rex::memory::page_size();
+    void* result = nullptr;
+    if (host_page <= page_size_) {
+      result = rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
+                                       page_count << page_size_shift_, alloc_type,
+                                       ToPageAccess(protect));
+    } else {
+      auto span = ComputeHostPageSpan(start_page_number, page_count, page_size_shift_,
+                                      host_address_offset_, uint32_t(page_table_.size()),
+                                      host_page);
+      uint32_t merged =
+          ComputeMergedProtectForHostSpan(start_page_number, page_count, protect, span);
+      void* host_ok = rex::memory::AllocFixed(
+          membase_ + heap_base_ + span.host_offset_start,
+          size_t(span.host_offset_end - span.host_offset_start), alloc_type,
+          MergeGuestProtects(merged));
+      result = host_ok ? TranslateRelative(start_page_number << page_size_shift_) : nullptr;
+    }
     if (!result) {
       REXSYS_ERROR("BaseHeap::Alloc failed to alloc range from host");
       return false;
@@ -1531,11 +1649,16 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
   }
 
   // Attempt host change (hopefully won't fail).
-  // We can only do this if our size matches system page granularity.
+  // When host page size exceeds guest page size (e.g., 16 KiB Android 15+ /
+  // Apple Silicon), align the host Protect call to host_page_size and apply
+  // the union of all committed sibling guest sub-page protections so we never
+  // revoke access from neighboring 4 KiB guest allocations.
   uint32_t page_count = end_page_number - start_page_number + 1;
-  if (page_size_ == rex::memory::page_size() ||
-      (((page_count << page_size_shift_) % rex::memory::page_size() == 0) &&
-       ((start_page_number << page_size_shift_) % rex::memory::page_size() == 0))) {
+  const size_t host_page = rex::memory::page_size();
+  if (page_size_ == host_page ||
+      (((page_count << page_size_shift_) % host_page == 0) &&
+       ((start_page_number << page_size_shift_) % host_page == 0) &&
+       (host_address_offset_ % host_page == 0))) {
     memory::PageAccess old_protect_access;
     if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
                               page_count << page_size_shift_, ToPageAccess(protect),
@@ -1547,8 +1670,23 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
     if (old_protect) {
       *old_protect = FromPageAccess(old_protect_access);
     }
+  } else if (host_page > page_size_) {
+    if (old_protect) {
+      *old_protect = page_table_[start_page_number].current_protect;
+    }
+    auto span = ComputeHostPageSpan(start_page_number, page_count, page_size_shift_,
+                                    host_address_offset_, uint32_t(page_table_.size()),
+                                    host_page);
+    uint32_t merged =
+        ComputeMergedProtectForHostSpan(start_page_number, page_count, protect, span);
+    if (!rex::memory::Protect(membase_ + heap_base_ + span.host_offset_start,
+                              size_t(span.host_offset_end - span.host_offset_start),
+                              MergeGuestProtects(merged), nullptr)) {
+      REXSYS_ERROR("BaseHeap::Protect failed due to host-aligned Protect failure");
+      return false;
+    }
   } else {
-    REXSYS_WARN("BaseHeap::Protect: ignoring request as not 4k page aligned");
+    REXSYS_WARN("BaseHeap::Protect: ignoring request as not page aligned");
     return false;
   }
 

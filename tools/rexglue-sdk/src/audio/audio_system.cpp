@@ -93,18 +93,35 @@ uint64_t AudioThreadCpuNs() {
   return uint64_t(now.tv_sec) * 1000000000u + uint64_t(now.tv_nsec);
 }
 
+struct sigaction g_prev_sigxcpu_action{};
+
 // The soft realtime CPU limit (RLIMIT_RTTIME) was reached: a realtime thread
 // ran for its whole budget without blocking, for instance spinning on a lock
 // that a thread it keeps off the CPU holds. The default action ends the game,
 // and at the hard limit RTKit's SIGKILL would. The signal goes to the thread
-// that overran: put it back on normal scheduling, which no longer counts the
-// limit, and let the game carry on.
-void OnRealtimeLimit(int) {
-  sched_param param{};
-  syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &param);
-  static const char kMessage[] =
-      "[audio] a realtime thread overran its CPU budget; it now runs at normal priority\n";
-  (void)!write(2, kMessage, sizeof(kMessage) - 1);
+// that overran: if this thread was actually on a realtime scheduling policy,
+// put it back on normal scheduling; otherwise chain to any previous SIGXCPU
+// handler (e.g. RLIMIT_CPU diagnostics) so we never swallow process CPU limits.
+void OnRealtimeLimit(int sig) {
+  const int policy = syscall(SYS_sched_getscheduler, 0);
+  if (policy == SCHED_FIFO || policy == SCHED_RR) {
+    sched_param param{};
+    syscall(SYS_sched_setscheduler, 0, SCHED_OTHER, &param);
+    static const char kMessage[] =
+        "[audio] a realtime thread overran its CPU budget; it now runs at normal priority\n";
+    (void)!write(2, kMessage, sizeof(kMessage) - 1);
+    return;
+  }
+  if (g_prev_sigxcpu_action.sa_handler != SIG_DFL && g_prev_sigxcpu_action.sa_handler != SIG_IGN &&
+      g_prev_sigxcpu_action.sa_handler != OnRealtimeLimit) {
+    g_prev_sigxcpu_action.sa_handler(sig);
+    return;
+  }
+  struct sigaction dfl{};
+  dfl.sa_handler = SIG_DFL;
+  sigemptyset(&dfl.sa_mask);
+  sigaction(sig, &dfl, nullptr);
+  raise(sig);
 }
 
 void StartAudioRealtimeBudget() {
@@ -114,7 +131,7 @@ void StartAudioRealtimeBudget() {
     action.sa_handler = OnRealtimeLimit;
     sigemptyset(&action.sa_mask);
     action.sa_flags = SA_RESTART;
-    sigaction(SIGXCPU, &action, nullptr);
+    sigaction(SIGXCPU, &action, &g_prev_sigxcpu_action);
   });
   // RTKit usually grants 100 ms before SIGXCPU and 200 ms before SIGKILL.
   // Keep its limits and scheduling priority; sleep at safe work boundaries
@@ -431,7 +448,9 @@ void AudioSystem::WorkerThreadMain() {
 
     if (!pumped) {
       SCOPE_profile_cpu_i("apu", "Sleep");
-      rex::thread::Sleep(std::chrono::milliseconds(500));
+      // Wait on shutdown_event_ rather than an uninterruptible Sleep so idle
+      // pause/shutdown wakes immediately.
+      rex::thread::Wait(shutdown_event_.get(), false, std::chrono::milliseconds(500));
     }
   }
   worker_running_ = false;
@@ -458,6 +477,7 @@ void AudioSystem::Shutdown() {
   }
 
   worker_running_ = false;
+  paused_ = false;
   shutdown_event_->Set();
   // A paused mixer may already be waiting here instead of on shutdown_event_.
   resume_event_->Set();

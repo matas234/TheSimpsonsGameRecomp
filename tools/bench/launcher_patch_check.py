@@ -405,6 +405,7 @@ class LauncherPatches(unittest.TestCase):
                           OSError(8, "Exec format error", "simpsons")):
                 with self.subTest(error=error), ExitStack() as stack:
                     for name, value in {"game_running_pids": [], "retire_instant_popin_patch": None,
+                                        "verify_xex_file": (True, ""),
                                         "installed_build_variant": None, "repair_saves": [],
                                         "auto_backup_saves": None, "write_settings": {},
                                         "diagnostics_enabled": True}.items():

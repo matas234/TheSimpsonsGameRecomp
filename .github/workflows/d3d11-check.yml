@@ -36,7 +36,6 @@ on:
       - 'tools/rexglue-sdk/src/graphics/pipeline/render_target/cache.cpp'
       - 'tools/rexglue-sdk/include/rex/chrono/clock_ratio.h'
       - 'tools/rexglue-sdk/include/rex/graphics/util/bytes_equal.h'
-      - 'simpsons/generated/default/simpsons_init.h'
       - 'simpsons/src/guest_jump.h'
       - 'tools/bench/d3d11_check.cpp'
       - 'tools/bench/d3d11_shader_check.cpp'

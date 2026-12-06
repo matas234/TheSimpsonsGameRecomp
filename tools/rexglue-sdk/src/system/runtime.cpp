@@ -19,6 +19,12 @@
 #include <rex/ppc/context.h>          // PPCFuncMapping
 #include <rex/platform/exceptions.h>  // SEH exception support
 #include <rex/kernel/crt/heap.h>
+#include <rex/kernel/stub_telemetry.h>
+#include <algorithm>
+#include <cctype>
+
+#include <fmt/format.h>
+
 #include <rex/runtime.h>
 #include <rex/system/export_resolver.h>
 #include <rex/system/kernel_state.h>
@@ -221,6 +227,9 @@ X_STATUS Runtime::Setup(const rex::PPCImageInfo& image_info, RuntimeConfig confi
     }
   }
 
+  image_info_ = image_info;
+  has_image_info_ = true;
+
   REXSYS_DEBUG("Runtime setup complete (code: {:08X}-{:08X}, image: {:08X}-{:08X})",
                image_info.code_base, image_info.code_base + image_info.code_size,
                image_info.image_base, image_info.image_base + image_info.image_size);
@@ -252,6 +261,7 @@ void Runtime::Shutdown() {
     input_system_.reset();
   }
   REXSYS_INFO("Shutdown: kernel and memory");
+  rex::kernel::WriteStubHitReportIfConfigured();
   kernel_state_.reset();
   function_dispatcher_.reset();
   export_resolver_.reset();
@@ -260,6 +270,8 @@ void Runtime::Shutdown() {
 
   rex::perf::Profiler::Shutdown();
   setup_complete_ = false;
+  has_image_info_ = false;
+  image_info_ = {};
 }
 
 uint8_t* Runtime::virtual_membase() const {
@@ -332,6 +344,65 @@ bool Runtime::SetupVfs() {
   return true;
 }
 
+namespace {
+
+std::string ToLowerHex(std::string_view value) {
+  std::string out;
+  out.reserve(value.size());
+  for (unsigned char c : value) {
+    out.push_back(static_cast<char>(std::tolower(c)));
+  }
+  return out;
+}
+
+}  // namespace
+
+X_STATUS Runtime::VerifyXexIdentity(const PPCImageInfo& expected, const XexValidationInfo& actual,
+                                    std::string* error_out) {
+  auto fail = [&](std::string msg) -> X_STATUS {
+    if (error_out) {
+      *error_out = std::move(msg);
+    }
+    return X_STATUS_INVALID_IMAGE_FORMAT;
+  };
+
+  if (expected.expected_title_id != 0 && actual.title_id != expected.expected_title_id) {
+    return fail(fmt::format(
+        "XEX Title ID mismatch: got 0x{:08X}, expected 0x{:08X} (wrong game or corrupt XEX)",
+        actual.title_id, expected.expected_title_id));
+  }
+
+  if (expected.image_base != 0 && actual.image_base != expected.image_base) {
+    return fail(fmt::format(
+        "XEX image_base mismatch: got 0x{:08X}, expected 0x{:08X} (unsupported build/region)",
+        actual.image_base, expected.image_base));
+  }
+
+  if (expected.image_size != 0 && actual.image_size != expected.image_size) {
+    return fail(fmt::format(
+        "XEX image_size mismatch: got 0x{:08X}, expected 0x{:08X} (unsupported build/region)",
+        actual.image_size, expected.image_size));
+  }
+
+  if (expected.expected_entry_point != 0 && actual.entry_point != expected.expected_entry_point) {
+    return fail(fmt::format(
+        "XEX entry_point mismatch: got 0x{:08X}, expected 0x{:08X} (unsupported build/region)",
+        actual.entry_point, expected.expected_entry_point));
+  }
+
+  if (expected.xex_sha256 && expected.xex_sha256[0] != '\0') {
+    const std::string expected_hex = ToLowerHex(expected.xex_sha256);
+    const std::string actual_hex = ToLowerHex(actual.sha256);
+    if (actual_hex != expected_hex) {
+      return fail(fmt::format(
+          "XEX SHA-256 mismatch: got {}, expected {} (wrong region, modified, or corrupt default.xex)",
+          actual_hex.empty() ? "<empty>" : actual_hex, expected_hex));
+    }
+  }
+
+  return X_STATUS_SUCCESS;
+}
+
 X_STATUS Runtime::LoadXexImage(const std::string_view module_path) {
   REXSYS_INFO("Loading XEX image: {}", std::string(module_path));
 
@@ -340,6 +411,24 @@ X_STATUS Runtime::LoadXexImage(const std::string_view module_path) {
   if (XFAILED(status)) {
     REXSYS_ERROR("Runtime::LoadXexImage: Failed to load module, status {:08X}", status);
     return status;
+  }
+
+  if (has_image_info_ && !tool_mode_) {
+    const auto* xex = module->xex_module();
+    XexValidationInfo actual{
+        .image_base = xex ? xex->base_address() : 0,
+        .image_size = (xex && xex->xex_security_info()) ? xex->xex_security_info()->image_size : 0,
+        .title_id = module->title_id(),
+        .entry_point = module->entry_point(),
+        .sha256 = module->sha256(),
+    };
+    std::string verify_error;
+    X_STATUS verify_status = VerifyXexIdentity(image_info_, actual, &verify_error);
+    if (XFAILED(verify_status)) {
+      REXSYS_ERROR("Runtime::LoadXexImage: {}", verify_error);
+      module->Unload();
+      return verify_status;
+    }
   }
 
   kernel_state_->SetExecutableModule(module);

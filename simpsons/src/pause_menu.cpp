@@ -7,6 +7,7 @@
 // with Resume_game, Save_game, Quit_episode and the rest.
 
 #include "pause_menu.h"
+#include "console_mode.h"
 #include "saves.h"
 
 #include "game_menu.h"
@@ -56,7 +57,7 @@ using simpsons::LoadGuestU32;
 
 constexpr uint32_t kPauseScreen = 0x82D08E30;
 constexpr uint32_t kPauseState = 0x82D08E34;
-constexpr uint32_t kFrontendState = 0x82D08C98;  // 9 while a level runs
+constexpr uint32_t kFrontendState = 0x82D08C98;  // 7 or 9 while a level runs
 // The pause menu's Save Game row's id, "Save_game", and what it becomes with
 // Save anywhere.
 constexpr uint32_t kSaveGameId = 0x82002CB0;
@@ -139,11 +140,16 @@ bool PauseMenuShowing() {
 }
 
 REX_FUNC(sub_823A5C50) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_823A5C50(ctx, base);
+    return;
+  }
   // The game as it was, before the pause menu covers it: the next save's
   // picture.
   if (saves::kLibraryEnabled)
     saves::RememberFrame();
-  g_pause_opening = (saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) && LoadGuestU32(base, kFrontendState) == 9;
+  g_pause_opening = (saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) &&
+                    simpsons::IsLevelRunningFrontendState(LoadGuestU32(base, kFrontendState));
   __imp__sub_823A5C50(ctx, base);
   if (REXCVAR_GET(pause_menu_probe))
     g_probe_after = 5;
@@ -168,8 +174,13 @@ REX_FUNC(sub_823A5C50) {
 // rows. The game allows its Save Game in Springfield only; with Save anywhere
 // it's in every level and opens the save library's screen.
 REX_FUNC(sub_823A62F0) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_823A62F0(ctx, base);
+    return;
+  }
   REXLOG_INFO("[pause] CanSaveGameInPause asked (state {})", LoadGuestU32(base, kFrontendState));
-  if (!(saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) || LoadGuestU32(base, kFrontendState) != 9) {
+  if (!(saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) ||
+      !simpsons::IsLevelRunningFrontendState(LoadGuestU32(base, kFrontendState))) {
     __imp__sub_823A62F0(ctx, base);
     return;
   }
@@ -182,11 +193,15 @@ REX_FUNC(sub_823A62F0) {
 // chosen row's id and compares it with each row's (sub_82741C38); on Save Game
 // the saves screen opens instead of the game's own save.
 REX_FUNC(sub_823A6C78) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_823A6C78(ctx, base);
+    return;
+  }
   if (game_ui::SavesMenuEvent(ctx, base, ctx.r3.u32, int(ctx.r5.u32)))
     return;
   const bool watch = (saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) && ctx.r5.u32 == 6 &&
                      LoadGuestU32(base, kPauseState) == 1 &&
-                     LoadGuestU32(base, kFrontendState) == 9;
+                     simpsons::IsLevelRunningFrontendState(LoadGuestU32(base, kFrontendState));
   if (watch && g_apt && g_apt->ready()) {
     // The row kept by Save anywhere: the saves screen, not the game.
     const std::string movie = MoviePath(base, ctx.r3.u32);
@@ -216,6 +231,10 @@ REX_FUNC(sub_823A6C78) {
 
 // Compares a script string with text: 0 when they're the same.
 REX_FUNC(sub_82741C38) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_82741C38(ctx, base);
+    return;
+  }
   const uint32_t text = ctx.r4.u32;
   __imp__sub_82741C38(ctx, base);
   if (g_watch_save_row.load(std::memory_order_relaxed) && text == kSaveGameId &&
@@ -233,9 +252,14 @@ REX_FUNC(sub_82741C38) {
 // Save_anywhere, which nothing leaves out, so the row stays with the game's
 // own button and text. Choosing it opens the saves screen (sub_823A6C78).
 REX_FUNC(sub_823AC620) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_823AC620(ctx, base);
+    return;
+  }
   __imp__sub_823AC620(ctx, base);
   if (!g_pause_opening.exchange(false) &&
-      !((saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) && LoadGuestU32(base, kFrontendState) == 9 &&
+      !((saves::kLibraryEnabled && REXCVAR_GET(save_anywhere)) &&
+        simpsons::IsLevelRunningFrontendState(LoadGuestU32(base, kFrontendState)) &&
         LoadGuestU32(base, kPauseState) == 1))
     return;
   const uint32_t screen = LoadGuestU32(base, kPauseScreen);

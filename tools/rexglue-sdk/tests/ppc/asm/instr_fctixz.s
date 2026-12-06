@@ -176,6 +176,27 @@ test_fctidz_10:
   #_ REGISTER_OUT f0 0xfff0000000000000
   #_ REGISTER_OUT f1 0x8000000000000000
 
+# +2^63 (exact boundary where double(LLONG_MAX) == 2^63)
+test_fctidz_2pow63:
+  #_ REGISTER_IN f0 0x43E0000000000000
+  fctidz f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x7FFFFFFFFFFFFFFF
+
+# -2^63
+test_fctidz_neg_2pow63:
+  #_ REGISTER_IN f0 0xC3E0000000000000
+  fctidz f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x8000000000000000
+
+# QNaN
+test_fctidz_qnan:
+  #_ REGISTER_IN f0 0x7FF8000000000000
+  fctidz f1, f0
+  blr
+  #_ REGISTER_OUT f1 0x8000000000000000
+
 # TODO(DrChat): Xenia doesn't handle NaNs yet.
 # # QNaN
 # test_fctidz_11:

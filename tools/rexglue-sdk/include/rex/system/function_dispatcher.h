@@ -17,6 +17,7 @@
 
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -62,7 +63,27 @@ class FunctionDispatcher : public IModuleRegistrar {
   memory::Memory* memory() const { return memory_; }
   ExportResolver* export_resolver() const { return export_resolver_; }
 
+  struct CallArg {
+    enum class Kind : uint8_t {
+      kInt,
+      kFloat,
+      kDouble,
+    };
+
+    Kind kind = Kind::kInt;
+    uint64_t raw = 0;
+
+    static CallArg Int(uint64_t value) noexcept { return CallArg{Kind::kInt, value}; }
+    static CallArg Float(float value) noexcept {
+      return CallArg{Kind::kFloat, static_cast<uint64_t>(std::bit_cast<uint32_t>(value))};
+    }
+    static CallArg Double(double value) noexcept {
+      return CallArg{Kind::kDouble, std::bit_cast<uint64_t>(value)};
+    }
+  };
+
   uint64_t Execute(ThreadState* thread_state, uint32_t address, uint64_t args[], size_t arg_count);
+  uint64_t Execute(ThreadState* thread_state, uint32_t address, std::span<const CallArg> args);
   uint64_t ExecuteInterrupt(ThreadState* thread_state, uint32_t address, uint64_t args[],
                             size_t arg_count);
 
@@ -105,7 +126,9 @@ class FunctionDispatcher : public IModuleRegistrar {
   std::optional<std::pair<uint32_t, uint32_t>> UnregisterModule(const std::string& module_id);
 
  private:
-  bool Execute(ThreadState* thread_state, uint32_t address);
+  static constexpr uint32_t kMinExecuteStackPad = 64 + 112;
+  bool Execute(ThreadState* thread_state, uint32_t address,
+               uint32_t stack_pad = kMinExecuteStackPad);
 
   struct ModuleTableInfo {
     uint32_t code_base;

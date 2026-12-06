@@ -19,6 +19,7 @@
 // title data in the player's own default.xex.
 
 #include "achievements.h"
+#include "timing_helpers.h"
 #include "game_thread.h"
 #include "debug_menu.h"
 #include "overlay.h"
@@ -113,7 +114,7 @@ struct State {
   std::vector<Achievement> list;
   std::filesystem::path path;
   std::deque<uint32_t> notifications;
-  uint32_t tick = 0;
+  simpsons::SteadyPollGate poll_gate;
 };
 State* g_state = nullptr;
 std::atomic<uint32_t> g_generation{0};
@@ -275,7 +276,12 @@ void Shutdown() {
 }
 
 void Tick(PPCContext& ctx, uint8_t* base) {
-  if (!g_state || ++g_state->tick % 30 != 0 || !scores::Ready(base))
+  if (!g_state || !scores::Ready(base))
+    return;
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  if (!g_state->poll_gate.ShouldPoll(now_ns))
     return;
   std::array<float, std::size(kRules)> values{};
   for (size_t i = 0; i < std::size(kRules); ++i)

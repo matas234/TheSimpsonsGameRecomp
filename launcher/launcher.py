@@ -100,8 +100,7 @@ DEFAULT_CONFIG = {
         "Windows": "tools/extract-xiso/build/extract-xiso.exe",
     },
     "lib_dirs": {
-        "Linux": ["tools/rexglue-bin/linux-amd64/lib",
-                  "/home/.steamos/offload/nix/store/ah4525ca553drv47jhvgpl9sl87i7a1d-libxml2-2.13.8/lib"],
+        "Linux": ["tools/rexglue-bin/linux-amd64/lib"],
         "Windows": [],
     },
 }
@@ -1014,6 +1013,110 @@ def _find_ci(directory, name, *, folder=False):
     return None
 
 
+# Expected USA retail Xbox 360 default.xex identity (matching PPCImageConfig).
+EXPECTED_XEX_TITLE_ID = 0x45410809
+EXPECTED_XEX_IMAGE_BASE = 0x82000000
+EXPECTED_XEX_IMAGE_SIZE = 0x00EC0000
+EXPECTED_XEX_ENTRY_POINT = 0x82432280
+EXPECTED_XEX_SIZE = 14200832
+EXPECTED_XEX_SHA256 = "71d99dad06be1b512fc3058123b84fdad71339205a7e9249058ac5e34a82a231"
+
+
+def verify_xex_file(xex_path):
+    """Validate default.xex magic, header layout, Title ID, size, and SHA-256.
+
+    Returns (True, "") when the XEX matches the supported USA Xbox 360 retail
+    disc, or (False, human_readable_error) otherwise.
+    """
+    path = Path(xex_path)
+    if not path.is_file():
+        return False, f"default.xex is missing from {path.parent}."
+    try:
+        file_size = path.stat().st_size
+        with path.open("rb") as fh:
+            prefix = fh.read(24)
+    except OSError as exc:
+        return False, f"Could not read default.xex: {exc}"
+
+    if len(prefix) < 24 or prefix[:4] != b"XEX2":
+        return False, (
+            f"default.xex is corrupted or truncated ({file_size} bytes; expected a valid "
+            f"XEX2 image of {EXPECTED_XEX_SIZE} bytes)."
+        )
+
+    _magic, _flags, data_offset, _reserved, security_offset, opt_count = struct.unpack(
+        ">4sIIIII", prefix
+    )
+    if data_offset < 24 or data_offset > file_size or (24 + opt_count * 8) > data_offset:
+        return False, (
+            f"default.xex header is corrupted or truncated (size={file_size}, "
+            f"header_size=0x{data_offset:X}). Re-dump your Xbox 360 disc."
+        )
+
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(data_offset)
+    except OSError as exc:
+        return False, f"Could not read default.xex header: {exc}"
+
+    title_id = None
+    image_base = None
+    entry_point = None
+    image_size = None
+
+    for i in range(opt_count):
+        key, val = struct.unpack_from(">II", header, 24 + i * 8)
+        if key == 0x00010100:  # XEX_HEADER_ENTRY_POINT
+            entry_point = val
+        elif key == 0x00010201:  # XEX_HEADER_IMAGE_BASE_ADDRESS
+            image_base = val
+        elif key == 0x00040006:  # XEX_HEADER_EXECUTION_INFO
+            if val + 16 <= len(header):
+                title_id = struct.unpack_from(">I", header, val + 12)[0]
+
+    if security_offset + 8 <= len(header):
+        image_size = struct.unpack_from(">I", header, security_offset + 4)[0]
+
+    if title_id is not None and title_id != EXPECTED_XEX_TITLE_ID:
+        return False, (
+            f"default.xex is not The Simpsons Game (Title ID 0x{title_id:08X}, "
+            f"expected 0x{EXPECTED_XEX_TITLE_ID:08X})."
+        )
+
+    if file_size != EXPECTED_XEX_SIZE:
+        return False, (
+            f"Unsupported or truncated default.xex ({file_size} bytes, expected "
+            f"{EXPECTED_XEX_SIZE} bytes for the USA Xbox 360 retail disc)."
+        )
+
+    if image_base != EXPECTED_XEX_IMAGE_BASE or image_size != EXPECTED_XEX_IMAGE_SIZE or (
+        entry_point is not None and entry_point != EXPECTED_XEX_ENTRY_POINT
+    ):
+        return False, (
+            "Unsupported region or build of The Simpsons Game (only the USA Xbox 360 "
+            "retail disc is supported; layout mismatch: "
+            f"base=0x{(image_base or 0):08X}, size=0x{(image_size or 0):08X}, "
+            f"entry=0x{(entry_point or 0):08X})."
+        )
+
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        return False, f"Could not hash default.xex: {exc}"
+
+    actual_sha = digest.hexdigest().lower()
+    if actual_sha != EXPECTED_XEX_SHA256:
+        return False, (
+            "Unsupported region or modified default.xex (only the unmodified USA Xbox 360 "
+            f"retail disc is supported; SHA-256 {actual_sha[:16]}... != "
+            f"{EXPECTED_XEX_SHA256[:16]}...)."
+        )
+    return True, ""
+
+
 def _looks_like_game_dir(directory):
     return (directory / "movies").is_dir() and _find_ci(directory, "default.xex") is not None
 
@@ -1495,6 +1598,10 @@ def run_install(iso_path):
                             + (f"Extracted instead: {', '.join(found)}" if found
                                else "Nothing was extracted."))
             target = nested[0]
+        extracted_xex = _find_ci(target, "default.xex")
+        xex_ok, xex_err = verify_xex_file(extracted_xex) if extracted_xex else (False, "default.xex missing.")
+        if not xex_ok:
+            return fail(xex_err)
         log.append("Extraction complete. Installing game data ...")
         if GAMEDATA.exists():
             backup = ROOT / "gamedata_previous"
@@ -2498,10 +2605,14 @@ def _launch_game(creator_id=None, creator_preview=None, quick_launch=None):
         if not GAMEDATA.is_dir():
             return False, ("No game data installed yet — use the Install tab to install "
                            "from your Xbox 360 ISO.")
-        if _find_ci(GAMEDATA, "default.xex") is None:
+        installed_xex = _find_ci(GAMEDATA, "default.xex")
+        if installed_xex is None:
             return False, ("Game data is incomplete: default.xex is missing from "
                            f"{GAMEDATA}. Re-run the install from your ISO in the "
                            "Install tab.")
+        xex_ok, xex_err = verify_xex_file(installed_xex)
+        if not xex_ok:
+            return False, xex_err
         if not (GAMEDATA / "movies").is_dir():
             return False, ("Game data is incomplete: the movies folder is missing from "
                            f"{GAMEDATA}. Re-run the install from your ISO in the "

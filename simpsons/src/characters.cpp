@@ -18,6 +18,7 @@
 // fire, so a level can get stuck. The mod menu says so.
 
 #include "characters.h"
+#include "console_mode.h"
 
 #include "guest_memory.h"
 #include "game_ui.h"
@@ -297,6 +298,10 @@ void CharactersTick(PPCContext& ctx, uint8_t* base) {
 }
 
 REX_FUNC(sub_8289E428) {
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8289E428(ctx, base);
+    return;
+  }
   const uint32_t game_flow = ctx.r3.u32;
   __imp__sub_8289E428(ctx, base);
   if (game_flow)

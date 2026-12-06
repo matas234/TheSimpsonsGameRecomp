@@ -40,6 +40,9 @@ struct FPSCRPlatform {
                                        (1 << 12);   // PM - Precision (Inexact)
   static constexpr size_t GuestToHost[] = {SIMDE_MM_ROUND_NEAREST, SIMDE_MM_ROUND_TOWARD_ZERO,
                                            SIMDE_MM_ROUND_UP, SIMDE_MM_ROUND_DOWN};
+  // x86 MXCSR RC order: 0=RN, 1=RD (-Inf), 2=RU (+Inf), 3=RZ
+  // PPC FPSCR RN order: 0=RN, 1=RZ, 2=RU (+Inf), 3=RD (-Inf)
+  static constexpr size_t HostToGuest[] = {0x00, 0x03, 0x02, 0x01};
 
   static inline u32 getcsr() noexcept { return simde_mm_getcsr(); }
 
@@ -61,6 +64,9 @@ struct FPSCRPlatform {
   // Nearest, Zero, +Infinity, -Infinity
   static constexpr size_t GuestToHost[] = {0 << RoundShift, 3 << RoundShift, 1 << RoundShift,
                                            2 << RoundShift};
+  // ARM64 FPCR RMode order: 0=RN, 1=RU (+Inf), 2=RD (-Inf), 3=RZ
+  // PPC FPSCR RN order:     0=RN, 1=RZ, 2=RU (+Inf), 3=RD (-Inf)
+  static constexpr size_t HostToGuest[] = {0x00, 0x02, 0x03, 0x01};
   // Exception enable bits (0 = exception disabled, ARM defaults to 0)
   static constexpr u32 ExceptionMask = (1 << 8) |   // IOE - Invalid Operation
                                        (1 << 9) |   // DZE - Division by Zero
