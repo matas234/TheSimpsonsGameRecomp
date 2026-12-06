@@ -16,7 +16,9 @@ permissions:
   contents: read
 
 env:
-  LLVM_VERSION: "20.1.8"
+  # Windows runners (windows-latest / windows-2025) ship VS 2026 / MSVC 14.52,
+  # whose STL enforces Clang 22+ (STL1000). Linux pins clang-20 on ubuntu-24.04.
+  LLVM_VERSION: "22.1.8"
 
 jobs:
   linux:
@@ -32,6 +34,8 @@ jobs:
         run: python3 tools/bench/launcher_update_check.py
       - name: Check installing with the launcher's own ISO extractor
         run: python3 tools/bench/xiso_extract_check.py
+      - name: Check atomic save crash-safety (T7 fault injection)
+        run: python3 tools/bench/save_fault_injection_check.py --iterations 25
       # A translator change makes the game ignore the shipped shader set until
       # it is rebuilt on a machine with the game (build_translated_set.sh).
       - name: Check the shader set matches the translator
@@ -113,10 +117,7 @@ jobs:
 
   windows:
     name: Windows (x86_64)
-    # Pin to windows-2025 (VS 2022 / MSVC 14.44) to match LLVM 20.1.8, just as
-    # the Linux job pins ubuntu-24.04 + clang-20. windows-latest migrated to
-    # VS 2026 (MSVC 14.52), whose STL enforces Clang 22+ (STL1000).
-    runs-on: windows-2025
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check launcher patches and saved settings
@@ -125,6 +126,8 @@ jobs:
         run: python tools/bench/xex_verify_check.py
       - name: Check installing with the launcher's own ISO extractor
         run: python tools/bench/xiso_extract_check.py
+      - name: Check atomic save crash-safety (T7 fault injection)
+        run: python tools/bench/save_fault_injection_check.py --iterations 25
       - name: Install LLVM/Clang ${{ env.LLVM_VERSION }}
         shell: pwsh
         run: |

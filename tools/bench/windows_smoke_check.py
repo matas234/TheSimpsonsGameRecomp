@@ -146,6 +146,22 @@ def main() -> int:
     parser.add_argument("--shutdown-timeout", type=float, default=8.0)
     parser.add_argument("--out-dir", type=pathlib.Path, default=None)
     parser.add_argument("--console-only", action="store_true")
+    parser.add_argument(
+        "--backends",
+        default="",
+        help="Optional comma-separated GPU backends to test (e.g. vulkan,d3d12,d3d11)",
+    )
+    parser.add_argument(
+        "--d3d12-422-fallback",
+        action="store_true",
+        help="Also run D3D12 with --d3d12_force_422_rgba8_fallback=true",
+    )
+    parser.add_argument(
+        "--cycles",
+        type=int,
+        default=1,
+        help="Number of repeated boot->WM_CLOSE cycles per mode (T7 shutdown stress)",
+    )
     args = parser.parse_args()
 
     if sys.platform != "win32":
@@ -161,25 +177,39 @@ def main() -> int:
     out_dir = args.out_dir or pathlib.Path(tempfile.mkdtemp(prefix="simpsons_smoke_"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    modes = []
-    if not args.console_only:
+    modes: list[tuple[str, list[str]]] = []
+    backends = [b.strip() for b in args.backends.split(",") if b.strip()]
+    if backends:
+        for backend in backends:
+            modes.append((f"backend_{backend}", [f"--gpu={backend}"]))
+        if args.d3d12_422_fallback:
+            modes.append(
+                (
+                    "backend_d3d12_422_fallback",
+                    ["--gpu=d3d12", "--d3d12_force_422_rgba8_fallback=true"],
+                )
+            )
+    if not args.console_only and not backends:
         modes.append(("normal", []))
-    modes.append(("console_accurate", ["--original_console_mode=true"]))
+    if not backends or args.console_only:
+        modes.append(("console_accurate", ["--original_console_mode=true"]))
 
     results = []
     all_ok = True
-    for label, extra in modes:
-        res = run_mode(
-            args.exe.resolve(),
-            args.game_data.resolve(),
-            out_dir,
-            label,
-            extra,
-            args.dwell,
-            args.shutdown_timeout,
-        )
-        results.append(res)
-        all_ok = all_ok and res["passed"]
+    for cycle in range(1, max(1, args.cycles) + 1):
+        for label, extra in modes:
+            run_label = f"{label}_c{cycle}" if args.cycles > 1 else label
+            res = run_mode(
+                args.exe.resolve(),
+                args.game_data.resolve(),
+                out_dir,
+                run_label,
+                extra,
+                args.dwell,
+                args.shutdown_timeout,
+            )
+            results.append(res)
+            all_ok = all_ok and res["passed"]
 
     print(json.dumps({"passed": all_ok, "results": results}, indent=2))
     return 0 if all_ok else 1
