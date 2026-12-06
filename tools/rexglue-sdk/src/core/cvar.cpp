@@ -78,6 +78,12 @@ std::unordered_set<std::string>& GetCliOverriddenFlags() {
   return cli_flags;
 }
 
+// Track flags explicitly configured via CLI, config file, or environment.
+std::unordered_set<std::string>& GetConfiguredFlags() {
+  static std::unordered_set<std::string> configured_flags;
+  return configured_flags;
+}
+
 // Convert flag name to environment variable: gpu_vsync -> REX_GPU_VSYNC
 std::string FlagNameToEnvVar(std::string_view name) {
   std::string result = "REX_";
@@ -109,12 +115,19 @@ void ApplyTomlTable(const toml::table& table, const std::string& prefix) {
         continue;
       }
 
-      if (GetCliOverriddenFlags().count(full_key)) {
-        REXLOG_DEBUG("Config: skipping '{}' (overridden on command line)", full_key);
-        continue;
+      {
+        std::lock_guard lock(GetRegistryMutex());
+        if (GetCliOverriddenFlags().count(full_key)) {
+          REXLOG_DEBUG("Config: skipping '{}' (overridden on command line)", full_key);
+          continue;
+        }
       }
 
       if (SetFlagByName(full_key, value_str)) {
+        {
+          std::lock_guard lock(GetRegistryMutex());
+          GetConfiguredFlags().insert(full_key);
+        }
         REXLOG_DEBUG("Config: {} = {}", full_key, value_str);
       } else {
         std::lock_guard lock(GetRegistryMutex());
@@ -312,6 +325,7 @@ std::optional<size_t> RegisterFlag(FlagEntry entry) {
   if (auto it_value = deferred.find(storage[pos].name); it_value != deferred.end()) {
     const FlagEntry& registered = storage[pos];
     if (ValidateConstraints(registered, it_value->second) && registered.setter(it_value->second)) {
+      GetConfiguredFlags().insert(registered.name);
       REXLOG_DEBUG("Config: {} = {} (registered after the config was loaded)", registered.name,
                    it_value->second);
     } else {
@@ -406,6 +420,11 @@ std::string GetFlagByName(std::string_view name) {
   }
 
   return GetRegistryStorage()[it->second].getter();
+}
+
+bool IsFlagConfigured(std::string_view name) {
+  std::lock_guard lock(GetRegistryMutex());
+  return GetConfiguredFlags().count(std::string(name)) > 0;
 }
 
 std::vector<std::string> ListFlags() {
@@ -606,7 +625,9 @@ std::vector<std::string> Init(int argc, char** argv) {
           "--" + entry.name + ",!--no-" + entry.name,
           [&entry](int64_t count) {
             if (entry.setter(count > 0 ? "true" : "false")) {
+              std::lock_guard lock(GetRegistryMutex());
               GetCliOverriddenFlags().insert(entry.name);
+              GetConfiguredFlags().insert(entry.name);
             }
           },
           entry.description);
@@ -615,7 +636,9 @@ std::vector<std::string> Init(int argc, char** argv) {
           "--" + entry.name,
           [&entry](const std::string& val) {
             if (entry.setter(val)) {
+              std::lock_guard lock(GetRegistryMutex());
               GetCliOverriddenFlags().insert(entry.name);
+              GetConfiguredFlags().insert(entry.name);
             }
           },
           entry.description);
@@ -684,6 +707,10 @@ void ApplyEnvironment() {
     const char* env_value = std::getenv(env_name.c_str());
     if (env_value != nullptr) {
       if (entry.setter(env_value)) {
+        {
+          std::lock_guard lock(GetRegistryMutex());
+          GetConfiguredFlags().insert(entry.name);
+        }
         REXLOG_DEBUG("Env: {} = {} (from {})", entry.name, env_value, env_name);
         ++count;
       } else {
@@ -870,6 +897,11 @@ ScopedLifecycleOverride::~ScopedLifecycleOverride() {
 void ResetAllForTesting() {
   ResetAllToDefaults();
   ClearPendingRestartFlags();
+  {
+    std::lock_guard lock(GetRegistryMutex());
+    GetCliOverriddenFlags().clear();
+    GetConfiguredFlags().clear();
+  }
   g_finalized = false;
 }
 

@@ -73,6 +73,7 @@ def run_case(
         f"--log_file={log_path}",
         f"--game_data_root={game_data_root}",
         "--resolution_scale=1",
+        "--mnk_mode=false",
         *extra_args,
     ]
     t0 = time.monotonic()
@@ -308,6 +309,7 @@ def run_emulated_xenos_3d_case(
         f"--game_data_root={game_data_root}",
         "--gpu=d3d12",
         "--resolution_scale=1",
+        "--mnk_mode=false",
         "--native_guest_renderer=false",
         f"--trace_gpu_prefix={prefix}",
         f"--quick_launch_level={level}",
@@ -387,6 +389,7 @@ def run_live_3d_case(
         f"--game_data_root={game_data_root}",
         f"--gpu={backend}",
         "--resolution_scale=1",
+        "--mnk_mode=false",
         "--native_guest_renderer=true",
         "--native_render_msaa=4",
         f"--native_render_scale={render_scale}",
