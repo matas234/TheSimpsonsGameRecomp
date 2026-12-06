@@ -276,3 +276,42 @@ TEST_CASE("BaseHeap 16 KiB and 64 KiB host page span and protection union math",
   REQUIRE(BaseHeap::MergeGuestProtects(rex::memory::kMemoryProtectWriteCombine) ==
           PageAccess::kReadWrite);
 }
+
+TEST_CASE("Memory::LockAllHeaps serializes concurrent SystemHeapAlloc/Free cleanly",
+          "[shutdown][memory]") {
+  rex::memory::Memory memory;
+  REQUIRE(memory.Initialize());
+
+  std::atomic<bool> started{false};
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> ops{0};
+  std::thread worker([&]() {
+    started.store(true, std::memory_order_release);
+    while (!stop.load(std::memory_order_relaxed)) {
+      uint32_t ptr = memory.SystemHeapAlloc(4096);
+      if (ptr) {
+        memory.SystemHeapFree(ptr);
+        ops.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  });
+
+  // Wait for worker to actually start allocating before interleaving LockAllHeaps().
+  while (!started.load(std::memory_order_acquire) || ops.load(std::memory_order_relaxed) == 0) {
+    std::this_thread::yield();
+  }
+
+  // Repeatedly acquire all heap locks while the worker allocates/frees, verifying
+  // no lock-order inversion and that SystemHeapFree still works after release.
+  for (int i = 0; i < 64; ++i) {
+    auto guard = memory.LockAllHeaps();
+    std::this_thread::yield();
+  }
+  stop.store(true, std::memory_order_relaxed);
+  worker.join();
+
+  CHECK(ops.load() > 0);
+  uint32_t post_ptr = memory.SystemHeapAlloc(4096);
+  REQUIRE(post_ptr != 0);
+  memory.SystemHeapFree(post_ptr);
+}

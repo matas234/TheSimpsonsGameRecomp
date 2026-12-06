@@ -846,12 +846,18 @@ void KernelState::TerminateTitle() {
   auto global_lock = global_critical_region_.Acquire();
 
   // Suspend all running guest threads so they stop touching shared state.
+  // Hold all guest heap mutexes while suspending so no guest thread can be
+  // terminated mid-allocation with a BaseHeap::heap_mutex_ held (which would
+  // deadlock subsequent SystemHeapFree calls during audio/thread teardown).
   std::vector<XThread*> suspended_threads;
-  for (auto it = threads_by_id_.begin(); it != threads_by_id_.end(); ++it) {
-    if (!XThread::IsInThread(it->second) && it->second->is_guest_thread() &&
-        it->second->is_running()) {
-      it->second->thread()->Suspend();
-      suspended_threads.push_back(it->second);
+  {
+    auto heap_locks = memory_->LockAllHeaps();
+    for (auto it = threads_by_id_.begin(); it != threads_by_id_.end(); ++it) {
+      if (!XThread::IsInThread(it->second) && it->second->is_guest_thread() &&
+          it->second->is_running()) {
+        it->second->thread()->Suspend();
+        suspended_threads.push_back(it->second);
+      }
     }
   }
 
