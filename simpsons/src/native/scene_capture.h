@@ -63,23 +63,52 @@ struct CapturedDrawItem {
   bool casts_shadow = true;
 };
 
+struct CapturedLighting {
+  bool has_clear_color = false;
+  float clear_color[4] = {0.36f, 0.69f, 0.96f, 1.0f};
+};
+
+struct CapturedOverlay2DVertex {
+  float x = 0.0f;
+  float y = 0.0f;
+  float u = 0.0f;
+  float v = 0.0f;
+  float r = 1.0f;
+  float g = 1.0f;
+  float b = 1.0f;
+  float a = 1.0f;
+};
+static_assert(sizeof(CapturedOverlay2DVertex) == 32);
+
+struct CapturedOverlay2DBatch {
+  CapturedTextureInfo tex;
+  float raster_width = 1280.0f;
+  float raster_height = 720.0f;
+  uint32_t first_vertex = 0;
+  uint32_t vertex_count = 0;
+};
+
 struct NativeFrameScene {
   uint64_t sequence = 0;
   CapturedCamera camera;
+  CapturedLighting lighting;
   std::vector<CapturedDrawItem> draws;
   std::vector<std::array<float, 16>> bones;  // Flat array of row-major 4x4 bone matrices
+  std::vector<CapturedOverlay2DBatch> overlay_batches;
+  std::vector<CapturedOverlay2DVertex> overlay_vertices;
 };
 
 void InitSceneCapture(rex::Runtime* runtime);
 void ShutdownSceneCapture();
 
-// Invoked from D3DDevice_SetTexture (sub_824408E0) and D3DDevice_DrawIndexedVertices
-// (sub_8244D360) so each RenderWare submesh captures its exact bound Xenos texture
-// and material render state without guessing EA shader parameter layouts.
+// Invoked from D3DDevice_SetTexture (sub_824408E0), D3DDevice_DrawIndexedVertices
+// (sub_8244D360), and D3DDevice_Clear (sub_824529C0) so each RenderWare submesh
+// captures its exact bound Xenos texture, material render state, and episode sky clear.
 void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_addr);
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count);
+void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_ptr);
 
 // Publishes the completed game-thread scene buffer at the true frame boundary
 // (right before VdSwap / sub_82453EB0) so the GPU thread never reads a partial frame.

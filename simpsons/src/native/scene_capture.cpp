@@ -40,6 +40,10 @@ REX_EXTERN(__imp__sub_82701638);
 REX_EXTERN(sub_82701638);
 REX_EXTERN(__imp__sub_826FE7C8);
 REX_EXTERN(sub_826FE7C8);
+REX_EXTERN(__imp__sub_82401AF0);
+REX_EXTERN(sub_82401AF0);
+REX_EXTERN(__imp__sub_826BE8C0);
+REX_EXTERN(sub_826BE8C0);
 
 namespace simpsons::native {
 
@@ -66,9 +70,13 @@ constexpr uint32_t kMaterialTextureOffset = 0;
 
 // EA RenderWare material plugin offset global (lis r20,-32041 + lwz -10220(r20)).
 constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
+// Clock/pause menu active flag (1 while pause/frontend menu is open over gameplay).
+constexpr uint32_t kClockPausedAddr = 0x82D572DC;
 
 constexpr size_t kMaxCapturedDrawsPerFrame = 4096;
 constexpr size_t kMaxCapturedBonesPerFrame = 16384;
+constexpr size_t kMaxOverlayVerticesPerFrame = 32768;
+constexpr size_t kMaxOverlayBatchesPerFrame = 512;
 constexpr uint32_t kMaxSamplers = 16;
 
 struct LastSkinPalette {
@@ -97,6 +105,7 @@ struct ActiveMeshScope {
 thread_local LastSkinPalette t_last_skin_palette{};
 thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
 thread_local ActiveMeshScope t_active_scope{};
+thread_local uint32_t t_rw_stage0_raster = 0;
 
 rex::Runtime* g_runtime = nullptr;
 std::atomic<bool> g_capture_ready{false};
@@ -486,6 +495,118 @@ void EndActiveMeshScope(const ActiveMeshScope& prev) {
   t_active_scope = prev;
 }
 
+struct PendingFontOverlay {
+  bool valid = false;
+  float raster_w = 1280.0f;
+  float raster_h = 720.0f;
+  uint32_t fallback_raster = 0;
+  std::vector<CapturedOverlay2DVertex> vertices;
+};
+
+void CapturePendingFontOverlay(const uint8_t* base, uint32_t manager_addr,
+                               PendingFontOverlay& out) {
+  out.valid = false;
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || !manager_addr ||
+      ConsoleAccurateMode() || !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (!IsGuestRangeReadable(manager_addr, 80)) {
+    return;
+  }
+  const uint8_t* cnt_p = GuestToHost(base, manager_addr + 72);
+  const uint16_t vert_count = uint16_t((uint16_t(cnt_p[0]) << 8) | uint16_t(cnt_p[1]));
+  const uint32_t tri_verts = uint32_t(vert_count) - (uint32_t(vert_count) % 3u);
+  if (tri_verts < 3) {
+    return;
+  }
+  const uint32_t verts_addr = LoadGuestU32(base, manager_addr + 68);
+  if (!verts_addr || !IsGuestRangeReadable(verts_addr, tri_verts * 28u)) {
+    return;
+  }
+
+  out.raster_w = 1280.0f;
+  out.raster_h = 720.0f;
+  const uint32_t cam_addr = LoadGuestU32(base, manager_addr + 44);
+  if (cam_addr && IsGuestRangeReadable(cam_addr, kCameraRasterOffset + 4)) {
+    const uint32_t raster = LoadGuestU32(base, cam_addr + kCameraRasterOffset);
+    if (raster && IsGuestRangeReadable(raster, kRasterHeightOffset + 4)) {
+      const uint32_t rw = LoadGuestU32(base, raster + kRasterWidthOffset);
+      const uint32_t rh = LoadGuestU32(base, raster + kRasterHeightOffset);
+      if (rw >= 64 && rh >= 64 && rw <= 16384 && rh <= 16384) {
+        out.raster_w = float(rw);
+        out.raster_h = float(rh);
+      }
+    }
+  }
+
+  out.fallback_raster = 0;
+  const uint32_t font = LoadGuestU32(base, manager_addr + 28);
+  if (font && IsGuestRangeReadable(font + 1060, 4)) {
+    const uint32_t rw_tex = LoadGuestU32(base, font + 1060);
+    if (rw_tex && IsGuestRangeReadable(rw_tex, 4)) {
+      out.fallback_raster = LoadGuestU32(base, rw_tex);
+    }
+  }
+
+  out.vertices.resize(tri_verts);
+  for (uint32_t i = 0; i < tri_verts; ++i) {
+    const uint32_t va = verts_addr + i * 28u;
+    const float x = LoadGuestFloat(base, va + 0);
+    const float y = LoadGuestFloat(base, va + 4);
+    const uint32_t argb = LoadGuestU32(base, va + 16);
+    const float u = LoadGuestFloat(base, va + 20);
+    const float v = LoadGuestFloat(base, va + 24);
+    CapturedOverlay2DVertex& ov = out.vertices[i];
+    ov.x = IsFinite(x) ? x : 0.0f;
+    ov.y = IsFinite(y) ? y : 0.0f;
+    ov.u = IsFinite(u) ? u : 0.0f;
+    ov.v = IsFinite(v) ? v : 0.0f;
+    ov.a = float((argb >> 24) & 0xFF) / 255.0f;
+    ov.r = float((argb >> 16) & 0xFF) / 255.0f;
+    ov.g = float((argb >> 8) & 0xFF) / 255.0f;
+    ov.b = float((argb >> 0) & 0xFF) / 255.0f;
+  }
+  out.valid = true;
+}
+
+void CommitPendingFontOverlay(const uint8_t* base, const PendingFontOverlay& pending) {
+  if (!pending.valid || pending.vertices.empty()) {
+    return;
+  }
+  // Called AFTER __imp__sub_826BE8C0 so RwIm2DRenderPrimitive has already flushed
+  // the exact RwRaster / D3DBaseTexture for this batch into t_bound_textures[0] /
+  // t_rw_stage0_raster (handling multi-font switches like title vs body fonts).
+  CapturedTextureInfo tex_info{};
+  if (t_bound_textures[0].valid) {
+    tex_info = t_bound_textures[0];
+  } else {
+    const uint32_t rw_raster = t_rw_stage0_raster ? t_rw_stage0_raster : pending.fallback_raster;
+    if (rw_raster && IsGuestRangeReadable(rw_raster, 56)) {
+      const uint32_t d3d_tex = LoadGuestU32(base, rw_raster + 52);
+      if (d3d_tex) {
+        CaptureTextureFromD3DBase(base, d3d_tex, tex_info);
+      }
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
+      g_accumulating.overlay_vertices.size() + pending.vertices.size() >
+          kMaxOverlayVerticesPerFrame) {
+    return;
+  }
+  const uint32_t first_v = uint32_t(g_accumulating.overlay_vertices.size());
+  g_accumulating.overlay_vertices.insert(g_accumulating.overlay_vertices.end(),
+                                         pending.vertices.begin(), pending.vertices.end());
+  CapturedOverlay2DBatch batch{};
+  batch.tex = tex_info;
+  batch.raster_width = pending.raster_w;
+  batch.raster_height = pending.raster_h;
+  batch.first_vertex = first_v;
+  batch.vertex_count = uint32_t(pending.vertices.size());
+  g_accumulating.overlay_batches.push_back(batch);
+}
+
 }  // namespace
 
 void InitSceneCapture(rex::Runtime* runtime) {
@@ -503,8 +624,44 @@ void ShutdownSceneCapture() {
   g_runtime = nullptr;
   g_accumulating.draws.clear();
   g_accumulating.bones.clear();
+  g_accumulating.overlay_batches.clear();
+  g_accumulating.overlay_vertices.clear();
   g_published.draws.clear();
   g_published.bones.clear();
+  g_published.overlay_batches.clear();
+  g_published.overlay_vertices.clear();
+}
+
+void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_ptr) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || !rect_count || !color_ptr ||
+      ConsoleAccurateMode() || !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (!IsGuestRangeReadable(color_ptr, 16)) {
+    return;
+  }
+  const float r = LoadGuestFloat(base, color_ptr + 0);
+  const float g = LoadGuestFloat(base, color_ptr + 4);
+  const float b = LoadGuestFloat(base, color_ptr + 8);
+  const float a = LoadGuestFloat(base, color_ptr + 12);
+  if (!IsFinite(r) || !IsFinite(g) || !IsFinite(b) || !IsFinite(a)) {
+    return;
+  }
+  if (r < 0.0f || g < 0.0f || b < 0.0f || r > 2.0f || g > 2.0f || b > 2.0f) {
+    return;
+  }
+  // Ignore pure-black utility/shadow/depth clears so we keep the episode's sky clear.
+  if (r + g + b < 0.03f) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (!g_accumulating.lighting.has_clear_color) {
+    g_accumulating.lighting.has_clear_color = true;
+    g_accumulating.lighting.clear_color[0] = std::min(r, 1.0f);
+    g_accumulating.lighting.clear_color[1] = std::min(g, 1.0f);
+    g_accumulating.lighting.clear_color[2] = std::min(b, 1.0f);
+    g_accumulating.lighting.clear_color[3] = 1.0f;
+  }
 }
 
 void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_addr) {
@@ -721,22 +878,34 @@ void PublishCapturedScene() {
   if (!g_capture_ready.load(std::memory_order_acquire)) {
     return;
   }
+  const uint8_t* base = GetGuestMemBase();
+  const bool paused_menu = base && IsGuestRangeReadable(kClockPausedAddr, 4) &&
+                           LoadGuestU32(base, kClockPausedAddr) == 1u;
   std::lock_guard<std::mutex> lock(g_scene_mutex);
-  if (!g_accumulating.draws.empty() && g_accumulating.camera.valid) {
+  if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
     g_published.sequence = ++g_sequence;
     g_published.camera = g_accumulating.camera;
+    g_published.lighting = g_accumulating.lighting;
     g_published.draws.swap(g_accumulating.draws);
     g_published.bones.swap(g_accumulating.bones);
+    g_published.overlay_batches.swap(g_accumulating.overlay_batches);
+    g_published.overlay_vertices.swap(g_accumulating.overlay_vertices);
   } else {
-    // No 3D gameplay meshes were submitted this frame (e.g., FMV or 2D menu):
+    // No 3D gameplay meshes were submitted (FMV/2D menu) or pause menu is open:
     // clear published scene so the native renderer yields cleanly to emulated UI.
     g_published.camera = {};
+    g_published.lighting = {};
     g_published.draws.clear();
     g_published.bones.clear();
+    g_published.overlay_batches.clear();
+    g_published.overlay_vertices.clear();
   }
   g_accumulating.draws.clear();
   g_accumulating.bones.clear();
+  g_accumulating.overlay_batches.clear();
+  g_accumulating.overlay_vertices.clear();
   g_accumulating.camera = {};
+  g_accumulating.lighting = {};
 }
 
 bool ConsumeCapturedScene(NativeFrameScene& out) {
@@ -797,4 +966,23 @@ REX_FUNC(sub_82701638) {
   simpsons::native::BeginActiveMeshScope(base, ctx.r3.u32, ctx.r4.u32, false, prev);
   __imp__sub_82701638(ctx, base);
   simpsons::native::EndActiveMeshScope(prev);
+}
+
+REX_FUNC(sub_82401AF0) {
+  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive() &&
+      ctx.r4.u32 == 0) {
+    simpsons::native::t_rw_stage0_raster = ctx.r3.u32;
+  }
+  __imp__sub_82401AF0(ctx, base);
+}
+
+REX_FUNC(sub_826BE8C0) {
+  simpsons::native::PendingFontOverlay pending;
+  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive()) {
+    simpsons::native::CapturePendingFontOverlay(base, ctx.r3.u32, pending);
+  }
+  __imp__sub_826BE8C0(ctx, base);
+  if (pending.valid) {
+    simpsons::native::CommitPendingFontOverlay(base, pending);
+  }
 }

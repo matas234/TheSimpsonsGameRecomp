@@ -23,10 +23,13 @@ SHADER_DIR = REPO_ROOT / "simpsons" / "src" / "native" / "shaders"
 OUT_HEADER = SHADER_DIR / "generated_shaders_spirv.h"
 
 SHADERS = [
+    ("simpsons_scene.hlsl", "vs_shadow", "vs_6_0", "kShadowVsSpirv"),
     ("simpsons_scene.hlsl", "vs_main", "vs_6_0", "kSceneVsSpirv"),
     ("simpsons_scene.hlsl", "ps_main", "ps_6_0", "kScenePsSpirv"),
     ("simpsons_ink_composite.hlsl", "vs_fullscreen", "vs_6_0", "kCompositeVsSpirv"),
     ("simpsons_ink_composite.hlsl", "ps_composite", "ps_6_0", "kCompositePsSpirv"),
+    ("simpsons_overlay2d.hlsl", "vs_overlay2d", "vs_6_0", "kOverlay2DVsSpirv"),
+    ("simpsons_overlay2d.hlsl", "ps_overlay2d", "ps_6_0", "kOverlay2DPsSpirv"),
 ]
 
 
@@ -115,6 +118,7 @@ def main() -> int:
     for src_name, sym_name in [
         ("simpsons_scene.hlsl", "kSceneHlslSource"),
         ("simpsons_ink_composite.hlsl", "kCompositeHlslSource"),
+        ("simpsons_overlay2d.hlsl", "kOverlay2DHlslSource"),
     ]:
         src_text = (SHADER_DIR / src_name).read_text(encoding="utf-8")
         parts.append(f'inline constexpr char {sym_name}[] = R"SIMPSONS_HLSL({src_text})SIMPSONS_HLSL";')

@@ -308,7 +308,19 @@ REX_FUNC(sub_8244D360) {
 }
 DRAW_TELEMETRY_OVERRIDE_HOOK(12, sub_8244D7B8)
 DRAW_TELEMETRY_OVERRIDE_HOOK(13, sub_8244DC30)
-DRAW_TELEMETRY_OVERRIDE_HOOK(14, sub_824529C0)
+REX_FUNC(sub_824529C0) {
+  if (TelemetryEnabled()) {
+    RecordDraw(14, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);
+  }
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_824529C0(ctx, base);
+    return;
+  }
+  simpsons::native::RecordClearColor(base, ctx.r4.u32, ctx.r6.u32);
+  if (!simpsons::native_gpu_calls::TrySimpleDraw(
+          simpsons::native_gpu_calls::FunctionAddress(kHooks[14].name), ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_824529C0(ctx, base);
+}
 DRAW_TELEMETRY_OVERRIDE_HOOK(15, sub_8246AEF0)
 DRAW_TELEMETRY_OVERRIDE_HOOK(16, sub_8246AF58)
 DRAW_TELEMETRY_OVERRIDE_HOOK(17, sub_8246C750)

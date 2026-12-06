@@ -23,9 +23,13 @@ struct NativeRendererStats {
   uint32_t last_captured_draws = 0;
   uint32_t last_skinned_draws = 0;
   uint32_t last_drawn_triangles = 0;
+  uint32_t last_overlay_batches = 0;
+  uint32_t last_overlay_vertices = 0;
   uint32_t cached_meshes = 0;
   uint32_t cached_textures = 0;
   uint32_t msaa_samples = 1;
+  uint32_t render_width = 0;
+  uint32_t render_height = 0;
   uint32_t output_width = 0;
   uint32_t output_height = 0;
   const char* backend_name = "None";
