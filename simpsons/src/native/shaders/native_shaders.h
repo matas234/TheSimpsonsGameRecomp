@@ -167,8 +167,8 @@ PsOutput ps_main(VsOutput input) {
 
   float3 tex_linear = pow(max(texel.rgb, 0.0001f), 2.2f);
   float3 albedo = tex_linear * g_base_color.rgb;
-  float3 lit = albedo * (ambient * 0.45f + lerp(0.42f, 1.18f, cel) * float3(1.03f, 0.99f, 0.92f)) +
-               rim * float3(1.0f, 0.96f, 0.85f);
+  float3 lit = albedo * (ambient * 0.28f + lerp(0.46f, 0.96f, cel) * float3(1.02f, 0.99f, 0.94f)) +
+               rim * 0.50f * float3(1.0f, 0.97f, 0.88f);
   float3 final_rgb = lerp(lit, albedo, saturate(g_object_meta.z));
 
   PsOutput o;
@@ -404,8 +404,8 @@ void main() {
 
   vec3 tex_linear = pow(max(texel.rgb, vec3(0.0001)), vec3(2.2));
   vec3 albedo = tex_linear * g_base_color.rgb;
-  vec3 lit = albedo * (ambient * 0.45 + mix(0.42, 1.18, cel) * vec3(1.03, 0.99, 0.92)) +
-             rim * vec3(1.0, 0.96, 0.85);
+  vec3 lit = albedo * (ambient * 0.28 + mix(0.46, 0.96, cel) * vec3(1.02, 0.99, 0.94)) +
+             rim * 0.50 * vec3(1.0, 0.97, 0.88);
   vec3 final_rgb = mix(lit, albedo, clamp(g_object_meta.z, 0.0, 1.0));
 
   out_hdr_color = vec4(final_rgb, alpha);

@@ -286,7 +286,31 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
   }
 
   if (window_ && runtime_->input_system()) {
-    static_cast<rex::input::InputSystem*>(runtime_->input_system())->AttachWindow(window_.get());
+    auto* input_sys = static_cast<rex::input::InputSystem*>(runtime_->input_system());
+    input_sys->AttachWindow(window_.get());
+#if !REX_PLATFORM_ANDROID
+    // On desktop PC, auto-enable keyboard & mouse mode when no gamepad is connected
+    // unless the user explicitly configured mnk_mode (via CLI, env, or config file),
+    // disabled player 1, or is running automated input injection.
+    if (!rex::cvar::IsFlagConfigured("mnk_mode") &&
+        REXCVAR_QUERY(std::string, input_inject_file).empty() &&
+        REXCVAR_QUERY(std::string, player1_device) != "none") {
+      const auto devices = input_sys->GetDevices();
+      const bool has_gamepad = std::any_of(
+          devices.begin(), devices.end(),
+          [](const rex::input::InputDevice& d) {
+            return d.kind == rex::input::DeviceKind::kGamepad;
+          });
+      if (!has_gamepad) {
+        rex::cvar::SetFlagByName("mnk_mode", "true");
+        REXLOG_INFO("MnK: no gamepad detected on PC, auto-enabling keyboard & mouse mode");
+        if (imgui_drawer_ && !controls_overlay_) {
+          controls_overlay_ =
+              std::make_unique<ui::ControlsOverlayDialog>(imgui_drawer_.get(), true);
+        }
+      }
+    }
+#endif
   }
 
   if (ppc_info_.register_modules) {

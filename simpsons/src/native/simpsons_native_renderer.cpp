@@ -95,11 +95,13 @@ namespace {
 
 namespace nrhi = rex::graphics::nrhi;
 
+std::atomic<uint32_t> g_host_window_height_{0};
+
 constexpr uint32_t kMaxDrawsPerFrameUpload = 4096;
 constexpr uint32_t kMaxBonesPerFrameUpload = 16384;
 constexpr uint32_t kMaxOverlayBatchesUpload = 512;
 constexpr uint32_t kMaxOverlayVerticesUpload = 32768;
-constexpr uint32_t kUploadRingFrames = 3;
+constexpr uint32_t kUploadRingFrames = 6;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
 constexpr uint32_t kShadowMapSize = 2048;
 
@@ -244,7 +246,9 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   const float f = std::max(n + 1.0f, far_p);
   const float a = -n / (f - n);
   const float b = (f * n) / (f - n);
-  proj_out[0] = sx;
+  // RenderWare 4.5 RwCamera view space uses +X = left, +Y = up, +Z = forward,
+  // so NDC X requires negating sx to match Xenos/Xbox 360 screen orientation.
+  proj_out[0] = -sx;
   proj_out[5] = sy;
   proj_out[10] = a;
   proj_out[11] = 1.0f;
@@ -1070,7 +1074,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   }
 
   void OnResize(uint32_t width, uint32_t height) override {
-    EnsureTargets(width, height, SanitizeMsaa(REXCVAR_GET(native_render_msaa)),
+    EnsureTargets(width, height, width, height, SanitizeMsaa(REXCVAR_GET(native_render_msaa)),
                   REXCVAR_GET(native_render_scale));
   }
 
@@ -1087,7 +1091,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     const uint32_t desired_msaa = SanitizeMsaa(REXCVAR_GET(native_render_msaa));
     const double render_scale = std::clamp(REXCVAR_GET(native_render_scale), 0.5, 3.0);
-    EnsureTargets(frame.output_width, frame.output_height, desired_msaa, render_scale);
+    EnsureTargets(frame.output_width, frame.output_height, frame.display_width,
+                  frame.display_height, desired_msaa, render_scale);
     if (!hdr_tex_ || !edge_tex_ || !depth_tex_) {
       return false;
     }
@@ -1169,13 +1174,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       const float fx = -cx, fy = -cy, fz = -cz;
       const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
       const float ax = fx / flen, ay = fy / flen, az = fz / flen;
-      float rx = az, ry = 0.0f, rz = -ax;
+      float rx = -az, ry = 0.0f, rz = ax;
       const float rlen = std::sqrt(rx * rx + rz * rz);
       rx /= rlen;
       rz /= rlen;
-      const float ux = ay * rz - az * ry;
-      const float uy = az * rx - ax * rz;
-      const float uz = ax * ry - ay * rx;
+      const float ux = az * ry - ay * rz;
+      const float uy = ax * rz - az * rx;
+      const float uz = ay * rx - ax * ry;
       std::array<float, 16> ltm = {rx, ry, rz, 0, ux, uy, uz, 0, ax, ay, az, 0, cx, cy, cz, 1};
       float view[16]{};
       float proj[16]{};
@@ -1668,13 +1673,31 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     return slot_ref;
   }
 
-  void EnsureTargets(uint32_t out_width, uint32_t out_height, uint32_t samples, double scale) {
+  void EnsureTargets(uint32_t out_width, uint32_t out_height, uint32_t display_width,
+                     uint32_t display_height, uint32_t samples, double scale) {
     if (!device_ || out_width == 0 || out_height == 0) return;
     const double clamped_scale = std::clamp(scale, 0.5, 3.0);
+    // Base internal resolution on the host window's physical height (or guest display height
+    // if larger/headless), capped at 2160p so Emulated Xenos resolution_scale=4 (5120x2880)
+    // does not exhaust VRAM while 1440p/4K PC monitors still render at true native sharpness.
+    const double out_aspect = double(out_width) / double(out_height);
+    const uint32_t host_h = g_host_window_height_.load(std::memory_order_relaxed);
+    const uint32_t desired_base_h =
+        std::clamp(std::max(display_height, host_h), 360u, 2160u);
+    const uint32_t base_h =
+        (out_height > desired_base_h) ? desired_base_h : out_height;
+    const uint32_t base_w =
+        (base_h != out_height) ? std::max(320u, uint32_t(std::lround(double(base_h) * out_aspect)))
+                               : out_width;
     const uint32_t width =
-        std::clamp(uint32_t(std::lround(double(out_width) * clamped_scale)), 320u, 7680u);
+        std::clamp(uint32_t(std::lround(double(base_w) * clamped_scale)), 320u, 3840u);
     const uint32_t height =
-        std::clamp(uint32_t(std::lround(double(out_height) * clamped_scale)), 180u, 4320u);
+        std::clamp(uint32_t(std::lround(double(base_h) * clamped_scale)), 180u, 2160u);
+    // Guard against MSAA VRAM exhaustion on 4K+ internal targets.
+    const uint64_t total_samples = uint64_t(width) * uint64_t(height) * uint64_t(samples);
+    if (samples > 4 && total_samples > (3840ull * 2160ull * 4ull)) {
+      samples = 4;
+    }
     if (width == target_w_ && height == target_h_ && samples == active_msaa_ && hdr_tex_) return;
     DestroyTargets();
 
@@ -2011,12 +2034,43 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
 
 NativeInspectorDialog* g_inspector = nullptr;
 
+class NativeWindowSizeTracker final : public rex::ui::WindowListener {
+ public:
+  explicit NativeWindowSizeTracker(rex::ui::Window* window) : window_(window) {
+    if (window_) {
+      g_host_window_height_.store(window_->GetActualPhysicalHeight(), std::memory_order_relaxed);
+      window_->AddListener(this);
+    }
+  }
+  ~NativeWindowSizeTracker() override { Detach(); }
+  void Detach() {
+    if (window_) {
+      window_->RemoveListener(this);
+      window_ = nullptr;
+    }
+  }
+  void OnResize(rex::ui::UISetupEvent&) override {
+    if (window_) {
+      g_host_window_height_.store(window_->GetActualPhysicalHeight(), std::memory_order_relaxed);
+    }
+  }
+  void OnClosing(rex::ui::UIEvent&) override { Detach(); }
+
+ private:
+  rex::ui::Window* window_ = nullptr;
+};
+
+std::unique_ptr<NativeWindowSizeTracker> g_window_tracker;
+
 }  // namespace
 
-void Init(rex::Runtime* runtime, rex::ui::Window* /*window*/,
+void Init(rex::Runtime* runtime, rex::ui::Window* window,
           rex::ui::ImGuiDrawer* imgui_drawer) {
   if (ConsoleAccurateMode()) {
     return;
+  }
+  if (window) {
+    g_window_tracker = std::make_unique<NativeWindowSizeTracker>(window);
   }
   InitSceneCapture(runtime);
   g_renderer = std::make_unique<SimpsonsNativeRenderer>();
@@ -2036,6 +2090,8 @@ void Shutdown() {
     g_renderer->Shutdown();
     g_renderer.reset();
   }
+  g_window_tracker.reset();
+  g_host_window_height_.store(0, std::memory_order_relaxed);
   ShutdownSceneCapture();
 }
 

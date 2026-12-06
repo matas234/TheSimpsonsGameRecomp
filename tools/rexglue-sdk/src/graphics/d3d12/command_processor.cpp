@@ -2120,14 +2120,14 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   if (!guest_output_height) {
     guest_output_height = display_height;
   }
-  const bool widened_for_native = ApplyNativeGuestOutputWideAspect(
+  ApplyNativeGuestOutputWideAspect(
       guest_output_width, guest_output_height, display_width, display_height);
 
   bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
-       guest_output_height, display_width, display_height,
-       widened_for_native](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       guest_output_height, display_width,
+       display_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         if (IsNativeRenderActive()) {
           if (!native_rhi_) {
             native_rhi_ = std::make_unique<D3D12NativeRhi>(*this);
@@ -2160,9 +2160,13 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
             native_rhi_->EndFrame();
             if (native_rendered) {
               context.SetIs8bpc(false);
+              // Submit all native rendering commands and barriers BEFORE returning
+              // the guest-output image back to D3D12Presenter.
+              SubmitBarriers();
+              EndSubmission(true);
               return true;
             }
-            if (widened_for_native || !swap_texture_resource) {
+            if (!swap_texture_resource) {
               return false;
             }
           }

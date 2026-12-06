@@ -180,6 +180,8 @@ void UnregisterFlag(std::string_view name);
 
 bool SetFlagByName(std::string_view name, std::string_view value);
 std::string GetFlagByName(std::string_view name);
+// True if the flag was explicitly set via command line, config file, or environment.
+bool IsFlagConfigured(std::string_view name);
 
 // Typed registry query. Cross-DLL access path that does not require linking
 // the DLL where the cvar is defined. Slower than REXCVAR_GET (string parse +

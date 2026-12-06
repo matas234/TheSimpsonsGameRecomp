@@ -546,3 +546,58 @@ TEST_CASE("cvar ApplyEnvironment", "[cvar]") {
 #endif
   }
 }
+
+TEST_CASE("cvar IsFlagConfigured and CLI over TOML precedence", "[cvar]") {
+  rex::cvar::testing::ResetAllForTesting();
+
+  auto temp_dir = std::filesystem::temp_directory_path();
+  auto cfg_path = temp_dir / "test_cli_precedence.toml";
+  std::filesystem::remove(cfg_path);
+  {
+    std::ofstream f(cfg_path);
+    f << "test_bool_flag = true\n";
+    f << "test_string_flag = \"from_toml\"\n";
+    f << "test_int32_flag = 123\n";
+  }
+
+  SECTION("Unconfigured flags report IsFlagConfigured == false") {
+    CHECK_FALSE(rex::cvar::IsFlagConfigured("test_bool_flag"));
+    CHECK_FALSE(rex::cvar::IsFlagConfigured("test_string_flag"));
+    CHECK_FALSE(rex::cvar::IsFlagConfigured("test_int32_flag"));
+  }
+
+  SECTION("LoadConfig marks loaded keys as configured") {
+    rex::cvar::LoadConfig(cfg_path);
+    CHECK(REXCVAR_GET(test_bool_flag) == true);
+    CHECK(REXCVAR_GET(test_string_flag) == "from_toml");
+    CHECK(REXCVAR_GET(test_int32_flag) == 123);
+    CHECK(rex::cvar::IsFlagConfigured("test_bool_flag"));
+    CHECK(rex::cvar::IsFlagConfigured("test_string_flag"));
+    CHECK(rex::cvar::IsFlagConfigured("test_int32_flag"));
+    CHECK_FALSE(rex::cvar::IsFlagConfigured("test_double_flag"));
+  }
+
+  SECTION("CLI overrides take precedence over LoadConfig") {
+    char arg0[] = "unit_tests";
+    char arg1[] = "--test_bool_flag=false";
+    char arg2[] = "--test_string_flag=from_cli";
+    char* argv[] = {arg0, arg1, arg2};
+    rex::cvar::Init(3, argv);
+
+    CHECK(REXCVAR_GET(test_bool_flag) == false);
+    CHECK(REXCVAR_GET(test_string_flag) == "from_cli");
+    CHECK(rex::cvar::IsFlagConfigured("test_bool_flag"));
+    CHECK(rex::cvar::IsFlagConfigured("test_string_flag"));
+    CHECK_FALSE(rex::cvar::IsFlagConfigured("test_int32_flag"));
+
+    rex::cvar::LoadConfig(cfg_path);
+    // CLI flags must survive LoadConfig untouched, while non-CLI flags load from TOML.
+    CHECK(REXCVAR_GET(test_bool_flag) == false);
+    CHECK(REXCVAR_GET(test_string_flag) == "from_cli");
+    CHECK(REXCVAR_GET(test_int32_flag) == 123);
+    CHECK(rex::cvar::IsFlagConfigured("test_int32_flag"));
+  }
+
+  std::filesystem::remove(cfg_path);
+  rex::cvar::testing::ResetAllForTesting();
+}

@@ -69,18 +69,47 @@ class SimpsonsApp : public rex::ReXApp {
   std::optional<rex::PathConfig> OnFinalizePaths(
       const rex::PathConfig& defaults,
       std::function<void(rex::PathConfig)> resume) override {
-    if (!simpsons::iso_installer::IsGameInstalled(defaults.game_data_root, PPCImageConfig) &&
+    rex::PathConfig resolved = defaults;
+    if (resolved.game_data_root.empty()) {
+      resolved.game_data_root = rex::filesystem::GetExecutableFolder() / "extracted";
+    }
+    if (!simpsons::iso_installer::IsGameInstalled(resolved.game_data_root, PPCImageConfig) &&
         imgui_drawer()) {
-      REXLOG_INFO("No verified default.xex in '{}' — opening native ISO setup wizard",
-                  defaults.game_data_root.string());
-      simpsons::iso_installer::ShowIsoInstallWizard(imgui_drawer(), defaults, PPCImageConfig,
+      REXLOG_INFO("No verified default.xex in '{}' - opening native ISO setup wizard",
+                  resolved.game_data_root.string());
+      simpsons::iso_installer::ShowIsoInstallWizard(imgui_drawer(), resolved, PPCImageConfig,
                                                     std::move(resume));
       return std::nullopt;
     }
-    return defaults;
+    return resolved;
   }
 
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    if (paths.game_data_root.empty() ||
+        !simpsons::iso_installer::IsGameInstalled(paths.game_data_root, PPCImageConfig)) {
+      const std::filesystem::path exe_dir = rex::filesystem::GetExecutableFolder();
+      // Auto-discover an existing verified extracted/ folder near the executable or repo root
+      // before falling back to <exe_dir>/extracted for the first-time ISO setup wizard.
+      std::filesystem::path probe = exe_dir;
+      bool found = false;
+      for (int depth = 0; depth < 6 && !probe.empty(); ++depth) {
+        for (const char* sub : {"extracted", "assets"}) {
+          const std::filesystem::path cand = probe / sub;
+          if (simpsons::iso_installer::IsGameInstalled(cand, PPCImageConfig)) {
+            paths.game_data_root = cand;
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+        const std::filesystem::path parent = probe.parent_path();
+        if (parent == probe) break;
+        probe = parent;
+      }
+      if (!found && paths.game_data_root.empty()) {
+        paths.game_data_root = exe_dir / "extracted";
+      }
+    }
     const std::string prepare_iso = REXCVAR_GET(simpsons_prepare_iso);
     if (!prepare_iso.empty()) {
       const std::filesystem::path target_root =

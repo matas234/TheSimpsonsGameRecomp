@@ -12,6 +12,7 @@
 
 #include <rex/crypto/sha256.h>
 #include <rex/cvar.h>
+#include <rex/filesystem.h>
 #include <rex/filesystem/disc_extract.h>
 #include <rex/logging.h>
 #include <rex/ui/imgui_dialog.h>
@@ -80,6 +81,9 @@ class IsoInstallWizardDialog final : public rex::ui::ImGuiDialog {
         paths_(std::move(paths)),
         expected_(expected),
         on_complete_(std::move(on_complete)) {
+    if (paths_.game_data_root.empty()) {
+      paths_.game_data_root = rex::filesystem::GetExecutableFolder() / "extracted";
+    }
     if (const char* env_iso = std::getenv("SIMPSONS_INSTALL_ISO"); env_iso && env_iso[0] != '\0') {
       std::snprintf(iso_path_buf_, sizeof(iso_path_buf_), "%s", env_iso);
     }
@@ -112,7 +116,7 @@ class IsoInstallWizardDialog final : public rex::ui::ImGuiDialog {
     ImGui::SetNextWindowSize(ImVec2(620.0f, 0.0f), ImGuiCond_Always);
     const ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove;
-    if (!ImGui::Begin("The Simpsons Game — First-Time Game Data Setup", nullptr, flags)) {
+    if (!ImGui::Begin("The Simpsons Game - First-Time Game Data Setup", nullptr, flags)) {
       ImGui::End();
       return;
     }

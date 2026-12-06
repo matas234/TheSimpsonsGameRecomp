@@ -2989,15 +2989,15 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   if (!guest_output_height) {
     guest_output_height = display_height;
   }
-  const bool widened_for_native = ApplyNativeGuestOutputWideAspect(
+  ApplyNativeGuestOutputWideAspect(
       guest_output_width, guest_output_height, display_width, display_height);
 
   gpu_profiler_.Mark(deferred_command_buffer_, VulkanGpuProfiler::Category::kSwap);
   bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, display_width, display_height,
-       frontbuffer_format, swap_texture_view, swap_post_effect, swap_source_needs_rb_swap,
-       widened_for_native](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       frontbuffer_format, swap_texture_view, swap_post_effect,
+       swap_source_needs_rb_swap](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         // In case the swap command is the only one in the frame.
         if (!BeginSubmission(true)) {
           return false;
@@ -3015,6 +3015,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           }
           if (native_rhi_) {
             EndRenderPass();
+            SubmitBarriers(true);
             nrhi::Texture* guest_output_tex = nullptr;
             nrhi::Cmd* cmd = native_rhi_->BeginFrame(
                 vulkan_context.image(), vulkan_context.image_view(), guest_output_width,
@@ -3036,9 +3037,13 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
             native_rhi_->EndFrame();
             if (native_rendered) {
               context.SetIs8bpc(false);
+              // Submit all native rendering commands and the guest-output release
+              // barrier BEFORE handing the mailbox image back to VulkanPresenter,
+              // matching the emulated swap path below.
+              EndSubmission(true);
               return true;
             }
-            if (widened_for_native || swap_texture_view == VK_NULL_HANDLE) {
+            if (swap_texture_view == VK_NULL_HANDLE) {
               return false;
             }
           }
