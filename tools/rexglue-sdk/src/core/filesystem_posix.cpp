@@ -195,24 +195,20 @@ class PosixFileHandle : public FileHandle {
 
 std::unique_ptr<FileHandle> FileHandle::OpenExisting(const std::filesystem::path& path,
                                                      uint32_t desired_access) {
-  int open_access = 0;
-  if (desired_access & FileAccess::kGenericRead) {
-    open_access |= O_RDONLY;
-  }
-  if (desired_access & FileAccess::kGenericWrite) {
-    open_access |= O_WRONLY;
-  }
-  if (desired_access & FileAccess::kGenericExecute) {
-    open_access |= O_RDONLY;
-  }
-  if (desired_access & FileAccess::kGenericAll) {
-    open_access |= O_RDWR;
-  }
-  if (desired_access & FileAccess::kFileReadData) {
-    open_access |= O_RDONLY;
-  }
-  if (desired_access & FileAccess::kFileWriteData) {
-    open_access |= O_WRONLY;
+  // POSIX access modes (O_RDONLY=0, O_WRONLY=1, O_RDWR=2) are mutually
+  // exclusive values, not independent bitmasks; ORing O_RDONLY | O_WRONLY
+  // yields O_WRONLY and breaks read-back on read/write handles.
+  const bool wants_read =
+      (desired_access & (FileAccess::kGenericRead | FileAccess::kGenericExecute |
+                         FileAccess::kGenericAll | FileAccess::kFileReadData)) != 0;
+  const bool wants_write =
+      (desired_access & (FileAccess::kGenericWrite | FileAccess::kGenericAll |
+                         FileAccess::kFileWriteData | FileAccess::kFileAppendData)) != 0;
+  int open_access = O_RDONLY;
+  if (wants_read && wants_write) {
+    open_access = O_RDWR;
+  } else if (wants_write) {
+    open_access = O_WRONLY;
   }
   if (desired_access & FileAccess::kFileAppendData) {
     open_access |= O_APPEND;
