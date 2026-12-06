@@ -289,9 +289,35 @@ DRAW_TELEMETRY_HOOK(4, sub_82464590)
 DRAW_TELEMETRY_OVERRIDE_HOOK(5, sub_82455570)
 DRAW_TELEMETRY_HOOK(6, sub_82444A48)
 DRAW_TELEMETRY_HOOK(7, sub_82444A80)
-DRAW_TELEMETRY_OVERRIDE_HOOK(8, sub_8244C450)
+REX_FUNC(sub_8244C450) {
+  if (TelemetryEnabled()) {
+    RecordDraw(8, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);
+  }
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8244C450(ctx, base);
+    return;
+  }
+  simpsons::native::RecordBeginVertices(base, ctx.r3.u32, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32,
+                                        ctx.r6.u32);
+  if (!simpsons::native_gpu_calls::TrySimpleDraw(
+          simpsons::native_gpu_calls::FunctionAddress(kHooks[8].name), ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_8244C450(ctx, base);
+}
 DRAW_TELEMETRY_OVERRIDE_HOOK(9, sub_8244C970)
-DRAW_TELEMETRY_OVERRIDE_HOOK(10, sub_8244CF78)
+REX_FUNC(sub_8244CF78) {
+  if (TelemetryEnabled()) {
+    RecordDraw(10, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);
+  }
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8244CF78(ctx, base);
+    return;
+  }
+  simpsons::native::RecordNonIndexedDraw(base, ctx.r3.u32, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32,
+                                         ctx.r6.u32);
+  if (!simpsons::native_gpu_calls::TrySimpleDraw(
+          simpsons::native_gpu_calls::FunctionAddress(kHooks[10].name), ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_8244CF78(ctx, base);
+}
 REX_FUNC(sub_8244D360) {
   if (TelemetryEnabled()) {
     RecordDraw(11, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);

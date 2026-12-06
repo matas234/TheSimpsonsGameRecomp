@@ -112,6 +112,10 @@ void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count);
+void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                          uint32_t prim_type, uint32_t start_vertex, uint32_t vertex_count);
+void RecordBeginVertices(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                         uint32_t prim_type, uint32_t vertex_count, uint32_t stride);
 void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_ptr);
 
 // Publishes the completed game-thread scene buffer at the true frame boundary
