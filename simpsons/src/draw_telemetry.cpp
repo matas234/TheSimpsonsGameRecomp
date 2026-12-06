@@ -52,6 +52,7 @@
 #include <rex/ppc.h>
 
 #include "console_mode.h"
+#include "native/scene_capture.h"
 #include "native_gpu_calls.h"
 #include "native_gpu_recomp_overrides.h"
 
@@ -291,7 +292,20 @@ DRAW_TELEMETRY_HOOK(7, sub_82444A80)
 DRAW_TELEMETRY_OVERRIDE_HOOK(8, sub_8244C450)
 DRAW_TELEMETRY_OVERRIDE_HOOK(9, sub_8244C970)
 DRAW_TELEMETRY_OVERRIDE_HOOK(10, sub_8244CF78)
-DRAW_TELEMETRY_OVERRIDE_HOOK(11, sub_8244D360)
+REX_FUNC(sub_8244D360) {
+  if (TelemetryEnabled()) {
+    RecordDraw(11, uint32_t(ctx.lr), ctx.r4.u32, ctx.r5.u32);
+  }
+  if (simpsons::ConsoleAccurateMode()) {
+    __imp__sub_8244D360(ctx, base);
+    return;
+  }
+  simpsons::native::RecordIndexedDrawInActiveScope(base, ctx.r3.u32, uint32_t(ctx.lr), ctx.r4.u32,
+                                                   int32_t(ctx.r5.u32), ctx.r6.u32, ctx.r7.u32);
+  if (!simpsons::native_gpu_calls::TrySimpleDraw(
+          simpsons::native_gpu_calls::FunctionAddress(kHooks[11].name), ctx, base))
+    simpsons::native_gpu_overrides::Run_sub_8244D360(ctx, base);
+}
 DRAW_TELEMETRY_OVERRIDE_HOOK(12, sub_8244D7B8)
 DRAW_TELEMETRY_OVERRIDE_HOOK(13, sub_8244DC30)
 DRAW_TELEMETRY_OVERRIDE_HOOK(14, sub_824529C0)

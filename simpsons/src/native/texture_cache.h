@@ -15,6 +15,7 @@ namespace simpsons::native {
 
 struct CapturedTextureInfo {
   bool valid = false;
+  bool is_physical = false;
   uint32_t raster_addr = 0;
   uint32_t pixels_addr = 0;
   uint32_t allocation_bytes = 0;

@@ -65,9 +65,20 @@ REXCVAR_DEFINE_INT32(native_render_msaa, 4, "GPU",
     .range(1, 8)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(native_render_shadows, true, "GPU",
+                    "Enable real-time 2048x2048 reversed-Z PCF directional shadow map in native "
+                    "scene renderer")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(native_capture_frame_delay, 3, "GPU",
+                     "Number of rendered native frames to wait before writing "
+                     "native_capture_frame_path")
+    .range(1, 600)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_STRING(native_capture_frame_path, "", "GPU",
                       "Optional output BMP path to capture a native rendered frame for parity "
-                      "comparison (written once on frame >= 4)");
+                      "comparison");
 
 namespace simpsons::native {
 
@@ -79,6 +90,7 @@ constexpr uint32_t kMaxDrawsPerFrameUpload = 4096;
 constexpr uint32_t kMaxBonesPerFrameUpload = 16384;
 constexpr uint32_t kUploadRingFrames = 3;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
+constexpr uint32_t kShadowMapSize = 2048;
 
 // EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
 constexpr uint32_t kDeclTypeFloat3 = 0x002A23B9;
@@ -97,10 +109,11 @@ static_assert(sizeof(NativeVertex) == 56);
 
 struct alignas(16) FrameConstants {
   float view_proj[16];
+  float light_view_proj[16];
   float camera_pos[4];
-  float sun_dir[4];
-  float sky_color[4];
-  float ground_color[4];
+  float sun_dir[4];       // xyz=sun_dir, w=shadow_strength
+  float sky_color[4];     // rgb=sky, w=rim_strength
+  float ground_color[4];  // rgb=ground, w=1/shadow_map_size
 };
 
 struct alignas(16) DrawConstants {
@@ -222,6 +235,68 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   proj_out[14] = b;
 }
 
+void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
+                                  float half_extent, float out_vp[16]) {
+  float slen = std::sqrt(sun_dir_in[0] * sun_dir_in[0] + sun_dir_in[1] * sun_dir_in[1] +
+                         sun_dir_in[2] * sun_dir_in[2]);
+  if (slen < 1e-4f) slen = 1.0f;
+  const float sx = sun_dir_in[0] / slen;
+  const float sy = sun_dir_in[1] / slen;
+  const float sz = sun_dir_in[2] / slen;
+  // Forward looks from sun toward scene.
+  const float fx = -sx, fy = -sy, fz = -sz;
+  const float up_ref_x = std::fabs(fy) > 0.98f ? 1.0f : 0.0f;
+  const float up_ref_y = std::fabs(fy) > 0.98f ? 0.0f : 1.0f;
+  const float up_ref_z = 0.0f;
+  // right = normalize(cross(up_ref, fwd))
+  float rx = up_ref_y * fz - up_ref_z * fy;
+  float ry = up_ref_z * fx - up_ref_x * fz;
+  float rz = up_ref_x * fy - up_ref_y * fx;
+  float rlen = std::sqrt(rx * rx + ry * ry + rz * rz);
+  if (rlen < 1e-4f) rlen = 1.0f;
+  rx /= rlen;
+  ry /= rlen;
+  rz /= rlen;
+  // up = cross(fwd, right)
+  const float ux = fy * rz - fz * ry;
+  const float uy = fz * rx - fx * rz;
+  const float uz = fx * ry - fy * rx;
+
+  // Snap target center to shadow-map texel grid in light space to prevent shimmer.
+  const float texel_world = (2.0f * half_extent) / float(kShadowMapSize);
+  const float cx_ls = std::floor((cam_pos[0] * rx + cam_pos[1] * ry + cam_pos[2] * rz) /
+                                 texel_world) *
+                      texel_world;
+  const float cy_ls = std::floor((cam_pos[0] * ux + cam_pos[1] * uy + cam_pos[2] * uz) /
+                                 texel_world) *
+                      texel_world;
+  const float cz_ls = cam_pos[0] * fx + cam_pos[1] * fy + cam_pos[2] * fz;
+  const float eye_x = rx * cx_ls + ux * cy_ls + fx * (cz_ls - 85.0f);
+  const float eye_y = ry * cx_ls + uy * cy_ls + fy * (cz_ls - 85.0f);
+  const float eye_z = rz * cx_ls + uz * cy_ls + fz * (cz_ls - 85.0f);
+
+  float view[16]{};
+  view[0] = rx;  view[1] = ux;  view[2] = fx;  view[3] = 0.0f;
+  view[4] = ry;  view[5] = uy;  view[6] = fy;  view[7] = 0.0f;
+  view[8] = rz;  view[9] = uz;  view[10] = fz; view[11] = 0.0f;
+  view[12] = -(eye_x * rx + eye_y * ry + eye_z * rz);
+  view[13] = -(eye_x * ux + eye_y * uy + eye_z * uz);
+  view[14] = -(eye_x * fx + eye_y * fy + eye_z * fz);
+  view[15] = 1.0f;
+
+  // Orthographic reversed-Z projection: near -> 1.0, far -> 0.0.
+  const float near_z = 1.0f;
+  const float far_z = 220.0f;
+  float proj[16]{};
+  proj[0] = 1.0f / half_extent;
+  proj[5] = 1.0f / half_extent;
+  proj[10] = -1.0f / (far_z - near_z);
+  proj[14] = far_z / (far_z - near_z);
+  proj[15] = 1.0f;
+
+  MulMat4(view, proj, out_vp);
+}
+
 void DecodePackedNormal2_10_10_10(uint32_t word, float out[3]) {
   auto unpack = [](int32_t v) -> float {
     v = (v << 22) >> 22;
@@ -246,6 +321,28 @@ uint16_t LoadBe16(const uint8_t* p) {
   return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
 }
 
+float HalfToFloat(uint16_t h) {
+  const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+  const uint32_t exp = (h >> 10) & 0x1Fu;
+  const uint32_t mant = h & 0x03FFu;
+  uint32_t bits = 0;
+  if (exp == 0) {
+    if (mant == 0) {
+      bits = sign;
+    } else {
+      float f = float(mant) / 1024.0f * (1.0f / 16384.0f);
+      return sign ? -f : f;
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7F800000u | (mant << 13);
+  } else {
+    bits = sign | ((exp + 112u) << 23) | (mant << 13);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+
 // Writes an R10G10B10A2_UNORM readback buffer to a 24-bit uncompressed BMP file.
 bool WriteR10G10B10A2ToBmp(const std::filesystem::path& path, const uint8_t* src, uint32_t width,
                            uint32_t height, uint32_t src_row_pitch) {
@@ -256,7 +353,7 @@ bool WriteR10G10B10A2ToBmp(const std::filesystem::path& path, const uint8_t* src
   }
   FILE* fp = nullptr;
 #if defined(_WIN32)
-  fp = _wfopen(path.c_str(), L"wb");
+  if (_wfopen_s(&fp, path.c_str(), L"wb") != 0) fp = nullptr;
 #else
   fp = std::fopen(path.c_str(), "wb");
 #endif
@@ -317,8 +414,11 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
   }
 
   int32_t pos_offset = -1;
+  uint32_t pos_fmt = 0;
   int32_t nrm_offset = -1;
+  uint32_t nrm_fmt = 0;
   int32_t uv_offset = -1;
+  uint32_t uv_fmt = 0;
   int32_t weight_offset = -1;
   uint32_t weight_fmt = 0;
   int32_t idx_offset = -1;
@@ -335,15 +435,24 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     if (stream != 0 || offset >= m.vertex_stride) {
       continue;
     }
-    if (semantic == 0x00000000u && native_type == kDeclTypeFloat3 &&
-        offset + 12 <= m.vertex_stride) {
-      pos_offset = int32_t(offset);
-    } else if (semantic == 0x00030000u && native_type == kDeclTypeNormal2_10_10_10 &&
-               offset + 4 <= m.vertex_stride) {
-      nrm_offset = int32_t(offset);
-    } else if (semantic == 0x00050000u && native_type == kDeclTypeFloat2 &&
-               offset + 8 <= m.vertex_stride) {
-      uv_offset = int32_t(offset);
+    if (semantic == 0x00000000u && (fmt == 57 || fmt == 38 || fmt == 32)) {
+      const uint32_t sz = fmt == 57 ? 12u : (fmt == 38 ? 16u : 8u);
+      if (offset + sz <= m.vertex_stride) {
+        pos_offset = int32_t(offset);
+        pos_fmt = fmt;
+      }
+    } else if (semantic == 0x00030000u && (fmt == 7 || fmt == 57 || fmt == 32)) {
+      const uint32_t sz = fmt == 7 ? 4u : (fmt == 57 ? 12u : 8u);
+      if (offset + sz <= m.vertex_stride) {
+        nrm_offset = int32_t(offset);
+        nrm_fmt = fmt;
+      }
+    } else if (semantic == 0x00050000u && (fmt == 37 || fmt == 31 || fmt == 25)) {
+      const uint32_t sz = fmt == 37 ? 8u : 4u;
+      if (offset + sz <= m.vertex_stride) {
+        uv_offset = int32_t(offset);
+        uv_fmt = fmt;
+      }
     } else if (semantic == 0x00010000u && (fmt == 6 || fmt == 26 || fmt == 38)) {
       const uint32_t sz = fmt == 6 ? 4u : (fmt == 26 ? 8u : 16u);
       if (offset + sz <= m.vertex_stride) {
@@ -366,16 +475,31 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     return false;
   }
 
-  const uint32_t total_ib_indices = m.index_byte_size / 2;
-  const bool is_strip = (draw.prim_type == 5 || draw.prim_type == 6);
-  const uint32_t needed_indices = is_strip ? (draw.prim_count + 2) : (draw.prim_count * 3);
-  if (draw.start_index + needed_indices > total_ib_indices) {
+  // Xbox 360 D3DDevice_DrawIndexedVertices (sub_8244D360) passes index_count in r7
+  // (submesh + 24), NOT primitive count.
+  const bool index32 = ((m.index_format & 0x80000000u) != 0) || m.index_format == 102u;
+  const uint32_t idx_stride = index32 ? 4u : 2u;
+  const uint32_t total_ib_indices = m.index_byte_size / idx_stride;
+  const uint32_t needed_indices = draw.prim_count;
+  if (needed_indices < 3 || draw.start_index + needed_indices > total_ib_indices) {
     return false;
   }
 
   const uint8_t* ib_host = GuestToHost(base, m.index_bytes_addr);
+  auto read_index = [&](uint32_t idx_pos) -> uint32_t {
+    const uint8_t* p = ib_host + idx_pos * idx_stride;
+    if (index32) {
+      return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) |
+             uint32_t(p[3]);
+    }
+    return LoadBe16(p);
+  };
+  const uint32_t restart_idx = index32 ? 0xFFFFFFFFu : 0xFFFFu;
+  const bool is_strip = (draw.prim_type == 5 || draw.prim_type == 6);
+  const bool is_quad = (draw.prim_type == 13);
+
   indices_out.clear();
-  indices_out.reserve(draw.prim_count * 3);
+  indices_out.reserve(needed_indices * (is_strip ? 3u : 1u));
 
   auto push_tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
     if (i0 == i1 || i1 == i2 || i0 == i2) return;
@@ -390,8 +514,8 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     uint32_t run = 0;
     uint32_t prev2 = 0, prev1 = 0;
     for (uint32_t k = 0; k < needed_indices; ++k) {
-      const uint16_t raw = LoadBe16(ib_host + (draw.start_index + k) * 2);
-      if (raw == 0xFFFFu) {
+      const uint32_t raw = read_index(draw.start_index + k);
+      if (raw == restart_idx) {
         run = 0;
         parity = false;
         continue;
@@ -415,12 +539,24 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
       prev1 = idx;
       ++run;
     }
+  } else if (is_quad) {
+    const uint32_t quads = needed_indices / 4u;
+    for (uint32_t q = 0; q < quads; ++q) {
+      const int64_t a = int64_t(read_index(draw.start_index + q * 4 + 0)) + draw.base_vertex;
+      const int64_t b = int64_t(read_index(draw.start_index + q * 4 + 1)) + draw.base_vertex;
+      const int64_t c = int64_t(read_index(draw.start_index + q * 4 + 2)) + draw.base_vertex;
+      const int64_t d = int64_t(read_index(draw.start_index + q * 4 + 3)) + draw.base_vertex;
+      if (a >= 0 && b >= 0 && c >= 0 && d >= 0) {
+        push_tri(uint32_t(a), uint32_t(b), uint32_t(c));
+        push_tri(uint32_t(a), uint32_t(c), uint32_t(d));
+      }
+    }
   } else {
-    for (uint32_t t = 0; t < draw.prim_count; ++t) {
-      const uint32_t off = (draw.start_index + t * 3) * 2;
-      const int64_t a = int64_t(LoadBe16(ib_host + off + 0)) + draw.base_vertex;
-      const int64_t b = int64_t(LoadBe16(ib_host + off + 2)) + draw.base_vertex;
-      const int64_t c = int64_t(LoadBe16(ib_host + off + 4)) + draw.base_vertex;
+    const uint32_t tris = needed_indices / 3u;
+    for (uint32_t t = 0; t < tris; ++t) {
+      const int64_t a = int64_t(read_index(draw.start_index + t * 3 + 0)) + draw.base_vertex;
+      const int64_t b = int64_t(read_index(draw.start_index + t * 3 + 1)) + draw.base_vertex;
+      const int64_t c = int64_t(read_index(draw.start_index + t * 3 + 2)) + draw.base_vertex;
       if (a >= 0 && b >= 0 && c >= 0) {
         push_tri(uint32_t(a), uint32_t(b), uint32_t(c));
       }
@@ -434,19 +570,47 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
   for (uint32_t v = 0; v < vert_count; ++v) {
     const uint32_t va = m.vertex_bytes_addr + v * m.vertex_stride;
     auto& dst = verts_out[v];
-    dst.pos[0] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 0);
-    dst.pos[1] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 4);
-    dst.pos[2] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 8);
+    if (pos_fmt == 32) {
+      const uint8_t* p = GuestToHost(base, va + uint32_t(pos_offset));
+      dst.pos[0] = HalfToFloat(LoadBe16(p + 0));
+      dst.pos[1] = HalfToFloat(LoadBe16(p + 2));
+      dst.pos[2] = HalfToFloat(LoadBe16(p + 4));
+    } else {
+      dst.pos[0] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 0);
+      dst.pos[1] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 4);
+      dst.pos[2] = LoadGuestFloat(base, va + uint32_t(pos_offset) + 8);
+    }
     if (nrm_offset >= 0) {
-      DecodePackedNormal2_10_10_10(LoadGuestU32(base, va + uint32_t(nrm_offset)), dst.normal);
+      if (nrm_fmt == 7) {
+        DecodePackedNormal2_10_10_10(LoadGuestU32(base, va + uint32_t(nrm_offset)), dst.normal);
+      } else if (nrm_fmt == 57) {
+        dst.normal[0] = LoadGuestFloat(base, va + uint32_t(nrm_offset) + 0);
+        dst.normal[1] = LoadGuestFloat(base, va + uint32_t(nrm_offset) + 4);
+        dst.normal[2] = LoadGuestFloat(base, va + uint32_t(nrm_offset) + 8);
+      } else {
+        const uint8_t* p = GuestToHost(base, va + uint32_t(nrm_offset));
+        dst.normal[0] = HalfToFloat(LoadBe16(p + 0));
+        dst.normal[1] = HalfToFloat(LoadBe16(p + 2));
+        dst.normal[2] = HalfToFloat(LoadBe16(p + 4));
+      }
     } else {
       dst.normal[0] = 0.0f;
       dst.normal[1] = 1.0f;
       dst.normal[2] = 0.0f;
     }
     if (uv_offset >= 0) {
-      dst.uv[0] = LoadGuestFloat(base, va + uint32_t(uv_offset) + 0);
-      dst.uv[1] = LoadGuestFloat(base, va + uint32_t(uv_offset) + 4);
+      if (uv_fmt == 37) {
+        dst.uv[0] = LoadGuestFloat(base, va + uint32_t(uv_offset) + 0);
+        dst.uv[1] = LoadGuestFloat(base, va + uint32_t(uv_offset) + 4);
+      } else if (uv_fmt == 31) {
+        const uint8_t* p = GuestToHost(base, va + uint32_t(uv_offset));
+        dst.uv[0] = HalfToFloat(LoadBe16(p + 0));
+        dst.uv[1] = HalfToFloat(LoadBe16(p + 2));
+      } else {
+        const uint8_t* p = GuestToHost(base, va + uint32_t(uv_offset));
+        dst.uv[0] = float(int16_t(LoadBe16(p + 0))) / 32767.0f;
+        dst.uv[1] = float(int16_t(LoadBe16(p + 2))) / 32767.0f;
+      }
     } else {
       dst.uv[0] = 0.0f;
       dst.uv[1] = 0.0f;
@@ -478,10 +642,12 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
 
     if (idx_offset >= 0) {
       const uint8_t* bi = GuestToHost(base, va + uint32_t(idx_offset));
-      dst.indices[0] = bi[0];
-      dst.indices[1] = bi[1];
-      dst.indices[2] = bi[2];
-      dst.indices[3] = bi[3];
+      // Xbox 360 D3DDECLTYPE_UBYTE4 (0x001A2286, ENDIAN_8IN32) stores components
+      // as big-endian 0xWWZZYYXX: x=bi[3], y=bi[2], z=bi[1], w=bi[0].
+      dst.indices[0] = bi[3];
+      dst.indices[1] = bi[2];
+      dst.indices[2] = bi[1];
+      dst.indices[3] = bi[0];
     } else {
       dst.indices[0] = dst.indices[1] = dst.indices[2] = dst.indices[3] = 0;
     }
@@ -559,28 +725,29 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return false;
     }
 
-    // 1. Scene binding layout: b0 FrameCB, b1 DrawCB, t0 AlbedoTex, t1 BoneBuffer, s0 AnisoWrap
-    const nrhi::BindingParam scene_params[4] = {
+    // 1. Scene binding layout:
+    //    param 0 = b0 FrameCB, param 1 = b1 DrawCB, param 2 = t0 AlbedoTex,
+    //    param 3 = t1 BoneBuffer, param 4 = t2 ShadowMap,
+    //    s0 = AnisoWrap albedo, s1 = LinearClamp comparison shadow PCF
+    const nrhi::BindingParam scene_params[5] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kConstantBuffer, 1, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel},
         {nrhi::BindingParamKind::kBufferSrv, 1, 0, 1, nrhi::Visibility::kVertex},
+        {nrhi::BindingParamKind::kTextureTable, 2, 0, 1, nrhi::Visibility::kPixel},
     };
-    const nrhi::StaticSamplerDesc scene_sampler{0,
-                                                0,
-                                                nrhi::Filter::kAnisotropic,
-                                                nrhi::AddressMode::kWrap,
-                                                nrhi::AddressMode::kWrap,
-                                                nrhi::AddressMode::kWrap,
-                                                8,
-                                                false,
-                                                nrhi::CompareFunc::kAlways,
-                                                nrhi::Visibility::kPixel};
+    const nrhi::StaticSamplerDesc scene_samplers[2] = {
+        {0, 0, nrhi::Filter::kAnisotropic, nrhi::AddressMode::kWrap, nrhi::AddressMode::kWrap,
+         nrhi::AddressMode::kWrap, 8, false, nrhi::CompareFunc::kAlways, nrhi::Visibility::kPixel},
+        {1, 0, nrhi::Filter::kLinear, nrhi::AddressMode::kClamp, nrhi::AddressMode::kClamp,
+         nrhi::AddressMode::kClamp, 1, true, nrhi::CompareFunc::kGreaterEqual,
+         nrhi::Visibility::kPixel},
+    };
     nrhi::BindingLayoutDesc scene_ld{};
     scene_ld.params = scene_params;
-    scene_ld.param_count = 4;
-    scene_ld.samplers = &scene_sampler;
-    scene_ld.sampler_count = 1;
+    scene_ld.param_count = 5;
+    scene_ld.samplers = scene_samplers;
+    scene_ld.sampler_count = 2;
     scene_layout_ = device_->CreateBindingLayout(scene_ld);
     if (!scene_layout_) {
       Shutdown();
@@ -627,6 +794,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return device_->CreateShader(sd);
     };
 
+    shadow_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kSceneHlsl,
+                             sizeof(shaders::kSceneHlsl) - 1, "vs_shadow", shaders::kShadowVsGlsl,
+                             sizeof(shaders::kShadowVsGlsl) - 1);
     scene_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kSceneHlsl,
                             sizeof(shaders::kSceneHlsl) - 1, "vs_main", shaders::kSceneVsGlsl,
                             sizeof(shaders::kSceneVsGlsl) - 1);
@@ -639,13 +809,54 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kCompositeHlsl,
                            sizeof(shaders::kCompositeHlsl) - 1, "ps_composite",
                            shaders::kCompositePsGlsl, sizeof(shaders::kCompositePsGlsl) - 1);
-    if (!scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_) {
+    if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_) {
       REXGPU_ERROR("SimpsonsNativeRenderer: shader creation failed");
       Shutdown();
       return false;
     }
 
-    // 4. Composite pipeline (scene pipelines are created per MSAA sample count on demand)
+    // 4. Shadow depth-only pipeline + Composite pipeline
+    const nrhi::VertexAttr shadow_attrs[6] = {
+        {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
+        {"NORMAL", 0, 1, nrhi::Format::kR32G32B32_FLOAT, 0, 12},
+        {"TEXCOORD", 0, 2, nrhi::Format::kR32G32_FLOAT, 0, 24},
+        {"BLENDWEIGHT", 0, 3, nrhi::Format::kR32G32B32A32_FLOAT, 0, 32},
+        {"BLENDINDICES", 0, 4, nrhi::Format::kR8G8B8A8_UINT, 0, 48},
+        {"COLOR", 0, 5, nrhi::Format::kR8G8B8A8_UNORM, 0, 52},
+    };
+    nrhi::GraphicsPipelineDesc shadow_pd{};
+    shadow_pd.layout = scene_layout_;
+    shadow_pd.vertex_shader = shadow_vs_;
+    shadow_pd.pixel_shader = nullptr;
+    shadow_pd.vertex_attrs = shadow_attrs;
+    shadow_pd.vertex_attr_count = 6;
+    shadow_pd.vertex_strides[0] = sizeof(NativeVertex);
+    shadow_pd.vertex_stride_count = 1;
+    shadow_pd.cull_mode = nrhi::CullMode::kNone;
+    shadow_pd.depth_stencil.depth_test = true;
+    shadow_pd.depth_stencil.depth_write = true;
+    shadow_pd.depth_stencil.depth_func = nrhi::CompareFunc::kGreaterEqual;  // Reversed-Z!
+    shadow_pd.depth_stencil.depth_bias = -100;
+    shadow_pd.depth_stencil.slope_scaled_depth_bias = -1.5f;
+    shadow_pd.color_format_count = 0;
+    shadow_pd.depth_format = nrhi::Format::kD32_FLOAT;
+    shadow_pd.sample_count = 1;
+    shadow_pipeline_ = device_->CreateGraphicsPipeline(shadow_pd);
+
+    nrhi::TextureDesc shadow_td{};
+    shadow_td.width = kShadowMapSize;
+    shadow_td.height = kShadowMapSize;
+    shadow_td.format = nrhi::Format::kD32_FLOAT;
+    shadow_td.usage = nrhi::kTextureUsageDepthStencil;
+    shadow_td.initial_state = nrhi::ResourceState::kCommon;
+    shadow_tex_ = device_->CreateTexture(shadow_td);
+    if (shadow_tex_) {
+      nrhi::TextureViewDesc svd{};
+      svd.texture = shadow_tex_;
+      svd.format = nrhi::Format::kD32_FLOAT;
+      shadow_view_ = device_->CreateTextureView(svd);
+    }
+
     nrhi::GraphicsPipelineDesc comp_pd{};
     comp_pd.layout = composite_layout_;
     comp_pd.vertex_shader = comp_vs_;
@@ -656,7 +867,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
     comp_pd.color_format_count = 1;
     composite_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
-    if (!composite_pipeline_ || !GetOrCreateScenePipeline(1)) {
+    if (!shadow_pipeline_ || !shadow_tex_ || !shadow_view_ || !composite_pipeline_ ||
+        !GetOrCreateScenePipeline(1, false) || !GetOrCreateScenePipeline(1, true)) {
       REXGPU_ERROR("SimpsonsNativeRenderer: pipeline creation failed");
       Shutdown();
       return false;
@@ -687,8 +899,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       pending_capture_path_ = cap_path;
       capture_requested_ = true;
     }
-    REXGPU_INFO("SimpsonsNativeRenderer initialized on {} backend (textures + GPU skinning + MSAA)",
-                device_->backend() == nrhi::Backend::kD3D12 ? "Direct3D 12" : "Vulkan");
+    REXGPU_INFO(
+        "SimpsonsNativeRenderer initialized on {} backend (textures + GPU skinning + 2048px PCF "
+        "shadows + alpha sort + MSAA)",
+        device_->backend() == nrhi::Backend::kD3D12 ? "Direct3D 12" : "Vulkan");
     return true;
   }
 
@@ -738,15 +952,33 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         p = nullptr;
       }
     }
+    for (auto& p : alpha_pipelines_) {
+      if (p) {
+        device_->DestroyGraphicsPipeline(p);
+        p = nullptr;
+      }
+    }
+    if (shadow_view_) {
+      device_->DestroyTextureView(shadow_view_);
+      shadow_view_ = nullptr;
+    }
+    if (shadow_tex_) {
+      device_->DestroyTexture(shadow_tex_);
+      shadow_tex_ = nullptr;
+    }
+    shadow_initialized_ = false;
+    device_->DestroyGraphicsPipeline(shadow_pipeline_);
     device_->DestroyGraphicsPipeline(composite_pipeline_);
+    device_->DestroyShader(shadow_vs_);
     device_->DestroyShader(scene_vs_);
     device_->DestroyShader(scene_ps_);
     device_->DestroyShader(comp_vs_);
     device_->DestroyShader(comp_ps_);
     device_->DestroyBindingLayout(scene_layout_);
     device_->DestroyBindingLayout(composite_layout_);
+    shadow_pipeline_ = nullptr;
     composite_pipeline_ = nullptr;
-    scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = nullptr;
+    shadow_vs_ = scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = nullptr;
     scene_layout_ = composite_layout_ = nullptr;
     device_ = nullptr;
   }
@@ -771,8 +1003,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     if (!hdr_tex_ || !edge_tex_ || !depth_tex_) {
       return false;
     }
-    nrhi::Pipeline* active_scene_pipe = GetOrCreateScenePipeline(active_msaa_);
-    if (!active_scene_pipe) {
+    nrhi::Pipeline* active_scene_pipe = GetOrCreateScenePipeline(active_msaa_, false);
+    nrhi::Pipeline* active_alpha_pipe = GetOrCreateScenePipeline(active_msaa_, true);
+    if (!active_scene_pipe || !active_alpha_pipe) {
       return false;
     }
 
@@ -868,10 +1101,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       fcb.camera_pos[2] = cz;
       fcb.camera_pos[3] = 1.0f;
     }
+    const bool shadows_enabled =
+        REXCVAR_GET(native_render_shadows) && shadow_pipeline_ && shadow_tex_ && shadow_view_;
     fcb.sun_dir[0] = 0.45f;
     fcb.sun_dir[1] = 0.78f;
     fcb.sun_dir[2] = 0.42f;
-    fcb.sun_dir[3] = 2.0f;
+    fcb.sun_dir[3] = shadows_enabled ? 0.65f : 0.0f;
     fcb.sky_color[0] = 0.45f;
     fcb.sky_color[1] = 0.78f;
     fcb.sky_color[2] = 1.0f;
@@ -879,23 +1114,137 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     fcb.ground_color[0] = 0.35f;
     fcb.ground_color[1] = 0.48f;
     fcb.ground_color[2] = 0.25f;
-    fcb.ground_color[3] = float(frame.frame_index) * (1.0f / 60.0f);
+    fcb.ground_color[3] = 1.0f / float(kShadowMapSize);
+    BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, has_game_scene ? 48.0f : 6.0f,
+                                 fcb.light_view_proj);
     std::memcpy(cb_ptr + 0, &fcb, sizeof(fcb));
 
-    // Pre-upload any newly encountered EA textures and meshes BEFORE opening the
-    // Vulkan render pass so copies don't split the scene pass mid-frame!
-    std::vector<std::pair<CachedGpuMesh*, nrhi::TextureView*>> prepared_draws;
+    // Pre-upload any newly encountered EA textures and meshes BEFORE opening any
+    // render pass so copies don't split passes mid-frame.
+    struct PreparedDraw {
+      size_t scene_index = 0;
+      uint32_t cb_slot = 0;
+      CachedGpuMesh* mesh = nullptr;
+      nrhi::TextureView* tex = nullptr;
+      float view_depth_sq = 0.0f;
+      bool transparent = false;
+      bool casts_shadow = true;
+    };
+    std::vector<PreparedDraw> opaque_draws;
+    std::vector<PreparedDraw> alpha_draws;
+    uint32_t draw_slot = 0;
+    uint32_t skinned_draws = 0;
+    uint32_t textured_draws = 0;
+    uint32_t total_tris = 0;
     if (has_game_scene) {
-      prepared_draws.reserve(scene.draws.size());
-      for (const auto& item : scene.draws) {
-        if (prepared_draws.size() >= kMaxDrawsPerFrameUpload) break;
+      opaque_draws.reserve(scene.draws.size());
+      for (size_t i = 0; i < scene.draws.size(); ++i) {
+        if (draw_slot >= kMaxDrawsPerFrameUpload) break;
+        const auto& item = scene.draws[i];
         CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
         nrhi::TextureView* tex_view = texture_cache_.GetOrUpload(cmd, item.albedo_tex);
-        prepared_draws.push_back({gpu_mesh, tex_view});
+        if (!gpu_mesh || gpu_mesh->failed || !gpu_mesh->vb || !gpu_mesh->ib ||
+            gpu_mesh->index_count == 0) {
+          continue;
+        }
+        DrawConstants dcb{};
+        std::memcpy(dcb.world, item.world.data(), sizeof(dcb.world));
+        std::memcpy(dcb.base_color, item.base_color, sizeof(dcb.base_color));
+        dcb.object_meta[0] = float((item.object_id % 251) + 1) / 255.0f;
+        dcb.object_meta[1] = item.alpha_cutout;
+        dcb.object_meta[2] = 0.0f;
+        const bool apply_skin =
+            item.skinned && item.bone_count > 0 && gpu_mesh->has_skin_attrs &&
+            (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
+        dcb.object_meta[3] = apply_skin ? float(item.bone_offset) : 0.0f;
+        dcb.skin_meta[0] = apply_skin ? float(item.bone_count) : 0.0f;
+        if (apply_skin) ++skinned_draws;
+        if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;
+
+        const uint64_t cb_off = uint64_t(kCbStride) * (2 + draw_slot);
+        std::memcpy(cb_ptr + cb_off, &dcb, sizeof(dcb));
+
+        const float dx = item.world[12] - fcb.camera_pos[0];
+        const float dy = item.world[13] - fcb.camera_pos[1];
+        const float dz = item.world[14] - fcb.camera_pos[2];
+        PreparedDraw pd{i,
+                        draw_slot,
+                        gpu_mesh,
+                        tex_view ? tex_view : texture_cache_.white_view(),
+                        dx * dx + dy * dy + dz * dz,
+                        item.is_transparent,
+                        item.casts_shadow};
+        if (pd.transparent) {
+          alpha_draws.push_back(pd);
+        } else {
+          opaque_draws.push_back(pd);
+        }
+        total_tris += gpu_mesh->index_count / 3;
+        ++draw_slot;
       }
+      // Sort transparent draws back-to-front by distance from camera.
+      std::sort(alpha_draws.begin(), alpha_draws.end(),
+                [](const PreparedDraw& a, const PreparedDraw& b) {
+                  return a.view_depth_sq > b.view_depth_sq;
+                });
     } else {
-      // Ensure 1x1 white fallback texture is uploaded before the render pass.
       texture_cache_.GetOrUpload(cmd, {});
+      if (test_vb_ && test_ib_) {
+        const float spin = float(frame.frame_index) * 0.015f;
+        const float cs = std::cos(spin), sn = std::sin(spin);
+        DrawConstants dcb{};
+        const float world[16] = {cs, 0, sn, 0, 0, 1, 0, 0, -sn, 0, cs, 0, 0, 0, 0, 1};
+        std::memcpy(dcb.world, world, sizeof(world));
+        dcb.base_color[0] = 0.98f;
+        dcb.base_color[1] = 0.45f;
+        dcb.base_color[2] = 0.68f;
+        dcb.base_color[3] = 1.0f;
+        dcb.object_meta[0] = 0.5f;
+        std::memcpy(cb_ptr + uint64_t(kCbStride) * 2, &dcb, sizeof(dcb));
+        total_tris = uint32_t(test_indices_.size() / 3);
+        draw_slot = 1;
+      }
+    }
+
+    // ---- Pass 0: Real-Time 2048x2048 Reversed-Z Directional Shadow Map ----
+    if (shadow_tex_ && shadow_view_) {
+      const nrhi::ResourceState prev_shadow = shadow_initialized_
+                                                  ? nrhi::ResourceState::kPixelShaderResource
+                                                  : nrhi::ResourceState::kCommon;
+      cmd->Transition(shadow_tex_, prev_shadow, nrhi::ResourceState::kDepthWrite);
+      cmd->SetRenderTargets(nullptr, 0, shadow_tex_);
+      cmd->ClearDepthStencil(shadow_tex_, 0.0f);  // Reversed-Z far = 0.0
+      if (shadows_enabled && (!opaque_draws.empty() || (!has_game_scene && test_vb_ && test_ib_))) {
+        cmd->SetViewport(0.0f, 0.0f, float(kShadowMapSize), float(kShadowMapSize), 0.0f, 1.0f);
+        cmd->SetScissor(0, 0, int32_t(kShadowMapSize), int32_t(kShadowMapSize));
+        cmd->SetBindingLayout(scene_layout_);
+        cmd->SetPipeline(shadow_pipeline_);
+        cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+        cmd->SetConstantBuffer(0, cb_buf, 0, sizeof(FrameConstants));
+        cmd->SetBufferSrv(3, bone_buf, 0, bone_upload_bytes);
+        if (has_game_scene) {
+          for (const auto& pd : opaque_draws) {
+            if (!pd.casts_shadow) continue;
+            const uint64_t cb_off = uint64_t(kCbStride) * (2 + pd.cb_slot);
+            cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
+            cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
+                                 uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
+            cmd->SetIndexBuffer(pd.mesh->ib, 0, uint64_t(pd.mesh->index_count) * sizeof(uint32_t),
+                                true);
+            cmd->DrawIndexed(pd.mesh->index_count, 0, 0);
+          }
+        } else if (test_vb_ && test_ib_) {
+          cmd->SetConstantBuffer(1, cb_buf, uint64_t(kCbStride) * 2, sizeof(DrawConstants));
+          cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
+                               uint64_t(test_verts_.size()) * sizeof(NativeVertex));
+          cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
+          cmd->DrawIndexed(uint32_t(test_indices_.size()), 0, 0);
+        }
+      }
+      cmd->SetRenderTargets(nullptr, 0, nullptr);
+      cmd->Transition(shadow_tex_, nrhi::ResourceState::kDepthWrite,
+                      nrhi::ResourceState::kPixelShaderResource);
+      shadow_initialized_ = true;
     }
 
     // ---- Pass 1: 3D Textured Cel-Shaded Reversed-Z Scene (1x or MSAA 2x/4x/8x) ----
@@ -934,69 +1283,49 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
     cmd->SetConstantBuffer(0, cb_buf, 0, sizeof(FrameConstants));
     cmd->SetBufferSrv(3, bone_buf, 0, bone_upload_bytes);
+    nrhi::TextureView* shadow_srv[1] = {shadow_view_};
+    cmd->SetTextureTable(4, shadow_srv, 1);
 
-    uint32_t draw_slot = 0;
-    uint32_t skinned_draws = 0;
-    uint32_t total_tris = 0;
-    if (has_game_scene) {
-      for (size_t i = 0; i < prepared_draws.size(); ++i) {
-        const auto& item = scene.draws[i];
-        CachedGpuMesh* gpu_mesh = prepared_draws[i].first;
-        nrhi::TextureView* tex_view = prepared_draws[i].second;
-        if (!gpu_mesh || gpu_mesh->failed || !gpu_mesh->vb || !gpu_mesh->ib ||
-            gpu_mesh->index_count == 0) {
-          continue;
-        }
-        DrawConstants dcb{};
-        std::memcpy(dcb.world, item.world.data(), sizeof(dcb.world));
-        std::memcpy(dcb.base_color, item.base_color, sizeof(dcb.base_color));
-        dcb.object_meta[0] = float((item.object_id % 251) + 1) / 255.0f;
-        dcb.object_meta[1] = 0.0f;
-        dcb.object_meta[2] = 0.0f;
-        const bool apply_skin =
-            item.skinned && item.bone_count > 0 && gpu_mesh->has_skin_attrs &&
-            (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
-        dcb.object_meta[3] = apply_skin ? float(item.bone_offset) : 0.0f;
-        dcb.skin_meta[0] = apply_skin ? float(item.bone_count) : 0.0f;
-        if (apply_skin) ++skinned_draws;
-
-        const uint64_t cb_off = uint64_t(kCbStride) * (2 + draw_slot);
-        std::memcpy(cb_ptr + cb_off, &dcb, sizeof(dcb));
-
+    auto emit_draws = [&](const std::vector<PreparedDraw>& list) {
+      for (const auto& pd : list) {
+        const uint64_t cb_off = uint64_t(kCbStride) * (2 + pd.cb_slot);
         cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
-        nrhi::TextureView* albedo[1] = {tex_view ? tex_view : texture_cache_.white_view()};
+        nrhi::TextureView* albedo[1] = {pd.tex};
         cmd->SetTextureTable(2, albedo, 1);
-        cmd->SetVertexBuffer(0, gpu_mesh->vb, 0, sizeof(NativeVertex),
-                             uint64_t(gpu_mesh->vertex_count) * sizeof(NativeVertex));
-        cmd->SetIndexBuffer(gpu_mesh->ib, 0, uint64_t(gpu_mesh->index_count) * sizeof(uint32_t),
+        cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
+                             uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
+        cmd->SetIndexBuffer(pd.mesh->ib, 0, uint64_t(pd.mesh->index_count) * sizeof(uint32_t),
                             true);
-        cmd->DrawIndexed(gpu_mesh->index_count, 0, 0);
-        total_tris += gpu_mesh->index_count / 3;
-        ++draw_slot;
+        cmd->DrawIndexed(pd.mesh->index_count, 0, 0);
+      }
+    };
+
+    if (has_game_scene) {
+      // Pass 1A: Opaque + Alpha-Cutout meshes (depth write ON)
+      emit_draws(opaque_draws);
+      // Pass 1B: Back-to-front sorted Alpha-Blended meshes (depth write OFF)
+      if (!alpha_draws.empty()) {
+        cmd->SetPipeline(active_alpha_pipe);
+        emit_draws(alpha_draws);
+      }
+      if (!logged_first_game_frame_ && native_frames_rendered_ >= 5) {
+        logged_first_game_frame_ = true;
+        REXGPU_INFO(
+            "SimpsonsNativeRenderer live 3D summary ({}): captured={} drawn={} (opaque={}, "
+            "alpha={}, textured={}, skinned={}), tris={}, cached_tex={}, cam=({:.1f},{:.1f},{:.1f})",
+            device_->backend() == nrhi::Backend::kD3D12 ? "D3D12" : "Vulkan", scene.draws.size(),
+            draw_slot, opaque_draws.size(), alpha_draws.size(), textured_draws, skinned_draws,
+            total_tris, texture_cache_.cached_count(), fcb.camera_pos[0], fcb.camera_pos[1],
+            fcb.camera_pos[2]);
       }
     } else if (test_vb_ && test_ib_) {
-      const float spin = float(frame.frame_index) * 0.015f;
-      const float cs = std::cos(spin), sn = std::sin(spin);
-      DrawConstants dcb{};
-      const float world[16] = {cs, 0, sn, 0, 0, 1, 0, 0, -sn, 0, cs, 0, 0, 0, 0, 1};
-      std::memcpy(dcb.world, world, sizeof(world));
-      dcb.base_color[0] = 0.98f;
-      dcb.base_color[1] = 0.45f;
-      dcb.base_color[2] = 0.68f;
-      dcb.base_color[3] = 1.0f;
-      dcb.object_meta[0] = 0.5f;
-      const uint64_t cb_off = uint64_t(kCbStride) * 2;
-      std::memcpy(cb_ptr + cb_off, &dcb, sizeof(dcb));
-
-      cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
+      cmd->SetConstantBuffer(1, cb_buf, uint64_t(kCbStride) * 2, sizeof(DrawConstants));
       nrhi::TextureView* albedo[1] = {texture_cache_.white_view()};
       cmd->SetTextureTable(2, albedo, 1);
       cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
                            uint64_t(test_verts_.size()) * sizeof(NativeVertex));
       cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
       cmd->DrawIndexed(uint32_t(test_indices_.size()), 0, 0);
-      total_tris = uint32_t(test_indices_.size() / 3);
-      draw_slot = 1;
     }
 
     // Resolve MSAA -> 1x HDR + Edge targets when MSAA > 1.
@@ -1059,7 +1388,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     bool issued_capture = false;
     {
       std::lock_guard<std::mutex> lock(capture_mutex_);
-      if (capture_requested_ && !readback_in_flight_ && native_frames_rendered_ >= 3 &&
+      const uint64_t min_delay = uint64_t(std::max(1, REXCVAR_GET(native_capture_frame_delay)));
+      if (capture_requested_ && !readback_in_flight_ && native_frames_rendered_ >= min_delay &&
           !pending_capture_path_.empty()) {
         const uint32_t pitch =
             (frame.output_width * 4u + (nrhi::kRowPitchAlignment - 1u)) &
@@ -1121,9 +1451,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     readback_in_flight_ = false;
   }
 
-  nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples) {
+  nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples, bool alpha_blend) {
     const uint32_t slot = MsaaSlot(samples);
-    if (scene_pipelines_[slot]) return scene_pipelines_[slot];
+    nrhi::Pipeline*& slot_ref = alpha_blend ? alpha_pipelines_[slot] : scene_pipelines_[slot];
+    if (slot_ref) return slot_ref;
 
     const nrhi::VertexAttr attrs[6] = {
         {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
@@ -1143,15 +1474,28 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     pd.vertex_stride_count = 1;
     pd.cull_mode = nrhi::CullMode::kNone;
     pd.depth_stencil.depth_test = true;
-    pd.depth_stencil.depth_write = true;
+    pd.depth_stencil.depth_write = !alpha_blend;
     pd.depth_stencil.depth_func = nrhi::CompareFunc::kGreaterEqual;  // Reversed-Z!
     pd.color_formats[0] = nrhi::Format::kR16G16B16A16_FLOAT;
     pd.color_formats[1] = nrhi::Format::kR8G8B8A8_UNORM;
     pd.color_format_count = 2;
+    if (alpha_blend) {
+      pd.blend[0].enabled = true;
+      pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
+      pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
+      pd.blend[0].color_op = nrhi::BlendOp::kAdd;
+      pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
+      pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
+      pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
+      pd.blend[0].write_mask = 0xF;
+      // Preserve opaque object-ID/normal ink edges behind transparent geometry.
+      pd.blend[1].enabled = false;
+      pd.blend[1].write_mask = 0x0;
+    }
     pd.depth_format = nrhi::Format::kD32_FLOAT;
     pd.sample_count = samples;
-    scene_pipelines_[slot] = device_->CreateGraphicsPipeline(pd);
-    return scene_pipelines_[slot];
+    slot_ref = device_->CreateGraphicsPipeline(pd);
+    return slot_ref;
   }
 
   void EnsureTargets(uint32_t width, uint32_t height, uint32_t samples) {
@@ -1341,12 +1685,20 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   NativeTextureCache texture_cache_;
   nrhi::BindingLayout* scene_layout_ = nullptr;
   nrhi::BindingLayout* composite_layout_ = nullptr;
+  nrhi::Shader* shadow_vs_ = nullptr;
   nrhi::Shader* scene_vs_ = nullptr;
   nrhi::Shader* scene_ps_ = nullptr;
   nrhi::Shader* comp_vs_ = nullptr;
   nrhi::Shader* comp_ps_ = nullptr;
-  nrhi::Pipeline* scene_pipelines_[4]{};  // 1x, 2x, 4x, 8x
+  nrhi::Pipeline* shadow_pipeline_ = nullptr;
+  nrhi::Pipeline* scene_pipelines_[4]{};  // Opaque: 1x, 2x, 4x, 8x
+  nrhi::Pipeline* alpha_pipelines_[4]{};  // Alpha-blended: 1x, 2x, 4x, 8x
   nrhi::Pipeline* composite_pipeline_ = nullptr;
+
+  nrhi::Texture* shadow_tex_ = nullptr;
+  nrhi::TextureView* shadow_view_ = nullptr;
+  bool shadow_initialized_ = false;
+  bool logged_first_game_frame_ = false;
 
   nrhi::Texture* hdr_tex_ = nullptr;
   nrhi::Texture* edge_tex_ = nullptr;
@@ -1433,6 +1785,11 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
       const int32_t msaa_vals[] = {1, 2, 4, 8};
       if (ImGui::Combo("Native MSAA", &msaa_idx, msaa_labels, 4)) {
         REXCVAR_SET(native_render_msaa, msaa_vals[msaa_idx]);
+      }
+
+      bool shadows = REXCVAR_GET(native_render_shadows);
+      if (ImGui::Checkbox("2048px PCF Shadows", &shadows)) {
+        REXCVAR_SET(native_render_shadows, shadows);
       }
 
       float ink = float(REXCVAR_GET(native_render_ink_strength));

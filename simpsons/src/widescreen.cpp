@@ -21,6 +21,7 @@
 #include <cstdint>
 
 #include <rex/cvar.h>
+#include <rex/graphics/native_guest_renderer.h>
 #include <rex/ppc.h>
 
 REXCVAR_DEFINE_BOOL(widescreen_camera, false, "GPU",
@@ -61,7 +62,11 @@ REX_FUNC(sub_82714588) {
   const uint32_t output = ctx.r7.u32;
   const bool wide = (ctx.r5.u32 & 0xFF) != 0;
   const bool vertical_fov = (ctx.r6.u32 & 0xFF) != 0;
-  const bool enabled = !simpsons::ConsoleAccurateMode() && REXCVAR_GET(widescreen_camera);
+  const double native_wide_aspect =
+      rex::graphics::IsNativeRenderActive() ? rex::graphics::GetNativeGuestOutputWideAspect() : 0.0;
+  const bool native_wide = !simpsons::ConsoleAccurateMode() && native_wide_aspect > 0.1;
+  const bool enabled =
+      (!simpsons::ConsoleAccurateMode() && REXCVAR_GET(widescreen_camera)) || native_wide;
 
   __imp__sub_82714588(ctx, base);
 
@@ -72,8 +77,11 @@ REX_FUNC(sub_82714588) {
   if (!raster) {
     return;
   }
-  const int32_t width = int32_t(simpsons::LoadGuestU32(base, raster + kRasterWidth));
+  int32_t width = int32_t(simpsons::LoadGuestU32(base, raster + kRasterWidth));
   const int32_t height = int32_t(simpsons::LoadGuestU32(base, raster + kRasterHeight));
+  if (native_wide && height > 0) {
+    width = std::max(width, int32_t(std::lround(double(height) * native_wide_aspect)));
+  }
   const float factor = simpsons::LoadGuestFloat(
       base, wide ? kWideVerticalFactor : kStandardVerticalFactor);
   const float original_x = simpsons::LoadGuestFloat(base, output);
