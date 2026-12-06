@@ -21,6 +21,8 @@
 #include <rex/dbg.h>
 #include <rex/perf/counter.h>
 #include <rex/graphics/d3d12/command_processor.h>
+#include <rex/graphics/native_guest_renderer.h>
+#include "native_rhi_d3d12.h"
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/shader.h>
 #include <rex/graphics/flags.h>
@@ -897,6 +899,16 @@ void D3D12CommandProcessor::SetPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY primit
   }
 }
 
+void D3D12CommandProcessor::RestoreDescriptorHeapsAfterExternalUse() {
+  if (bindless_resources_used_) {
+    deferred_command_list_.SetDescriptorHeaps(view_bindless_heap_, sampler_bindless_heap_current_);
+  } else if (view_bindful_heap_current_ || sampler_bindful_heap_current_) {
+    deferred_command_list_.SetDescriptorHeaps(view_bindful_heap_current_,
+                                              sampler_bindful_heap_current_);
+  }
+  current_graphics_root_up_to_date_ = 0;
+}
+
 std::string D3D12CommandProcessor::GetWindowTitleText() const {
   std::ostringstream title;
   title << "Direct3D 12";
@@ -1712,6 +1724,11 @@ bool D3D12CommandProcessor::SetupContext() {
 
 void D3D12CommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  if (native_rhi_) {
+    NotifyNativeGuestRendererDeviceShutdown(native_rhi_->device());
+    native_rhi_->Shutdown();
+    native_rhi_.reset();
+  }
   native_gpu_diagnostics().WriteReport(true);
   ShutdownOcclusionQueryResources();
 
@@ -2033,7 +2050,8 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   ID3D12Resource* swap_texture_resource =
       texture_cache_->RequestSwapTexture(swap_texture_srv_desc, frontbuffer_format,
                                          &frontbuffer_width_unscaled, &frontbuffer_height_unscaled);
-  if (!swap_texture_resource) {
+  const bool native_active = IsNativeRenderActive();
+  if (!swap_texture_resource && !native_active) {
     // Dump texture fetch constant 0 for debugging
     const auto& regs = *register_file_;
     auto fetch = regs.GetTextureFetch(0);
@@ -2042,12 +2060,10 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
     return;
   }
-  D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
-  // The swap gamma / FXAA pass samples source texels by pixel index, but swap
-  // textures may be allocation-padded. Prefer the active frontbuffer region
-  // from the swap packet, scaled proportionally to the actual source texture.
-  uint32_t source_width_scaled = uint32_t(swap_texture_desc.Width);
-  uint32_t source_height_scaled = uint32_t(swap_texture_desc.Height);
+  uint32_t source_width_scaled =
+      swap_texture_resource ? uint32_t(swap_texture_resource->GetDesc().Width) : 0;
+  uint32_t source_height_scaled =
+      swap_texture_resource ? uint32_t(swap_texture_resource->GetDesc().Height) : 0;
   auto get_active_swap_dimension = [](uint32_t packet_unscaled, uint32_t source_unscaled,
                                       uint32_t source_scaled) -> uint32_t {
     if (!source_scaled) {
@@ -2098,11 +2114,62 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
+  if (!guest_output_width) {
+    guest_output_width = display_width;
+  }
+  if (!guest_output_height) {
+    guest_output_height = display_height;
+  }
+  const bool widened_for_native = ApplyNativeGuestOutputWideAspect(
+      guest_output_width, guest_output_height, display_width, display_height);
 
   bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
-       guest_output_height](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+       guest_output_height, display_width, display_height,
+       widened_for_native](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+        if (IsNativeRenderActive()) {
+          if (!native_rhi_) {
+            native_rhi_ = std::make_unique<D3D12NativeRhi>(*this);
+            if (!native_rhi_->Initialize()) {
+              native_rhi_.reset();
+              ReportNativeRenderError("D3D12NativeRhi::Initialize failed");
+            }
+          }
+          if (native_rhi_) {
+            ID3D12Resource* guest_output_res =
+                static_cast<ui::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context)
+                    .resource_uav_capable();
+            nrhi::Texture* guest_output_tex = nullptr;
+            nrhi::Cmd* cmd = native_rhi_->BeginFrame(guest_output_res, guest_output_width,
+                                                     guest_output_height, guest_output_tex);
+            NativeGuestFrameInfo frame_info{};
+            frame_info.frame_index = frame_current_;
+            frame_info.output_width = guest_output_width;
+            frame_info.output_height = guest_output_height;
+            frame_info.display_width = display_width;
+            frame_info.display_height = display_height;
+            frame_info.aspect_ratio =
+                guest_output_height ? float(guest_output_width) / float(guest_output_height)
+                                    : (16.0f / 9.0f);
+            frame_info.device = native_rhi_->device();
+            frame_info.cmd = cmd;
+            frame_info.guest_output = guest_output_tex;
+            frame_info.guest_output_is_new = false;
+            const bool native_rendered = TryRenderNativeGuestOutput(frame_info);
+            native_rhi_->EndFrame();
+            if (native_rendered) {
+              context.SetIs8bpc(false);
+              return true;
+            }
+            if (widened_for_native || !swap_texture_resource) {
+              return false;
+            }
+          }
+        }
+        if (!swap_texture_resource) {
+          return false;
+        }
         const ui::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
 

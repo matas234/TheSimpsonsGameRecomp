@@ -61,6 +61,12 @@ REXCVAR_DEFINE_INT32(frame_rate, 60, "GPU",
                      "use the game's own vblank timing; other rates measure frames precisely")
     .range(0, 1000);
 
+REXCVAR_DEFINE_BOOL(auto_vrr_frame_cap, true, "GPU",
+                    "On high-refresh displays (>65 Hz), cap uncapped/high frame rates slightly "
+                    "below the active monitor refresh rate (max(4 Hz, 5%) margin) for judder-free "
+                    "G-Sync/FreeSync VRR pacing (disabled in original_console_mode)")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_INT32(menu_frame_rate, 30, "GPU",
                      "Frame rate of menus, the title screen and loading screens, where the game "
                      "runs its logic once per frame and was made for 30 fps (0 = same as gameplay)")
@@ -199,13 +205,21 @@ constexpr double kMenuLogicHz = 59.94 / 2.0;
 // A cap the platform may set while the game runs (0 = none), such as
 // Android's battery game mode.
 std::atomic<int32_t> g_frame_rate_cap{0};
+// VRR auto-cap derived from the active display's refresh rate (0 = inactive).
+std::atomic<int32_t> g_vrr_frame_rate_cap{0};
 
 // The frame rate in effect now: the menu rate in the front end, unless menus
-// follow the gameplay rate, within the platform's cap.
+// follow the gameplay rate, within the platform and VRR caps.
 int32_t ActiveFrameRate() {
   int32_t menu_rate = REXCVAR_GET(menu_frame_rate);
   int32_t rate = g_in_menu && menu_rate > 0 ? menu_rate : REXCVAR_GET(frame_rate);
   int32_t cap = g_frame_rate_cap.load(std::memory_order_relaxed);
+  if (!simpsons::ConsoleAccurateMode() && REXCVAR_GET(auto_vrr_frame_cap)) {
+    const int32_t vrr_cap = g_vrr_frame_rate_cap.load(std::memory_order_relaxed);
+    if (vrr_cap > 0 && (cap <= 0 || vrr_cap < cap)) {
+      cap = vrr_cap;
+    }
+  }
   return cap > 0 && (rate <= 0 || rate > cap) ? cap : rate;
 }
 
@@ -240,6 +254,18 @@ using simpsons::StoreGuestU32;
 // it from the battery game mode.
 void SetFrameRateCap(int32_t fps) {
   g_frame_rate_cap.store(fps > 0 ? fps : 0, std::memory_order_relaxed);
+}
+
+// Applies an Auto-VRR display refresh cap when the active display exceeds 65 Hz.
+void ConfigureAutoVrrFrameCap(double display_refresh_hz, double auto_cap_hz) {
+  if (simpsons::ConsoleAccurateMode() || display_refresh_hz <= 65.0 || auto_cap_hz <= 0.0) {
+    g_vrr_frame_rate_cap.store(0, std::memory_order_relaxed);
+    return;
+  }
+  const int32_t cap = static_cast<int32_t>(std::floor(auto_cap_hz));
+  g_vrr_frame_rate_cap.store(cap > 0 ? cap : 0, std::memory_order_relaxed);
+  REXLOG_INFO("Auto-VRR frame cap: display {:.1f} Hz -> {} fps cap (auto_vrr_frame_cap={})",
+              display_refresh_hz, cap, REXCVAR_GET(auto_vrr_frame_cap));
 }
 
 bool FractionalVblanks() {

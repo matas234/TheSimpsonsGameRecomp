@@ -335,6 +335,33 @@ GTKWindow::~GTKWindow() {
   }
 }
 
+double GTKWindow::GetDisplayRefreshRateHz() const {
+  if (!window_) {
+    return 0.0;
+  }
+  GdkWindow* gdk_window = gtk_widget_get_window(window_);
+  GdkDisplay* display =
+      gdk_window ? gdk_window_get_display(gdk_window) : gdk_display_get_default();
+  if (!display) {
+    return 0.0;
+  }
+  GdkMonitor* monitor =
+      gdk_window ? gdk_display_get_monitor_at_window(display, gdk_window)
+                 : gdk_display_get_primary_monitor(display);
+  if (!monitor) {
+    monitor = gdk_display_get_monitor(display, 0);
+  }
+  if (!monitor) {
+    return 0.0;
+  }
+  // GDK reports refresh rate in millihertz (e.g. 144000 for 144 Hz), 0 if unknown.
+  const int refresh_mhz = gdk_monitor_get_refresh_rate(monitor);
+  if (refresh_mhz <= 0) {
+    return 0.0;
+  }
+  return static_cast<double>(refresh_mhz) / 1000.0;
+}
+
 bool GTKWindow::OpenImpl() {
   window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
 

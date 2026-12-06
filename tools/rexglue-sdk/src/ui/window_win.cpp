@@ -132,6 +132,30 @@ Win32Window::~Win32Window() {
   }
 }
 
+double Win32Window::GetDisplayRefreshRateHz() const {
+  HMONITOR monitor =
+      hwnd_ ? MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST)
+            : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  if (!monitor) {
+    return 0.0;
+  }
+  MONITORINFOEXW mi = {};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(monitor, &mi)) {
+    return 0.0;
+  }
+  DEVMODEW dm = {};
+  dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+    return 0.0;
+  }
+  // Win32 reports 0 or 1 for "default hardware rate"; ignore those.
+  if (dm.dmDisplayFrequency <= 1) {
+    return 0.0;
+  }
+  return static_cast<double>(dm.dmDisplayFrequency);
+}
+
 uint32_t Win32Window::GetMediumDpi() const {
   return USER_DEFAULT_SCREEN_DPI;
 }

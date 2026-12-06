@@ -22,8 +22,10 @@ add_executable(unit_tests
     system/xex_verification_test.cpp
     graphics/dxbc_parity_test.cpp
     graphics/d3d11_occlusion_query_test.cpp
+    graphics/native_guest_renderer_test.cpp
     graphics/pm4_queries_test.cpp
     filesystem/atomic_save_test.cpp
+    filesystem/disc_extract_test.cpp
     codegen/manifest_test.cpp
     rexglue/migration_scan_test.cpp
     rexglue/ui_test.cpp

@@ -44,6 +44,7 @@
 #include <rex/graphics/native_gpu_ports.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/native_guest_renderer.h>
 #include <rex/graphics/native_gpu_constants.h>
 #include <rex/graphics/native_gpu_state.h>
 #include <rex/graphics/ring_progress.h>
@@ -3370,8 +3371,12 @@ bool CommandProcessor::SubmitDrawToBackend(reg::VGT_DRAW_INITIATOR vgt_draw_init
     if (is_copy) {
       ++guest_progress_epoch_;
     }
-    draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
-                               indices, major_mode_explicit);
+    if (!is_copy && ShouldSuppressEmulatedDraws()) {
+      draw_succeeded = true;
+    } else {
+      draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                 indices, major_mode_explicit);
+    }
 
     if (is_kill_post_hiz_test) {
       register_file_->values[XE_GPU_REG_RB_COLOR_MASK] = saved_color_mask;
