@@ -26,9 +26,10 @@ VsOutput vs_fullscreen(uint vid : SV_VertexID) {
 
 float3 ToneMapSoft(float3 c) {
   c = max(c, 0.0f) * g_ink_color.a;
-  // Gentle filmic curve preserving vibrant Springfield cartoon primaries
-  float3 mapped = c / (1.0f + c * 0.25f);
-  return saturate(mapped);
+  // Gentle filmic shoulder preserving vibrant Springfield cartoon primaries,
+  // followed by linear -> sRGB gamma encode for R10G10B10A2_UNORM presentation.
+  float3 mapped = saturate(c / (1.0f + c * 0.20f));
+  return pow(max(mapped, 0.0f), 1.0f / 2.2f);
 }
 
 float4 ps_composite(VsOutput input) : SV_Target0 {
