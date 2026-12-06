@@ -50,6 +50,8 @@
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/vulkan/command_processor.h>
+#include <rex/graphics/native_guest_renderer.h>
+#include "native_rhi_vulkan.h"
 #include <rex/graphics/vulkan/pipeline_cache.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/vulkan/shader.h>
@@ -2303,6 +2305,11 @@ bool VulkanCommandProcessor::SetupContext() {
 
 void VulkanCommandProcessor::ShutdownContext() {
   AwaitAllQueueOperationsCompletion();
+  if (native_rhi_) {
+    NotifyNativeGuestRendererDeviceShutdown(native_rhi_->device());
+    native_rhi_->Shutdown();
+    native_rhi_.reset();
+  }
   for (uint64_t frame = gpu_profiler_reported_frame_ + 1; frame < frame_current_; ++frame) {
     gpu_profiler_.FrameCompleted(frame);
   }
@@ -2879,9 +2886,14 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   VkImageView swap_texture_view = texture_cache_->RequestSwapTexture(
       frontbuffer_width_scaled, frontbuffer_height_scaled, frontbuffer_format,
       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
-  if (swap_texture_view == VK_NULL_HANDLE) {
+  const bool native_active = IsNativeRenderActive();
+  if (swap_texture_view == VK_NULL_HANDLE && !native_active) {
     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
     return;
+  }
+  if (swap_texture_view == VK_NULL_HANDLE) {
+    frontbuffer_width_scaled = 0;
+    frontbuffer_height_scaled = 0;
   }
   // The swap gamma / FXAA pass samples source texels by pixel index, but swap
   // textures may be allocation-padded. Prefer the active frontbuffer region
@@ -2971,13 +2983,21 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
   kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
+  if (!guest_output_width) {
+    guest_output_width = display_width;
+  }
+  if (!guest_output_height) {
+    guest_output_height = display_height;
+  }
+  const bool widened_for_native = ApplyNativeGuestOutputWideAspect(
+      guest_output_width, guest_output_height, display_width, display_height);
 
   gpu_profiler_.Mark(deferred_command_buffer_, VulkanGpuProfiler::Category::kSwap);
   bool refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
-      [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
-       swap_post_effect,
-       swap_source_needs_rb_swap](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
+      [this, guest_output_width, guest_output_height, display_width, display_height,
+       frontbuffer_format, swap_texture_view, swap_post_effect, swap_source_needs_rb_swap,
+       widened_for_native](ui::Presenter::GuestOutputRefreshContext& context) -> bool {
         // In case the swap command is the only one in the frame.
         if (!BeginSubmission(true)) {
           return false;
@@ -2985,6 +3005,47 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
 
         auto& vulkan_context =
             static_cast<ui::vulkan::VulkanPresenter::VulkanGuestOutputRefreshContext&>(context);
+        if (IsNativeRenderActive()) {
+          if (!native_rhi_) {
+            native_rhi_ = std::make_unique<VulkanNativeRhi>(*this);
+            if (!native_rhi_->Initialize()) {
+              native_rhi_.reset();
+              ReportNativeRenderError("VulkanNativeRhi::Initialize failed");
+            }
+          }
+          if (native_rhi_) {
+            EndRenderPass();
+            nrhi::Texture* guest_output_tex = nullptr;
+            nrhi::Cmd* cmd = native_rhi_->BeginFrame(
+                vulkan_context.image(), vulkan_context.image_view(), guest_output_width,
+                guest_output_height, guest_output_tex);
+            NativeGuestFrameInfo frame_info{};
+            frame_info.frame_index = frame_current_;
+            frame_info.output_width = guest_output_width;
+            frame_info.output_height = guest_output_height;
+            frame_info.display_width = display_width;
+            frame_info.display_height = display_height;
+            frame_info.aspect_ratio =
+                guest_output_height ? float(guest_output_width) / float(guest_output_height)
+                                    : (16.0f / 9.0f);
+            frame_info.device = native_rhi_->device();
+            frame_info.cmd = cmd;
+            frame_info.guest_output = guest_output_tex;
+            frame_info.guest_output_is_new = !vulkan_context.image_ever_written_previously();
+            const bool native_rendered = TryRenderNativeGuestOutput(frame_info);
+            native_rhi_->EndFrame();
+            if (native_rendered) {
+              context.SetIs8bpc(false);
+              return true;
+            }
+            if (widened_for_native || swap_texture_view == VK_NULL_HANDLE) {
+              return false;
+            }
+          }
+        }
+        if (swap_texture_view == VK_NULL_HANDLE) {
+          return false;
+        }
         uint64_t guest_output_image_version = vulkan_context.image_version();
 
         const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();

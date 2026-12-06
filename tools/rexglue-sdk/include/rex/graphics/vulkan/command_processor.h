@@ -50,6 +50,8 @@
 
 namespace rex::graphics::vulkan {
 
+class VulkanNativeRhi;
+
 // Counters of native vertex and index snapshot work for the gpu_wait_stats log.
 enum NativeSnapshotStat : uint32_t {
   kNativeSnapshotLookups,
@@ -1043,6 +1045,8 @@ class VulkanCommandProcessor : public CommandProcessor {
     uint32_t viz_id = 0;
     uint32_t host_index = 0;
   } active_viz_query_;
+
+  std::unique_ptr<VulkanNativeRhi> native_rhi_;
 };
 
 }  // namespace rex::graphics::vulkan

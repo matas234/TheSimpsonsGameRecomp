@@ -4,13 +4,16 @@
  * @brief       Data-driven native guest renderer hook and live F5 toggle
  *
  * Allows a game-specific native scene renderer (running directly on D3D12 /
- * Vulkan) to own frame rendering while keeping the emulated Xenos renderer as
- * a live F5 parity reference and automatic error-fallback target.
+ * Vulkan via rex::graphics::nrhi) to own frame rendering while keeping the
+ * emulated Xenos renderer as a live F5 parity reference and automatic
+ * error-fallback target.
  */
 
 #include <cstdint>
 #include <string>
 #include <string_view>
+
+#include <rex/graphics/native_rhi.h>
 
 namespace rex::graphics {
 
@@ -18,19 +21,38 @@ struct NativeGuestFrameInfo {
   uint64_t frame_index = 0;
   uint32_t output_width = 0;
   uint32_t output_height = 0;
+  uint32_t display_width = 0;
+  uint32_t display_height = 0;
   float aspect_ratio = 16.0f / 9.0f;
+
+  // Backend-agnostic RHI handles owned by the active command processor.
+  // `cmd` and `guest_output` are valid only for the duration of RenderFrame.
+  // `guest_output` arrives in nrhi::ResourceState::kGuestOutput (or kCommon
+  // when `guest_output_is_new` is true) and MUST be transitioned back to
+  // kGuestOutput before RenderFrame returns true.
+  nrhi::Device* device = nullptr;
+  nrhi::Cmd* cmd = nullptr;
+  nrhi::Texture* guest_output = nullptr;
+  bool guest_output_is_new = false;
 };
 
 class NativeGuestRenderer {
  public:
   virtual ~NativeGuestRenderer() = default;
   virtual const char* name() const = 0;
-  virtual bool Initialize() { return true; }
+  virtual bool Initialize(nrhi::Device* device) {
+    (void)device;
+    return true;
+  }
   virtual void Shutdown() {}
   virtual void OnResize(uint32_t width, uint32_t height) {
     (void)width;
     (void)height;
   }
+  // Returns true if the native renderer drew the frame into `frame.guest_output`
+  // (leaving it in nrhi::ResourceState::kGuestOutput). Returning false yields
+  // this frame cleanly to the emulated Xenos swap path without entering error
+  // fallback (useful during FMVs, loading screens, or unsupported passes).
   virtual bool RenderFrame(const NativeGuestFrameInfo& frame) = 0;
 };
 
@@ -44,6 +66,24 @@ bool IsNativeRenderEnabled();
 
 // True iff a native renderer is registered, enabled, and not in error fallback.
 bool IsNativeRenderActive();
+
+// Invoked by D3D12CommandProcessor / VulkanCommandProcessor inside IssueSwap.
+// Lazily calls Initialize(device) and OnResize(w, h) on the render thread,
+// invokes RenderFrame(frame), and updates IsNativeGuestOutputServedLastFrame().
+bool TryRenderNativeGuestOutput(const NativeGuestFrameInfo& frame);
+
+// Invoked by command processors during ShutdownContext so the native renderer
+// releases its nrhi resources before the underlying device is destroyed.
+void NotifyNativeGuestRendererDeviceShutdown(nrhi::Device* device);
+
+// True while the native renderer handled the most recently presented frame.
+bool IsNativeGuestOutputServedLastFrame();
+
+// Wide guest output aspect (e.g. 21:9 / 32:9 ultrawide); 0 disables widening.
+void SetNativeGuestOutputWideAspect(double aspect);
+double GetNativeGuestOutputWideAspect();
+bool ApplyNativeGuestOutputWideAspect(uint32_t& guest_output_width, uint32_t guest_output_height,
+                                      uint32_t& display_width, uint32_t& display_height);
 
 // Live F5 toggle: if in error fallback, clears fallback and retries native;
 // otherwise flips between Native and Emulated. Returns the new IsNativeRenderActive()
