@@ -125,9 +125,9 @@ struct alignas(16) FrameConstants {
   float view_proj[16];
   float light_view_proj[16];
   float camera_pos[4];
-  float sun_dir[4];       // xyz=sun_dir, w=shadow_strength
-  float sky_color[4];     // rgb=sky, w=rim_strength
-  float ground_color[4];  // rgb=ground, w=1/shadow_map_size
+  float sun_dir[4];        // xyz=direction to the light, w=shadow_strength
+  float cel_params[4];     // x=lit N.L threshold, y=shadowed brightness
+  float shadow_params[4];  // w=1/shadow_map_size
 };
 
 struct alignas(16) DrawConstants {
@@ -135,15 +135,15 @@ struct alignas(16) DrawConstants {
   float base_color[4];
   float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
   float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1)
-  float detail_params[4]; // xy=uv_scale, z=strength(>0 active), w=mode
-  float detail_tint[4];   // rgb=tint, w=coord_mode
-  float detail_bias[4];   // rgb=neutral/bias, w=0
+  float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
+  float detail_contrast[4];  // rgb=contrast, w=world projection flag
+  float detail_bias[4];      // rgb=bias
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
 struct alignas(16) CompositeConstants {
   float texel_size[4];  // xy=1/render_w,1/render_h, z=ink_strength, w=debug_view
-  float ink_color[4];   // rgb=ink, a=exposure
+  float ink_color[4];   // rgb=ink
 };
 
 struct alignas(16) Overlay2DConstants {
@@ -258,6 +258,25 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   proj_out[10] = a;
   proj_out[11] = 1.0f;
   proj_out[14] = b;
+}
+
+// Cel lighting as the game's world pixel shaders do it: lit when N.L passes
+// c253.w and the pixel is outside cast shadow, otherwise scaled by c252.x.
+void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enabled,
+                           FrameConstants& fcb) {
+  constexpr float kLitThreshold = 0.125f;
+  constexpr float kShadowedBrightness = 0.7f;
+  constexpr float kDefaultLightDir[3] = {0.45f, 0.78f, 0.42f};
+  const float* dir = lighting.has_light_dir ? lighting.light_dir : kDefaultLightDir;
+  fcb.sun_dir[0] = dir[0];
+  fcb.sun_dir[1] = dir[1];
+  fcb.sun_dir[2] = dir[2];
+  fcb.sun_dir[3] = shadows_enabled ? 1.0f : 0.0f;
+  fcb.cel_params[0] = kLitThreshold;
+  fcb.cel_params[1] = kShadowedBrightness;
+  fcb.cel_params[2] = 0.0f;
+  fcb.cel_params[3] = 0.0f;
+  fcb.shadow_params[3] = 1.0f / float(kShadowMapSize);
 }
 
 void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
@@ -1232,29 +1251,15 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
     const bool shadows_enabled =
         REXCVAR_GET(native_render_shadows) && shadow_pipeline_ && shadow_tex_ && shadow_view_;
-    fcb.sun_dir[0] = 0.45f;
-    fcb.sun_dir[1] = 0.78f;
-    fcb.sun_dir[2] = 0.42f;
-    fcb.sun_dir[3] = shadows_enabled ? 0.65f : 0.0f;
-    float sky_clear[4] = {0.36f, 0.69f, 0.96f, 1.0f};
+    const CapturedLighting no_lighting{};
+    const CapturedLighting& lighting = has_game_scene ? scene.lighting : no_lighting;
+    FillLightingConstants(lighting, shadows_enabled, fcb);
+    float sky_clear[4] = {0.63f, 0.85f, 0.98f, 1.0f};
     if (has_game_scene && scene.lighting.has_clear_color) {
       for (int c = 0; c < 3; ++c) {
-        const float s = std::clamp(scene.lighting.clear_color[c], 0.0f, 1.0f);
-        sky_clear[c] = std::pow(std::max(s, 0.0001f), 2.2f);
+        sky_clear[c] = std::clamp(scene.lighting.clear_color[c], 0.0f, 1.0f);
       }
-      fcb.sky_color[0] = 0.45f * 0.65f + sky_clear[0] * 0.35f;
-      fcb.sky_color[1] = 0.78f * 0.65f + sky_clear[1] * 0.35f;
-      fcb.sky_color[2] = 1.00f * 0.65f + sky_clear[2] * 0.35f;
-    } else {
-      fcb.sky_color[0] = 0.45f;
-      fcb.sky_color[1] = 0.78f;
-      fcb.sky_color[2] = 1.0f;
     }
-    fcb.sky_color[3] = 0.25f;
-    fcb.ground_color[0] = 0.35f;
-    fcb.ground_color[1] = 0.48f;
-    fcb.ground_color[2] = 0.25f;
-    fcb.ground_color[3] = 1.0f / float(kShadowMapSize);
     BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, has_game_scene ? 48.0f : 6.0f,
                                  fcb.light_view_proj);
     std::memcpy(cb_ptr + 0, &fcb, sizeof(fcb));
@@ -1308,7 +1313,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           const bool detail_has_alpha = (dfmt == 6u || dfmt == 19u || dfmt == 20u);
           dcb.skin_meta[1] = detail_has_alpha ? 1.0f : 0.0f;
           std::memcpy(dcb.detail_params, item.detail_params, sizeof(dcb.detail_params));
-          std::memcpy(dcb.detail_tint, item.detail_tint, sizeof(dcb.detail_tint));
+          std::memcpy(dcb.detail_contrast, item.detail_contrast,
+                      sizeof(dcb.detail_contrast));
           std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
         }
         if (apply_skin) ++skinned_draws;
@@ -1590,7 +1596,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     ccb.ink_color[0] = 0.02f;
     ccb.ink_color[1] = 0.02f;
     ccb.ink_color[2] = 0.03f;
-    ccb.ink_color[3] = 1.05f;
     std::memcpy(cb_ptr + kCbStride, &ccb, sizeof(ccb));
     device_->FlushForWrite(cb_buf, kCbStride, sizeof(ccb));
 

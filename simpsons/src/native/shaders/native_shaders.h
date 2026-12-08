@@ -18,9 +18,9 @@ cbuffer FrameCB : register(b0) {
   row_major float4x4 g_view_proj;
   row_major float4x4 g_light_view_proj;
   float4 g_camera_pos;
-  float4 g_sun_dir;      // xyz = sun direction, w = shadow_strength (0=off, >0=on)
-  float4 g_sky_color;    // rgb = sky ambient, w = rim_strength
-  float4 g_ground_color; // rgb = ground ambient, w = shadow_texel_size (1/shadow_dim)
+  float4 g_sun_dir;       // xyz = direction to the light, w = shadow_strength (0=off)
+  float4 g_cel_params;    // x = lit N.L threshold, y = shadowed brightness
+  float4 g_shadow_params; // w = shadow_texel_size (1/shadow_dim)
 };
 
 cbuffer DrawCB : register(b1) {
@@ -28,9 +28,9 @@ cbuffer DrawCB : register(b1) {
   float4 g_base_color;
   float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
   float4 g_skin_meta;     // x = bone_count (0=static, >0=skinned), y = detail_has_alpha
-  float4 g_detail_params; // xy = uv_scale, z = strength (>0 = active), w = mode
-  float4 g_detail_tint;   // rgb = tint, w = coord_mode
-  float4 g_detail_bias;   // rgb = neutral/bias, w = reserved
+  float4 g_detail_params;   // xy = uv scale (c47), z = intensity (c49.w, >0 = active)
+  float4 g_detail_contrast; // rgb = contrast (c46), w = world projection flag
+  float4 g_detail_bias;     // rgb = bias (c45)
 };
 
 struct BoneMat {
@@ -131,6 +131,27 @@ VsOutput vs_main(VsInput input) {
   return o;
 }
 
+// Detail layer coordinates as the game's world vertex shader makes them: uv0, or
+// world position projected along the dominant normal axis (z first, then y).
+float2 DetailUv(float3 n, float3 world_pos, float2 uv) {
+  if (g_detail_contrast.w <= 0.5f) {
+    return uv * g_detail_params.xy;
+  }
+  float3 an = abs(n);
+  float2 projected = (an.z > max(an.x, an.y)) ? world_pos.xy
+                   : (an.y > an.x)            ? world_pos.xz
+                                              : world_pos.yz;
+  return projected * g_detail_params.xy;
+}
+
+// The game's detail blend: scale by 1 + sign(d) * saturate(|d| * contrast) with
+// d = detail - bias, then by the intensity.
+float3 ApplyDetail(float3 base_rgb, float3 detail) {
+  float3 d = detail - g_detail_bias.rgb;
+  float3 factor = 1.0f + sign(d) * saturate(abs(d) * g_detail_contrast.rgb);
+  return saturate(base_rgb * factor * g_detail_params.z);
+}
+
 float SampleShadowPcf(float4 shadow_clip) {
   if (g_sun_dir.w <= 0.001f || abs(shadow_clip.w) < 1e-5f) {
     return 1.0f;
@@ -141,7 +162,7 @@ float SampleShadowPcf(float4 shadow_clip) {
       ndc.z <= 0.001f || ndc.z >= 0.999f) {
     return 1.0f;
   }
-  float t = g_ground_color.w;
+  float t = g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004f;  // Reversed-Z: closer to light = larger Z
   float vis = 0.0f;
   vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2(-t, -t), cmp_z);
@@ -160,40 +181,20 @@ PsOutput ps_main(VsOutput input) {
 
   float3 N = normalize(input.world_normal);
   float3 L = normalize(g_sun_dir.xyz);
-  float3 V = normalize(g_camera_pos.xyz - input.world_pos);
-
-  float ndotl = dot(N, L);
-  float shadow_vis = SampleShadowPcf(input.shadow_clip);
-  float cel = smoothstep(0.02f, 0.14f, ndotl) * shadow_vis;
-  float hemi = 0.5f * N.y + 0.5f;
-  float3 ambient = lerp(g_ground_color.rgb, g_sky_color.rgb, hemi);
-  // Clean eye shading: EA marks eye vertices with vertex color red >= 0.9 to suppress rim shading.
-  float eye_suppress = step(0.9f, input.vtx_flags.r);
-  float rim = pow(saturate(1.0f - abs(dot(N, V))), 3.0f) * saturate(ndotl + 0.35f) *
-              g_sky_color.w * (1.0f - eye_suppress) * shadow_vis;
+  // The game's world shaders light a pixel when N.L passes a threshold and it is
+  // outside cast shadow; everything else is darkened by one constant factor.
+  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(input.shadow_clip);
 
   float3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001f) {
-    float2 det_uv;
-    if (g_detail_tint.w > 0.5f) {
-      float3 an = abs(N);
-      float2 world_uv = (an.y >= an.x && an.y >= an.z) ? input.world_pos.xz
-                      : (an.x >= an.z)                 ? input.world_pos.zy
-                                                       : input.world_pos.xy;
-      det_uv = world_uv * g_detail_params.xy;
-    } else {
-      det_uv = input.uv * g_detail_params.xy;
-    }
-    float4 det = g_detail.Sample(g_albedo_sampler, det_uv);
-    float strength = saturate(g_detail_params.z);
-    float3 mod_col = saturate(base_srgb * (det.rgb * 2.0f));
-    base_srgb = lerp(base_srgb, mod_col, strength);
+    float2 det_uv = DetailUv(input.world_normal, input.world_pos, input.uv);
+    float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
+    base_srgb = ApplyDetail(base_srgb, detail);
   }
-  float3 tex_linear = pow(max(base_srgb, 0.0001f), 2.2f);
-  float3 albedo = tex_linear * g_base_color.rgb;
-  float3 lit = albedo * (ambient * 0.28f + lerp(0.46f, 0.96f, cel) * float3(1.02f, 0.99f, 0.94f)) +
-               rim * 0.50f * float3(1.0f, 0.97f, 0.88f);
-  float3 final_rgb = lerp(lit, albedo, saturate(g_object_meta.z));
+  // Shaded in gamma space, as the game does.
+  float3 albedo = base_srgb * g_base_color.rgb;
+  float3 shaded = albedo * lerp(g_cel_params.y, 1.0f, lit);
+  float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
 
   PsOutput o;
   o.hdr_color = float4(final_rgb, alpha);
@@ -210,8 +211,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -220,7 +221,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -278,8 +279,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -288,7 +289,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -371,8 +372,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -381,7 +382,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -401,6 +402,23 @@ layout(location = 5) in vec2 in_uv1;
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec4 out_edge_data;
 
+vec2 DetailUv(vec3 n, vec3 world_pos, vec2 uv) {
+  if (g_detail_contrast.w <= 0.5) {
+    return uv * g_detail_params.xy;
+  }
+  vec3 an = abs(n);
+  vec2 projected = (an.z > max(an.x, an.y)) ? world_pos.xy
+                 : (an.y > an.x)            ? world_pos.xz
+                                            : world_pos.yz;
+  return projected * g_detail_params.xy;
+}
+
+vec3 ApplyDetail(vec3 base_rgb, vec3 detail) {
+  vec3 d = detail - g_detail_bias.rgb;
+  vec3 factor = 1.0 + sign(d) * clamp(abs(d) * g_detail_contrast.rgb, 0.0, 1.0);
+  return clamp(base_rgb * factor * g_detail_params.z, 0.0, 1.0);
+}
+
 float SampleShadowPcf(vec4 shadow_clip) {
   if (g_sun_dir.w <= 0.001 || abs(shadow_clip.w) < 1e-5) {
     return 1.0;
@@ -411,7 +429,7 @@ float SampleShadowPcf(vec4 shadow_clip) {
       ndc.z <= 0.001 || ndc.z >= 0.999) {
     return 1.0;
   }
-  float t = g_ground_color.w;
+  float t = g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004;
   float vis = 0.0;
   vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2(-t, -t), cmp_z));
@@ -430,39 +448,17 @@ void main() {
 
   vec3 N = normalize(in_world_normal);
   vec3 L = normalize(g_sun_dir.xyz);
-  vec3 V = normalize(g_camera_pos.xyz - in_world_pos);
-
-  float ndotl = dot(N, L);
-  float shadow_vis = SampleShadowPcf(in_shadow_clip);
-  float cel = smoothstep(0.02, 0.14, ndotl) * shadow_vis;
-  float hemi = 0.5 * N.y + 0.5;
-  vec3 ambient = mix(g_ground_color.rgb, g_sky_color.rgb, hemi);
-  float eye_suppress = step(0.9, in_vtx_flags.r);
-  float rim = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 3.0) *
-              clamp(ndotl + 0.35, 0.0, 1.0) * g_sky_color.w * (1.0 - eye_suppress) * shadow_vis;
+  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(in_shadow_clip);
 
   vec3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001) {
-    vec2 det_uv;
-    if (g_detail_tint.w > 0.5) {
-      vec3 an = abs(N);
-      vec2 world_uv = (an.y >= an.x && an.y >= an.z) ? in_world_pos.xz
-                    : (an.x >= an.z)                 ? in_world_pos.zy
-                                                     : in_world_pos.xy;
-      det_uv = world_uv * g_detail_params.xy;
-    } else {
-      det_uv = in_uv * g_detail_params.xy;
-    }
-    vec4 det = texture(sampler2D(g_detail, g_albedo_sampler), det_uv);
-    float strength = clamp(g_detail_params.z, 0.0, 1.0);
-    vec3 mod_col = clamp(base_srgb * (det.rgb * 2.0), 0.0, 1.0);
-    base_srgb = mix(base_srgb, mod_col, strength);
+    vec2 det_uv = DetailUv(in_world_normal, in_world_pos, in_uv);
+    vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
+    base_srgb = ApplyDetail(base_srgb, detail);
   }
-  vec3 tex_linear = pow(max(base_srgb, vec3(0.0001)), vec3(2.2));
-  vec3 albedo = tex_linear * g_base_color.rgb;
-  vec3 lit = albedo * (ambient * 0.28 + mix(0.46, 0.96, cel) * vec3(1.02, 0.99, 0.94)) +
-             rim * 0.50 * vec3(1.0, 0.97, 0.88);
-  vec3 final_rgb = mix(lit, albedo, clamp(g_object_meta.z, 0.0, 1.0));
+  vec3 albedo = base_srgb * g_base_color.rgb;
+  vec3 shaded = albedo * mix(g_cel_params.y, 1.0, lit);
+  vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
 
   out_hdr_color = vec4(final_rgb, alpha);
   out_edge_data = vec4(N * 0.5 + 0.5, g_object_meta.x);
@@ -470,13 +466,13 @@ void main() {
 )GLSL";
 
 // ============================================================================
-// Ink-Outline & ACES Tone-Map Composite Pass -> Guest Output (R10G10B10A2)
+// Ink-Outline Composite Pass -> Guest Output (R10G10B10A2)
 // ============================================================================
 
 inline constexpr char kCompositeHlsl[] = R"HLSL(
 cbuffer CompositeCB : register(b0) {
   float4 g_texel_size;  // xy = 1/width, 1/height; z = ink_strength; w = debug_view
-  float4 g_ink_color;   // rgb = ink color, a = exposure
+  float4 g_ink_color;   // rgb = ink color
 };
 
 Texture2D<float4> g_hdr : register(t0);
@@ -494,15 +490,6 @@ VsOut vs_fullscreen(uint id : SV_VertexID) {
   o.uv = uv;
   o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
   return o;
-}
-
-float3 AcesFilm(float3 x) {
-  const float a = 2.51f;
-  const float b = 0.03f;
-  const float c = 2.43f;
-  const float d = 0.59f;
-  const float e = 0.14f;
-  return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
 float4 ps_composite(VsOut input) : SV_Target0 {
@@ -533,9 +520,7 @@ float4 ps_composite(VsOut input) : SV_Target0 {
     return float4(ink.xxx, 1.0f);
   }
 
-  float3 mapped = AcesFilm(hdr * g_ink_color.a);
-  float3 srgb = pow(saturate(mapped), 1.0f / 2.2f);
-  float3 out_rgb = lerp(srgb, g_ink_color.rgb, ink);
+  float3 out_rgb = lerp(saturate(hdr), g_ink_color.rgb, ink);
   return float4(out_rgb, 1.0f);
 }
 )HLSL";
@@ -565,15 +550,6 @@ layout(set = 1, binding = 0) uniform sampler g_linear_clamp;
 
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
-
-vec3 AcesFilm(vec3 x) {
-  const float a = 2.51;
-  const float b = 0.03;
-  const float c = 2.43;
-  const float d = 0.59;
-  const float e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
 
 void main() {
   vec2 uv = in_uv;
@@ -605,9 +581,7 @@ void main() {
     return;
   }
 
-  vec3 mapped = AcesFilm(hdr * g_ink_color.a);
-  vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
-  vec3 out_rgb = mix(srgb, g_ink_color.rgb, ink);
+  vec3 out_rgb = mix(clamp(hdr, 0.0, 1.0), g_ink_color.rgb, ink);
   out_color = vec4(out_rgb, 1.0);
 }
 )GLSL";

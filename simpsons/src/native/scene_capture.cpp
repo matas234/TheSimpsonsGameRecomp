@@ -6,6 +6,7 @@
 #include "scene_capture.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -128,6 +129,9 @@ NativeFrameScene g_accumulating;
 NativeFrameScene g_published;
 uint64_t g_sequence = 0;
 uint32_t g_empty_publish_streak = 0;
+// Last valid light direction. The game uploads it only when it changes.
+bool g_has_light_dir = false;
+std::array<float, 3> g_light_dir{};
 // Draws recorded into static command buffers at load time, keyed by buffer handle.
 // The game replays these every frame (sky, distant scenery) without re-drawing.
 std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
@@ -367,10 +371,11 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     }
   }
 
-  // EA RW4.5 Detail / Multi-Texture Layer parameters:
-  //   0xC0852CFE: float4 [uv_scale_u, uv_scale_v, strength, blend_mode]
-  //   0x72EAB412: float4 [tint_r, tint_g, tint_b, coord_flag]
-  //   0x73EAB412: float4 [bias_r, bias_g, bias_b, 0]
+  // EA RW4.5 detail layer parameters, verified against the GPU constants of the
+  // detail pixel shader (E170B95B0BC27F3C):
+  //   0xC0852CFE = c47: [uv_scale_u, uv_scale_v, 1, 0]
+  //   0x72EAB412 = c46: [contrast_r, contrast_g, contrast_b, world_projection]
+  //   0x73EAB412 = c45: [bias_r, bias_g, bias_b, 0]
   //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
   bool has_detail_params = false;
   CapturedTextureInfo detail_slot23{};
@@ -409,7 +414,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       } else if (w1 == 0x72EAB412u) {
         for (int c = 0; c < 4; ++c) {
           const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
-          if (IsFinite(v)) item.detail_tint[c] = v;
+          if (IsFinite(v)) item.detail_contrast[c] = v;
         }
       } else if (w1 == 0x73EAB412u) {
         for (int c = 0; c < 4; ++c) {
@@ -430,6 +435,25 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
   }
 
   return found_albedo;
+}
+
+// The detail intensity (pixel shader c49.w) is not in the EA parameter block,
+// so read it from the device's pixel constant shadow, which holds this draw's.
+void CaptureDetailIntensity(const uint8_t* base, uint32_t device,
+                            CapturedDrawItem& item) {
+  constexpr uint32_t kPixelConstantShadowOffset = 0x1780;
+  constexpr uint32_t kDetailIntensityConstant = 49;
+  if (item.detail_params[2] <= 0.0f) {
+    return;
+  }
+  const uint32_t addr =
+      device + kPixelConstantShadowOffset + kDetailIntensityConstant * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    item.detail_params[2] = 0.0f;
+    return;
+  }
+  const float intensity = LoadGuestFloat(base, addr + 12);
+  item.detail_params[2] = IsFinite(intensity) && intensity > 0.0f ? intensity : 0.0f;
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -617,6 +641,7 @@ void InitSceneCapture(rex::Runtime* runtime) {
   g_published = {};
   g_cmdbuf_draws.clear();
   g_cmdbufs_replayed_this_frame.clear();
+  g_has_light_dir = false;
   g_sequence = 0;
   g_capture_ready.store(runtime != nullptr, std::memory_order_release);
 }
@@ -667,6 +692,35 @@ void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_p
     g_accumulating.lighting.clear_color[2] = std::min(b, 1.0f);
     g_accumulating.lighting.clear_color[3] = 1.0f;
   }
+}
+
+void RecordPixelShaderConstants(const uint8_t* base, uint64_t dirty_groups,
+                                uint32_t first_register, uint32_t shadow) {
+  constexpr uint32_t kPixelConstantsRegister = 0x4400;
+  constexpr uint32_t kLightDirConstant = 36;
+  // Each dirty bit covers four constants, most significant bit first.
+  constexpr uint64_t kLightDirGroupBit = 1ull << (63 - kLightDirConstant / 4);
+  if (!base || first_register != kPixelConstantsRegister ||
+      !(dirty_groups & kLightDirGroupBit) || ConsoleAccurateMode()) {
+    return;
+  }
+  const uint32_t addr = shadow + kLightDirConstant * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    return;
+  }
+  const float x = LoadGuestFloat(base, addr + 0);
+  const float y = LoadGuestFloat(base, addr + 4);
+  const float z = LoadGuestFloat(base, addr + 8);
+  const float w = LoadGuestFloat(base, addr + 12);
+  // Other shaders may use c36 for something else; only accept a unit direction.
+  const float length_squared = x * x + y * y + z * z;
+  const bool unit = IsFinite(length_squared) && std::fabs(length_squared - 1.0f) <= 0.01f;
+  if (!unit || w != 0.0f) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_has_light_dir = true;
+  g_light_dir = {x, y, z};
 }
 
 void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_addr) {
@@ -875,6 +929,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
   if (matched_sub_addr) {
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
+    CaptureDetailIntensity(base, device_addr, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.
@@ -918,7 +973,8 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
     }
   }
 
-  item.casts_shadow = !item.is_transparent;
+  // The game's shadow map holds only characters; the static world casts nothing.
+  item.casts_shadow = item.skinned && !item.is_transparent;
   if (item.albedo_tex.valid) {
     item.base_color[0] = item.base_color[1] = item.base_color[2] = 1.0f;
     if (item.base_color[3] <= 0.0f) item.base_color[3] = 1.0f;
@@ -1066,6 +1122,8 @@ void PublishCapturedScene() {
     g_published.sequence = ++g_sequence;
     g_published.camera = g_accumulating.camera;
     g_published.lighting = g_accumulating.lighting;
+    g_published.lighting.has_light_dir = g_has_light_dir;
+    std::copy(g_light_dir.begin(), g_light_dir.end(), g_published.lighting.light_dir);
     g_published.draws.swap(g_accumulating.draws);
     g_published.bones.swap(g_accumulating.bones);
     g_published.overlay_batches.swap(g_accumulating.overlay_batches);
