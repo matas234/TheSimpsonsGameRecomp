@@ -134,7 +134,12 @@ Shading pipeline (Land of Chocolate):
   meshes (VS `130A4B1639599136`, `916E…`, strides 28 and 36) and 56-byte skinned
   ones (`6622…`); world shaders apply it on `tf0` where N·L > 0 (railing and tree
   shadows on the Mob Rules sidewalk). Most static world casts nothing (none in
-  Land of Chocolate). Native hooks `sub_82706378`, takes both matrices from it,
+  Land of Chocolate). Both maps are 1024². The game makes nine compare taps and blends
+  the four 2×2 sums by `frac(uv · 1024)`, which equals four bilinear compare
+  taps half a texel from the center, then stores shadow as an on/off flag in
+  the G-buffer, so edges come out hard and stepped. Native uses 1024² halves,
+  the same four taps and a 0.5 threshold (Mob Rules 0.854 to 0.857). Native
+  hooks `sub_82706378`, takes both matrices from it,
   records its rigid props as shadow-only items, and renders a 2:1 atlas (left
   top-down, right sun); skinned meshes go top-down when their stride is 48.
 - Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
@@ -276,19 +281,18 @@ Differences seen in several levels:
 
 ## Open work (most useful first)
 
-1. Shadow softness: the game filters with a 3×3 PCF and native with 4 taps.
-2. Remaining paleness of far geometry (see "Not fog" above).
-3. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
+1. Remaining paleness of far geometry (see "Not fog" above).
+2. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
    `6EB5…`) against native's material textures.
-4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
-5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
+3. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
+4. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-6. 3D particles, billboards, water, far backdrops. Leads (not ported):
+5. 3D particles, billboards, water, far backdrops. Leads (not ported):
    `sub_82772CA8` draws quad lists with 64-byte vertices (call site `82773394`;
    skipping it removes the glow behind the checklist icon). `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-7. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
+6. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
    meshes twice; harmless today but wasteful.

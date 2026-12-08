@@ -177,7 +177,9 @@ float SampleShadowPcf(float4 shadow_clip, float half_index) {
     return 1.0f;
   }
   suv.x = (suv.x + half_index) * 0.5f;
-  float2 t = float2(0.5f, 1.0f) * g_shadow_params.w;
+  // The game's 3x3 compare grid blended by frac(uv * size) equals four
+  // bilinear compare taps half a texel from the center.
+  float2 t = float2(0.25f, 0.5f) * g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004f;  // Reversed-Z: closer to light = larger Z
   float vis = 0.0f;
   vis += ShadowTap(suv + t * float2(-1.0f, -1.0f), cmp_z);
@@ -267,7 +269,9 @@ float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float 
   if (g_skin_meta.x > 0.5f) {
     return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRimFactor).
   }
-  float in_light = ShadowVisibility(N, L, shadow_clip, world_pos);
+  // The G-buffer stores cast shadow as an on/off flag, so the game thresholds
+  // the filtered visibility.
+  float in_light = step(0.5f, ShadowVisibility(N, L, shadow_clip, world_pos));
   float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth);
   float factor = lerp(1.0f, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
@@ -576,7 +580,9 @@ float SampleShadowPcf(vec4 shadow_clip, float half_index) {
     return 1.0;
   }
   suv.x = (suv.x + half_index) * 0.5;
-  vec2 t = vec2(0.5, 1.0) * g_shadow_params.w;
+  // The game's 3x3 compare grid blended by frac(uv * size) equals four
+  // bilinear compare taps half a texel from the center.
+  vec2 t = vec2(0.25, 0.5) * g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004;
   float vis = 0.0;
   vis += ShadowTap(suv + t * vec2(-1.0, -1.0), cmp_z);
@@ -624,7 +630,7 @@ float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5) {
     return 1.0;
   }
-  float in_light = ShadowVisibility(N, L, shadow_clip, world_pos);
+  float in_light = step(0.5, ShadowVisibility(N, L, shadow_clip, world_pos));
   float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0);
   float factor = mix(1.0, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;

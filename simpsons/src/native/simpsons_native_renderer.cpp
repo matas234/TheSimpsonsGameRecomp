@@ -103,7 +103,7 @@ constexpr uint32_t kMaxOverlayBatchesUpload = 512;
 constexpr uint32_t kMaxOverlayVerticesUpload = 32768;
 constexpr uint32_t kUploadRingFrames = 6;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
-constexpr uint32_t kShadowMapSize = 2048;
+constexpr uint32_t kShadowMapSize = 1024;  // The game's maps are 1024x1024.
 
 // EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
 constexpr uint32_t kDeclTypeFloat3 = 0x002A23B9;
