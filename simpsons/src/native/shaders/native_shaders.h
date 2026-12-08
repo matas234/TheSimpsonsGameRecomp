@@ -502,15 +502,15 @@ float4 ps_composite(VsOut input) : SV_Target0 {
     return float4(c.rgb, 1.0f);
   }
 
-  float4 l = g_edge.Sample(g_linear_clamp, uv + float2(-t.x, 0.0f));
-  float4 r = g_edge.Sample(g_linear_clamp, uv + float2( t.x, 0.0f));
-  float4 u = g_edge.Sample(g_linear_clamp, uv + float2(0.0f, -t.y));
-  float4 d = g_edge.Sample(g_linear_clamp, uv + float2(0.0f,  t.y));
+  // The game's edge search only reaches the right, lower and lower-right
+  // neighbours, so its lines are one pixel wide on one side of a boundary.
+  float4 r = g_edge.Sample(g_linear_clamp, uv + float2(t.x, 0.0f));
+  float4 d = g_edge.Sample(g_linear_clamp, uv + float2(0.0f, t.y));
+  float4 rd = g_edge.Sample(g_linear_clamp, uv + t);
 
-  float id_diff = max(max(abs(c.a - l.a), abs(c.a - r.a)),
-                      max(abs(c.a - u.a), abs(c.a - d.a)));
-  float n_diff = max(max(length(c.rgb - l.rgb), length(c.rgb - r.rgb)),
-                     max(length(c.rgb - u.rgb), length(c.rgb - d.rgb)));
+  float id_diff = max(max(abs(c.a - r.a), abs(c.a - d.a)), abs(c.a - rd.a));
+  float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
+                     length(c.rgb - rd.rgb));
 
   float id_edge = smoothstep(0.002f, 0.006f, id_diff);
   float n_edge = smoothstep(0.28f, 0.55f, n_diff);
@@ -562,15 +562,13 @@ void main() {
     return;
   }
 
-  vec4 l = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(-t.x, 0.0));
-  vec4 r = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2( t.x, 0.0));
-  vec4 u = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(0.0, -t.y));
-  vec4 d = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(0.0,  t.y));
+  vec4 r = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(t.x, 0.0));
+  vec4 d = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(0.0, t.y));
+  vec4 rd = texture(sampler2D(g_tex[1], g_linear_clamp), uv + t);
 
-  float id_diff = max(max(abs(c.a - l.a), abs(c.a - r.a)),
-                      max(abs(c.a - u.a), abs(c.a - d.a)));
-  float n_diff = max(max(length(c.rgb - l.rgb), length(c.rgb - r.rgb)),
-                     max(length(c.rgb - u.rgb), length(c.rgb - d.rgb)));
+  float id_diff = max(max(abs(c.a - r.a), abs(c.a - d.a)), abs(c.a - rd.a));
+  float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
+                     length(c.rgb - rd.rgb));
 
   float id_edge = smoothstep(0.002, 0.006, id_diff);
   float n_edge = smoothstep(0.28, 0.55, n_diff);

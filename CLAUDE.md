@@ -56,7 +56,7 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.80.
+  different camera. Current SSIM native vs emulated: about 0.83.
 - Harness runs are unfocused. Focus-dependent bugs need the game window forced to
   the foreground (`SetForegroundWindow` after an Alt key press).
 - Vulkan sync validation: Vulkan SDK at `C:\VulkanSDK\1.4.363.0`; set
@@ -123,6 +123,17 @@ Shading pipeline (Land of Chocolate):
   (`c46.y * (c45.w + c45.w * facing)`), toon specular `pow(R·V, c50.x)` masked by
   base alpha × `c47.x`, cut below `c46.z`, scaled by `c46.w`. Its output goes
   through the composite's lookup texture, so a direct port does not match yet.
+- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`; `.z` and
+  `.w` hold flags at 0.46 and 0.6, `.x` an id, `.y` a depth-like value) at eight
+  ±0.5 px offsets (`c20`-`c27` × `c50.x`). With point sampling the −0.5 offsets
+  land on the pixel itself, so only the right, lower and lower-right neighbours
+  count and the line sits on one side of a boundary. Native compares the same
+  three neighbours. The composite then dilates `tf1` over a 1 px cross, scales by
+  `c20.x` (140), thresholds at `c22.x` (0.1) and darkens the color by
+  `1 - 0.75 * tf0` (`c50.x * c253.x`); that part is not ported (unverified
+  reading of the disassembly).
+- Emulated also draws ink at material boundaries inside one mesh (pink window
+  frames against the wall); native's edge ids are per draw, so it misses those.
 
 ## Debugging techniques that work
 
@@ -140,7 +151,7 @@ Shading pipeline (Land of Chocolate):
 
 1. Decode composite `346B23B40037EB24` and its `tf2` lookup texture; needed for the
    bump-mapped ground and probably other materials.
-2. Ink outline weight (native lines are thicker).
+2. Ink at material boundaries inside a mesh (see the ink notes above).
 3. Character self-shadowing and ground blob shadow.
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
 5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
