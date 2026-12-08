@@ -14,7 +14,7 @@ You need your own legally obtained Xbox 360 copy of the game (USA, Title ID
 | Feature | State |
 |---|---|
 | Emulated GPU renderer (default) | Playable. Use it for normal play. |
-| Native renderer (F5) | Experimental. Draws the world, characters, sky, shadows and HUD text, with visible differences from the original. |
+| Native renderer (F5) | Experimental. Draws the world, characters, sky and clouds, far backdrop, shadows, ink outlines, some particles and HUD text, with visible differences from the original. |
 | Built-in ISO installer | Works. Point it at your ISO on first launch. |
 | Keyboard and mouse | Turns on when no gamepad is connected. F1 lists the bindings. |
 | Frame pacing | Caps to your display's refresh rate unless you set a limit. |
@@ -24,12 +24,15 @@ You need your own legally obtained Xbox 360 copy of the game (USA, Title ID
 
 Native renderer:
 
-- The plaza cobblestones lack the original's bump-mapped highlights.
-- Ink outlines draw thicker than the original.
-- Character self-shadows and ground shadows don't match yet.
-- The chocolate shop glass draws opaque.
+- Ink outlines mostly match. Homer's hair lines read slightly heavier, the
+  *Land of Chocolate* shop sign gets a doubled outline, and the far backdrop
+  (overworld mountains, cooling towers, Uranus globe) gets none.
+- The far backdrop is static: the text on the Uranus ring doesn't spin.
+- Some effects are missing: several particle systems, torch fire, light cones,
+  water, and the crack lines on cave and cliff walls.
+- Far buildings look slightly darker than in the original.
+- *Medal of Homer* characters cast long slanted shadows instead of small blobs.
 - Some HUD pieces are missing, and objective text after an inline button icon gets cut off.
-- Particles don't draw.
 
 General:
 
@@ -43,7 +46,8 @@ General:
 ## Roadmap
 
 1. Close the remaining visual gaps in the native renderer (list above).
-2. Test more levels with the parity tools, not only *Land of Chocolate*.
+2. Recheck every level against emulated with the parity tools (`CLAUDE.md` has
+   the last sweep).
 3. macOS on Apple Silicon.
 4. Remaining campaign bugs and upstream work: widescreen HUD and movies, audio
    underruns, Android.
