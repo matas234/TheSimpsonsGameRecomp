@@ -56,7 +56,7 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.844.
+  different camera. Current SSIM native vs emulated: about 0.910.
 - The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
   anything under `tools/rexglue-sdk`, copy
   `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
@@ -172,7 +172,7 @@ Shading pipeline (Land of Chocolate):
   constant shadow, and rebuilds T from screen-space derivatives.
 - Composite `346B23B40037EB24` inputs: `tf3` G-buffer (2_10_10_10), `tf1` depth
   (24_8 float), `tf2` a 64×64 RGBA8 palette (lookups use texels 0-31
-  in x and y), `tf0`/`tf4` ink buffers.
+  in x and y), `tf4` the edge buffer, `tf0` its blur (see the ink notes).
   Constants: `c25 = 0.55`, `c26 = 0.1`, `c27 = 0.75`, `c20 = 140`, `c21 = 160`,
   `c22 = 0.1`, `c251 = (0.0225, 0.21, 1/64, 0)`, `c252 = (0, 0.95, 1/16, 0.5)`,
   `c253 = (-0.5, 0.25, 0.085, 0.05)`, `c254 = (32, 5, 1/32, 1)`,
@@ -191,25 +191,64 @@ Shading pipeline (Land of Chocolate):
     unfiltered at mip 0, as the composite's lookup does; filtering blended
     neighbouring cells (Mob Rules lane markings came out yellow instead of
     orange). SSIM: Big Super 0.78 to 0.79-0.80, Mob Rules about +0.004.
-- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the same
-  buffer as the composite's `tf3`) at eight ±0.5 px offsets (`c20`-`c27` ×
-  `c50.x`). For direct-color pixels it inks where `.x` ids differ, unless either
-  pixel has the 0.5 flag in `.z` (vertex color blue ≥ 0.9). For two palette
-  pixels with the same id it inks where `.y` (the palette index) differs. It never
-  looks at normals. The id is
-  `c40.x + 32 floor(32 frac(2 v1)) + floor(64 frac(u1))` over 2046, with `c40.x`
-  per object and `(u1, v1)` the second UV set, so regions inside a mesh get ink.
-  Native adds that region term for detail and bump toon materials only (other
-  shaders use the second UV set as real UVs and would ink everywhere), writes id 0
-  for flagged vertices, and keeps its normal-based edges, since dropping them
-  lowered SSIM. With point sampling the −0.5 offsets
-  land on the pixel itself, so only the right, lower and lower-right neighbours
-  count and the line sits on one side of a boundary. Native compares the same
-  three neighbours.
+- Pixel shader identity: the bound shader object (`device + 12684`) holds its
+  data blob at +24 and the `0x102A1100` container header at +40; the header's
+  program descriptor (offset at header + 24) gives the code offset in the blob
+  and its size. XXH3 of that code is the runtime's shader hash
+  (`PixelShaderHash`). Literal constants (`c251`-`c255`) live in the blob, not
+  in the device's constant shadow.
+- Sky: pixel shader `49EB` with vertex shader `FC18`. It lays two cloud layers
+  (`tf1`, `tf2`; material texture slots 25 and 26) over the base sky (`tf0`) by
+  their alpha, near layer first. Their UVs scroll by `c46 * c22.x` (vertex
+  constants; `c46` is the material's speed, `c22.x` the game clock). The sky is in
+  a static command buffer, so native refreshes the scroll from the live `c22.x` on
+  each replay. Native binds the layers at `t4`/`t5` (Vulkan binding 20).
+- Per-draw switches in the world shaders, read from the constant shadow
+  (`CaptureShaderSwitches`): `4694`/`E902` receive cast shadow when
+  `c47.x != 0` and use the N·L band when `c46.x != 0`; `D477` (pretzel
+  chocolate) shadow `c46.x`, band `c45.x`, and adds `c47.x max(R·V, 0)^c50.x
+  * tex.a` with R the reflection of `normalize(V + (c40.z, 0, 0))`; `E170` shadow
+  when `c47.z > c255.y` (band `c47.w >= c255.y`, literal unknown, so native keeps
+  its heuristic there).
+- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the
+  composite's `tf3`) at four ±0.5 px offsets (`c20`-`c23` × `c50.x`, loop count 4).
+  With point sampling the −0.5 taps land on the pixel itself, so only the right
+  and lower neighbours count and a line sits on one side of a boundary. It writes
+  1 or 0. Two palette pixels with the same id ink where `.y` (the palette cell)
+  differs, unless either has the 0.5 flag in `.z` (vertex color blue ≥ 0.9);
+  otherwise it inks where the `.x` ids differ, and the flag blocks that only when
+  this pixel is direct-color. It never looks at normals. Every world shader takes
+  the id base from `c49.z` when it is non-zero, else `c40.x`. Palette shaders
+  write base / 1023; direct-color ones write
+  `(base + 32 floor(32 frac(2 v1)) + floor(64 frac(u1))) / 2046`, with `(u1, v1)`
+  the second UV set. Meshes without one (28-byte vertices) use vertex shaders
+  that never write that interpolant, so it reads 0. Land of Chocolate's world uses
+  four ids (463, 613, 708, 954), so most neighbouring meshes get no ink between
+  them. The game sets `c40` before it runs a static command buffer, not inside
+  it, so recorded draws read 0 at record time; native takes it from the device
+  shadow at `sub_8245C7A0` (RunCommandBuffer). Native writes the flag, palette
+  mode, palette cell and a hashed id to its RGBA8 edge target and applies the
+  same rule in its composite. Native's 4x MSAA resolve averages those fields on
+  boundary pixels, which inked both sides of a line (2 px). Along each compared
+  axis the composite snaps a pixel whose fields match neither neighbour to the
+  closer one (`EdgeTexel`), which gives the game's 1 px lines.
+- The game's depth pre-pass (return address `0x826FF588`) draws world meshes with
+  `RB_COLOR_MASK` 0 before the real draws. Scene capture skips draws with color
+  writes off; drawn in color they z-fought the real draw with a stale ink id
+  (hatching on the Land of Chocolate lamppost, stray lines elsewhere).
+- Ink in the composite: `380049563CA2AB0A` averages the edge buffer over the
+  pixel and its 1 px cross. The composite reads that blur on `tf0` and the edges
+  on `tf4` and changes nothing where the blur is at most 0.05. Otherwise, with the
+  ink fade below at most 0.1, color × (1 − 0.75 fade blur); on an edge pixel,
+  color × (1 − fade); next to one, color × (1 − 0.75 fade (h + v)), where h and v
+  average ten bilinear taps from −4.5 to +4.5 px along the row and the column
+  (`c48 = 10`, `c50 = 1.5`). Lines are therefore black with a faint 1 px shoulder
+  that darkens where edges crowd. Native does the same (`InkAmount`). Land of
+  Chocolate SSIM 0.845 to 0.910.
 - Distance fades in the composite. `tf1` is the reversed-Z depth
   (`n(f - z) / (z(f - n))`, near 0.1, far 2048). Ink strength is
-  `saturate(140 d)` (`c20`) with `d` the nearest depth over a 1 px cross, and
-  ink is dropped where that is at most 0.1 (`c22`). The cast-shadow factor is
+  `saturate(140 d)` (`c20`) with `d` the nearest depth over a 1 px cross; at
+  most 0.1 (`c22`) only the faint blur darkening is left. The cast-shadow factor is
   `1 - 0.25 saturate(160 d)` (`c21`); the 0.55 N·L factor does not fade. Native
   draws with the same projection, so its depth matches: the scene shader fades
   shadow from `SV_Position.z` and writes the ink fade to scene alpha (alpha-blended
@@ -326,5 +365,13 @@ Differences seen in several levels:
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-5. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
-   meshes twice; harmless today but wasteful.
+5. Pretzels (Land of Chocolate), shading now matches; two color differences
+   remain. Check them against what the emulator really does before porting:
+   - The beige dough is slightly green in native: about (120, 112, 72) against
+     (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and
+     B, with G equal. Source not found.
+   - Emulated shows color banding on the pretzels that native does not. Likely
+     the G-buffer's direct-color packing: E902/D477 store R and G as 5-bit
+     fields (capped at 0.96) and B as 0.2 B in a 10-bit field, and the
+     composite reads them back (`R = frac(32 y)`, `G = g5/32 + 1/64`). Native
+     shades at full precision. Not verified.

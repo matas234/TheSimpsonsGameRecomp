@@ -50,7 +50,7 @@ REXCVAR_DEFINE_BOOL(native_render_hud, false, "GPU",
                     "Show the live Native Renderer Inspector & F5 Parity overlay")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
-REXCVAR_DEFINE_DOUBLE(native_render_ink_strength, 0.85, "GPU",
+REXCVAR_DEFINE_DOUBLE(native_render_ink_strength, 1.0, "GPU",
                       "Ink outline intensity for the native scene renderer (0=off, 1=full)")
     .range(0.0, 1.0)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
@@ -138,7 +138,7 @@ static_assert(sizeof(FrameConstants) <= kCbStride);
 struct alignas(16) DrawConstants {
   float world[16];
   float base_color[4];
-  float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
+  float object_meta[4];   // x=ink id, y=alpha_cutout, z=unlit, w=bone_offset
   float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1),
                           // z=1 for alpha-blended draws, w=1 for sun map casters
   float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
@@ -148,7 +148,8 @@ struct alignas(16) DrawConstants {
   float toon_bands[4];       // bump toon c45
   float toon_params[4];      // bump toon c46
   float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
-  float albedo_params[4];    // x=1: point-sample the albedo (palette texture)
+  float albedo_params[4];    // x=1: palette texture, y=receives shadow, z=N.L band,
+                             // w=1: sky cloud layers (UV offsets in toon_light)
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -285,6 +286,14 @@ void FillCharacterRimConstants(const CapturedDrawItem& item, DrawConstants& dcb)
   std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
   std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
   dcb.toon_spec[3] = 2.0f;
+}
+
+// D477's specular highlight: scale c47.x, power c50.x and the c40.z light offset.
+void FillGlossConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  dcb.toon_spec[0] = item.gloss[0];
+  dcb.toon_spec[2] = item.gloss[1];
+  dcb.toon_spec[3] = 3.0f;
+  dcb.toon_light[0] = item.gloss[2];
 }
 
 void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
@@ -759,8 +768,9 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
         dst.uv1[1] = float(int16_t(LoadBe16(p + 2))) / 32767.0f;
       }
     } else {
-      dst.uv1[0] = dst.uv[0];
-      dst.uv1[1] = dst.uv[1];
+      // The game's vertex shaders leave this interpolant unwritten: it reads 0.
+      dst.uv1[0] = 0.0f;
+      dst.uv1[1] = 0.0f;
     }
 
     if (weight_offset >= 0) {
@@ -877,14 +887,16 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     // 1. Scene binding layout:
     //    param 0 = b0 FrameCB, param 1 = b1 DrawCB, param 2 = t0 AlbedoTex,
     //    param 3 = t1 BoneBuffer, param 4 = t2 ShadowMap, param 5 = t3 DetailTex,
+    //    param 6 = t4-t5 sky cloud layers,
     //    s0 = AnisoWrap albedo/detail, s1 = LinearClamp comparison shadow PCF
-    const nrhi::BindingParam scene_params[6] = {
+    const nrhi::BindingParam scene_params[7] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kConstantBuffer, 1, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel},
         {nrhi::BindingParamKind::kBufferSrv, 1, 0, 1, nrhi::Visibility::kVertex},
         {nrhi::BindingParamKind::kTextureTable, 2, 0, 1, nrhi::Visibility::kPixel},
         {nrhi::BindingParamKind::kTextureTable, 3, 0, 1, nrhi::Visibility::kPixel},
+        {nrhi::BindingParamKind::kTextureTable, 4, 0, 2, nrhi::Visibility::kPixel},
     };
     const nrhi::StaticSamplerDesc scene_samplers[2] = {
         {0, 0, nrhi::Filter::kAnisotropic, nrhi::AddressMode::kWrap, nrhi::AddressMode::kWrap,
@@ -895,7 +907,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     };
     nrhi::BindingLayoutDesc scene_ld{};
     scene_ld.params = scene_params;
-    scene_ld.param_count = 6;
+    scene_ld.param_count = 7;
     scene_ld.samplers = scene_samplers;
     scene_ld.sampler_count = 2;
     scene_layout_ = device_->CreateBindingLayout(scene_ld);
@@ -1390,6 +1402,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       bool sun_caster = false;
       bool cull_back = false;
       bool depth_write = false;
+      nrhi::TextureView* cloud_tex[2] = {};
     };
     std::vector<PreparedDraw> opaque_draws;
     std::vector<PreparedDraw> alpha_draws;
@@ -1417,7 +1430,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         DrawConstants dcb{};
         std::memcpy(dcb.world, item.world.data(), sizeof(dcb.world));
         std::memcpy(dcb.base_color, item.base_color, sizeof(dcb.base_color));
-        dcb.object_meta[0] = float((item.object_id % 251) + 1) / 255.0f;
+        dcb.object_meta[0] = float(item.object_id);
         dcb.object_meta[1] = item.alpha_cutout;
         dcb.object_meta[2] = item.glass ? 1.0f : 0.0f;
         const bool apply_skin =
@@ -1438,6 +1451,19 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
         dcb.albedo_params[0] = IsPaletteTexture(item.albedo_tex) ? 1.0f : 0.0f;
+        dcb.albedo_params[1] = item.receives_shadow ? 1.0f : 0.0f;
+        dcb.albedo_params[2] = float(item.facing_band + 1);
+        if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
+          FillGlossConstants(item, dcb);
+        }
+        nrhi::TextureView* cloud_views[2] = {texture_cache_.white_view(),
+                                             texture_cache_.white_view()};
+        if (item.sky_clouds && item.cloud_tex[0].valid && item.cloud_tex[1].valid) {
+          cloud_views[0] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[0]);
+          cloud_views[1] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[1]);
+          dcb.albedo_params[3] = cloud_views[0] && cloud_views[1] ? 1.0f : 0.0f;
+          std::memcpy(dcb.toon_light, item.cloud_uv, sizeof(dcb.toon_light));
+        }
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;
@@ -1460,6 +1486,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                         sun_caster,
                         item.cull_back,
                         item.depth_write};
+        for (int layer = 0; layer < 2; ++layer) {
+          pd.cloud_tex[layer] = cloud_views[layer];
+        }
         if (item.shadow_only) {
           shadow_only_draws.push_back(pd);
         } else if (pd.transparent) {
@@ -1648,7 +1677,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     nrhi::Texture* rts[2] = {pass1_hdr, pass1_edge};
     cmd->SetRenderTargets(rts, 2, depth_tex_);
-    const float edge_clear[4] = {0.5f, 0.5f, 1.0f, 0.0f};
+    const float edge_clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     cmd->ClearRenderTarget(pass1_hdr, sky_clear);
     cmd->ClearRenderTarget(pass1_edge, edge_clear);
     cmd->ClearDepthStencil(depth_tex_, 0.0f);  // Reversed-Z far plane = 0.0!
@@ -1674,6 +1703,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         cmd->SetTextureTable(2, albedo, 1);
         nrhi::TextureView* detail[1] = {pd.detail_tex};
         cmd->SetTextureTable(5, detail, 1);
+        nrhi::TextureView* clouds[2] = {
+            pd.cloud_tex[0] ? pd.cloud_tex[0] : texture_cache_.white_view(),
+            pd.cloud_tex[1] ? pd.cloud_tex[1] : texture_cache_.white_view()};
+        cmd->SetTextureTable(6, clouds, 2);
         cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
                              uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
         cmd->SetIndexBuffer(pd.mesh->ib, 0, uint64_t(pd.mesh->index_count) * sizeof(uint32_t),
@@ -1722,6 +1755,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       nrhi::TextureView* albedo[1] = {texture_cache_.white_view()};
       cmd->SetTextureTable(2, albedo, 1);
       cmd->SetTextureTable(5, albedo, 1);
+      nrhi::TextureView* clouds[2] = {albedo[0], albedo[0]};
+      cmd->SetTextureTable(6, clouds, 2);
       cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
                            uint64_t(test_verts_.size()) * sizeof(NativeVertex));
       cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
@@ -1765,9 +1800,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     ccb.texel_size[1] = 1.0f / float(std::max(1u, target_h_));
     ccb.texel_size[2] = float(REXCVAR_GET(native_render_ink_strength));
     ccb.texel_size[3] = float(REXCVAR_GET(native_render_debug_view));
-    ccb.ink_color[0] = 0.02f;
-    ccb.ink_color[1] = 0.02f;
-    ccb.ink_color[2] = 0.03f;
+    ccb.ink_color[0] = 0.0f;  // The game inks toward black (1 - edge)
+    ccb.ink_color[1] = 0.0f;
+    ccb.ink_color[2] = 0.0f;
     std::memcpy(cb_ptr + kCbStride, &ccb, sizeof(ccb));
     device_->FlushForWrite(cb_buf, kCbStride, sizeof(ccb));
 

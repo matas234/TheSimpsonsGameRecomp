@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <rex/graphics/native_guest_renderer.h>
+#include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <rex/runtime.h>
@@ -407,7 +408,9 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     const uint32_t w2 = LoadGuestU32(base, entry + 8);
     const uint32_t ptype = w0 & 0xFFu;
     const uint32_t pslot = (w0 >> 16) & 0x3Fu;
-    if (ptype == 1u && i != albedo_param_idx) {
+    if (ptype == 1u && (pslot == 25u || pslot == 26u)) {
+      try_param_index(i, item.cloud_tex[pslot - 25u]);
+    } else if (ptype == 1u && i != albedo_param_idx) {
       CapturedTextureInfo cand{};
       if (try_param_index(i, cand)) {
         if (pslot == 23u) {
@@ -504,6 +507,142 @@ void CaptureGlassOpacity(const uint8_t* base, uint32_t device, CapturedDrawItem&
   if (IsFinite(opacity[3]) && opacity[3] > 0.0f) {
     item.base_color[3] = std::min(opacity[3], 1.0f);
   }
+}
+
+// c49.z can be a half (22.5), so the id is stored doubled.
+bool InkIdFromConstant(float id, uint32_t& out) {
+  if (!(id >= 0.0f && id < 65536.0f)) {
+    return false;
+  }
+  out = uint32_t(id * 2.0f + 0.5f);
+  return true;
+}
+
+// The game's G-buffer id, which its edge search compares: c49.z when set, else
+// c40.x. Many meshes share one id, so the game draws no ink between them.
+// Static command buffers do not record c40: the game sets it before each run,
+// so a recorded draw without an id takes it at replay (ink_id_at_replay).
+void CaptureInkId(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float object[4] = {};
+  float group[4] = {};
+  if (!LoadPixelConstant(base, device, 40, object) ||
+      !LoadPixelConstant(base, device, 49, group)) {
+    return;
+  }
+  const float id = group[2] != 0.0f ? group[2] : object[0];
+  InkIdFromConstant(id, item.object_id);
+  item.ink_id_at_replay = t_recording_cmdbuf != 0 && id == 0.0f;
+}
+
+// XXH3 of the bound pixel shader's microcode, the hash the runtime names shaders
+// by. The shader object (device + 12684) holds its data blob at +24 and the
+// 0x102A1100 container header at +40; the header's program descriptor (offset at
+// header + 24) gives the code's offset in the blob and its size.
+uint64_t PixelShaderHash(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kPixelShaderOffset = 12684;
+  constexpr uint32_t kMaxCodeBytes = 0x10000;
+  const uint32_t shader = LoadGuestU32(base, device + kPixelShaderOffset);
+  if (!shader || !IsGuestRangeReadable(shader, 48)) {
+    return 0;
+  }
+  thread_local std::unordered_map<uint32_t, std::pair<uint32_t, uint64_t>> cache;
+  const uint32_t blob = LoadGuestU32(base, shader + 24);
+  const auto cached = cache.find(shader);
+  if (cached != cache.end() && cached->second.first == blob) {
+    return cached->second.second;
+  }
+  const uint32_t header = shader + 40;
+  const uint32_t program = LoadGuestU32(base, header + 24);
+  if (program < 36 || program > 4096 || !IsGuestRangeReadable(header + program, 8)) {
+    return 0;
+  }
+  const uint32_t code_offset = LoadGuestU32(base, header + program);
+  const uint32_t code_size = LoadGuestU32(base, header + program + 4);
+  if (!code_size || code_size > kMaxCodeBytes ||
+      !IsGuestRangeReadable(blob + code_offset, code_size)) {
+    return 0;
+  }
+  const uint64_t hash = XXH3_64bits(GuestToHost(base, blob + code_offset), code_size);
+  cache[shader] = {blob, hash};
+  return hash;
+}
+
+bool LoadVertexConstant(const uint8_t* base, uint32_t device, uint32_t reg,
+                        float out[4]) {
+  constexpr uint32_t kVertexConstantShadowOffset = 0x780;
+  const uint32_t addr = device + kVertexConstantShadowOffset + reg * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    return false;
+  }
+  for (uint32_t c = 0; c < 4; ++c) {
+    out[c] = LoadGuestFloat(base, addr + c * 4);
+    if (!IsFinite(out[c])) return false;
+  }
+  return true;
+}
+
+// The sky's vertex shader (FC18) scrolls the cloud layers' UVs by c46 * c22.x,
+// with c22.x the game's clock. The sky sits in a static command buffer, so the
+// offsets are refreshed from the live clock on every replay.
+void ScrollSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float clock[4] = {};
+  if (!LoadVertexConstant(base, device, 22, clock)) {
+    return;
+  }
+  for (int i = 0; i < 4; ++i) {
+    item.cloud_uv[i] = std::fmod(item.cloud_speed[i] * clock[0], 1.0f);
+  }
+}
+
+void CaptureSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  if (!LoadVertexConstant(base, device, 46, item.cloud_speed)) {
+    return;
+  }
+  item.sky_clouds = true;
+  ScrollSkyClouds(base, device, item);
+}
+
+// The world shaders switch cast shadow and the N.L band per draw from their
+// constants; D477 also adds a specular highlight (see CLAUDE.md).
+void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
+                           CapturedDrawItem& item) {
+  constexpr uint64_t kPaletteWorld = 0x4694B841BD086307ull;
+  constexpr uint64_t kCandyWall = 0xE902670C54F23E05ull;
+  constexpr uint64_t kChocolate = 0xD47763174A0A2B92ull;
+  constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
+  constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
+  item.pixel_shader = PixelShaderHash(base, device);
+  if (item.pixel_shader == kSky) {
+    CaptureSkyClouds(base, device, item);
+    return;
+  }
+  float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
+  if (!LoadPixelConstant(base, device, 40, c40) ||
+      !LoadPixelConstant(base, device, 45, c45) ||
+      !LoadPixelConstant(base, device, 46, c46) ||
+      !LoadPixelConstant(base, device, 47, c47) ||
+      !LoadPixelConstant(base, device, 50, c50)) {
+    return;
+  }
+  if (item.pixel_shader == kPaletteWorld || item.pixel_shader == kCandyWall) {
+    item.receives_shadow = c47[0] != 0.0f;
+    item.facing_band = c46[0] != 0.0f ? 1 : 0;
+  } else if (item.pixel_shader == kChocolate) {
+    item.receives_shadow = c46[0] != 0.0f;
+    item.facing_band = c45[0] != 0.0f ? 1 : 0;
+    item.gloss[0] = c47[0];
+    item.gloss[1] = c50[0];
+    item.gloss[2] = c40[2];
+  } else if (item.pixel_shader == kDetailWorld) {
+    item.receives_shadow = c47[2] > 0.5f;
+  }
+}
+
+// RB_COLOR_MASK (0x2104, device + 10460) with no RT0 channel enabled.
+bool ColorWritesOff(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kColorMaskOffset = 10460;
+  return IsGuestRangeReadable(device + kColorMaskOffset, 4) &&
+         (LoadGuestU32(base, device + kColorMaskOffset) & 0xFu) == 0u;
 }
 
 // Raster state from the device's register shadow: PA_SU_SC_MODE_CNTL (0x2205)
@@ -1008,12 +1147,9 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
     return;
   }
-  // Skip stencil-mask-only draws where RB_COLOR_MASK (0x2104, device + 10460) disables RT0 writes.
-  if (IsGuestRangeReadable(device_addr + 10460u, 4)) {
-    const uint32_t color_mask = LoadGuestU32(base, device_addr + 10460u);
-    if ((color_mask & 0xFu) == 0u) {
-      return;
-    }
+  // Skip stencil-mask-only draws.
+  if (ColorWritesOff(base, device_addr)) {
+    return;
   }
   if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
       !IsGuestRangeReadable(device_addr + 1912u, 8)) {
@@ -1206,6 +1342,11 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
                            prim_count);
     return;
   }
+  // The game's depth pre-pass (return address 0x826FF588) draws the world with color
+  // writes off; drawn in color, it z-fights the real draw with a stale ink id.
+  if (ColorWritesOff(base, device_addr)) {
+    return;
+  }
 
   // Locate matching submesh descriptor in the active EA mesh section.
   uint32_t mat_index = 0;
@@ -1236,6 +1377,8 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   item.start_index = start_index;
   item.prim_count = prim_count;
   item.skinned = t_active_scope.skinned;
+  CaptureInkId(base, device_addr, item);
+  CaptureShaderSwitches(base, device_addr, item);
 
   // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
@@ -1484,7 +1627,7 @@ void EndCommandBufferCapture() {
   t_recording_cmdbuf = 0;
 }
 
-void ReplayCommandBufferCapture(uint32_t cmdbuf) {
+void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t cmdbuf) {
   if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
       !rex::graphics::IsNativeRenderActive()) {
     return;
@@ -1494,11 +1637,21 @@ void ReplayCommandBufferCapture(uint32_t cmdbuf) {
   if (it == g_cmdbuf_draws.end() || !g_cmdbufs_replayed_this_frame.insert(cmdbuf).second) {
     return;
   }
+  float object[4] = {};
+  uint32_t ink_id = 0;
+  const bool has_ink_id = LoadPixelConstant(base, device, 40, object) &&
+                          InkIdFromConstant(object[0], ink_id);
   for (const CapturedDrawItem& item : it->second) {
     if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
       return;
     }
     g_accumulating.draws.push_back(item);
+    if (item.sky_clouds) {
+      ScrollSkyClouds(base, device, g_accumulating.draws.back());
+    }
+    if (item.ink_id_at_replay && has_ink_id) {
+      g_accumulating.draws.back().object_id = ink_id;
+    }
   }
 }
 
@@ -1614,7 +1767,7 @@ REX_FUNC(sub_826F4F58) {
 // D3DDevice_RunCommandBuffer(device, cmdbuf, predication).
 REX_FUNC(sub_8245C7A0) {
   if (!simpsons::ConsoleAccurateMode()) {
-    simpsons::native::ReplayCommandBufferCapture(ctx.r4.u32);
+    simpsons::native::ReplayCommandBufferCapture(base, ctx.r3.u32, ctx.r4.u32);
   }
   __imp__sub_8245C7A0(ctx, base);
 }

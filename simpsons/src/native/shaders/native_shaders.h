@@ -27,7 +27,7 @@ cbuffer FrameCB : register(b0) {
 cbuffer DrawCB : register(b1) {
   row_major float4x4 g_world;
   float4 g_base_color;
-  float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
+  float4 g_object_meta;   // x = ink id, y = alpha_cutout, z = unlit, w = bone_offset
   float4 g_skin_meta;     // x = bone_count, y = detail_has_alpha, z = alpha blended
   float4 g_detail_params;   // xy = uv scale (c47), z = intensity (c49.w, >0 = active)
   float4 g_detail_contrast; // rgb = contrast (c46), w = world projection flag
@@ -36,7 +36,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_bands;      // bump toon c45
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
-  float4 g_albedo_params;   // x = 1: palette texture, read texels unfiltered
+  float4 g_albedo_params;   // x = 1: palette texture, y = receives shadow, z = N.L band
 };
 
 struct BoneMat {
@@ -50,6 +50,7 @@ Texture2D<float4> g_albedo : register(t0);
 StructuredBuffer<BoneMat> g_bones : register(t1);
 Texture2D<float> g_shadow_map : register(t2);
 Texture2D<float4> g_detail : register(t3);
+Texture2D<float4> g_clouds[2] : register(t4);
 SamplerState g_albedo_sampler : register(s0);
 SamplerComparisonState g_shadow_sampler : register(s1);
 
@@ -244,8 +245,8 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
 // flags a rim band for x 0.55: facing its key light c32 but turned away from
 // the viewer, unless c39.w turns it off or vertex red is above 0.9.
 float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
-  if (g_toon_spec.w < 1.5f || g_toon_params.w >= 0.5f || g_toon_spec.x <= 0.0f ||
-      vtx_flags.r > 0.9f) {
+  if (abs(g_toon_spec.w - 2.0f) > 0.5f || g_toon_params.w >= 0.5f ||
+      g_toon_spec.x <= 0.0f || vtx_flags.r > 0.9f) {
     return 1.0f;
   }
   float3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -272,31 +273,50 @@ float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float 
   // The G-buffer stores cast shadow as an on/off flag, so the game thresholds
   // the filtered visibility.
   float in_light = step(0.5f, ShadowVisibility(N, L, shadow_clip, world_pos));
-  float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth);
+  float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth) *
+                 g_albedo_params.y;
   float factor = lerp(1.0f, g_cel_params.y, shadow);
-  bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
+  // The band switch comes from the draw's constants when its shader is known.
+  bool uses_facing = g_albedo_params.z > 0.5f
+                         ? g_albedo_params.z > 1.5f
+                         : g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
   }
   return factor;
 }
 
-// The game's G-buffer id adds a region number taken from the second UV set in
-// its detail and bump toon shaders, so their ink also separates regions inside
-// one mesh. Vertices with color blue >= 0.9 get no id ink (returned as 0).
-float EdgeId(float2 uv1, float4 vtx_flags) {
-  bool is_static = g_skin_meta.x < 0.5f;
-  if (is_static && vtx_flags.b >= 0.9f) {
-    return 0.0f;
-  }
-  bool region_ids = g_detail_params.z > 0.001f || g_toon_spec.w > 0.5f;
-  if (!region_ids || !is_static) {
-    return g_object_meta.x;
-  }
-  float region =
-      floor(32.0f * frac(2.0f * uv1.y)) * 32.0f + floor(64.0f * frac(uv1.x));
-  float object_index = round(g_object_meta.x * 255.0f);
-  return (fmod(object_index + region * 97.0f, 251.0f) + 1.0f) / 255.0f;
+// The sky shader (49EB) lays two scrolling cloud layers over the base by alpha.
+float3 AddClouds(float3 sky, float2 uv) {
+  float4 near_layer = g_clouds[0].Sample(g_albedo_sampler, uv + g_toon_light.xy);
+  float4 far_layer = g_clouds[1].Sample(g_albedo_sampler, uv + g_toon_light.zw);
+  sky = lerp(sky, near_layer.rgb, near_layer.a);
+  return lerp(sky, far_layer.rgb, far_layer.a);
+}
+
+// D477's highlight: V offset by c40.z along world x, reflected about N, against V.
+float Gloss(float3 N, float3 world_pos) {
+  float3 v = normalize(g_camera_pos.xyz - world_pos);
+  float3 l = normalize(v + float3(g_toon_light.x, 0.0f, 0.0f));
+  float3 r = normalize(2.0f * dot(N, l) * N - l);
+  return g_toon_spec.x * pow(max(dot(r, v), 0.0f), g_toon_spec.z);
+}
+
+// Palette cell of a UV pair, as the game's shaders pack it.
+float PaletteCell(float2 uv) {
+  return floor(32.0f * frac(2.0f * uv.y)) * 32.0f + floor(64.0f * frac(uv.x));
+}
+
+// The G-buffer fields the game's edge search reads: r = no-ink flag (vertex
+// color blue >= 0.9), g = palette mode, b = palette cell (from uv0), a = id
+// (c40.x, or c49.z when set). Direct-color shaders add the cell of the second
+// UV set to the id; it reads as zero on meshes without one.
+float4 EdgeData(float2 uv0, float2 uv1, float4 vtx_flags) {
+  bool palette = g_albedo_params.x > 0.5f;
+  float key = g_object_meta.x * 2.0f + (palette ? 1.0f : PaletteCell(uv1) * 194.0f);
+  float cell = palette ? (fmod(PaletteCell(uv0), 251.0f) + 1.0f) / 255.0f : 0.0f;
+  return float4(vtx_flags.b >= 0.9f ? 1.0f : 0.0f, palette ? 1.0f : 0.0f, cell,
+                (fmod(key, 251.0f) + 1.0f) / 255.0f);
 }
 
 PsOutput ps_main(VsOutput input) {
@@ -323,6 +343,12 @@ PsOutput ps_main(VsOutput input) {
     float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
+  if (g_toon_spec.w > 2.5f) {
+    base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
+  }
+  if (g_albedo_params.w > 0.5f) {
+    base_srgb = AddClouds(base_srgb, input.uv);
+  }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
   float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
@@ -338,7 +364,7 @@ PsOutput ps_main(VsOutput input) {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * input.vtx_flags.a;
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
-  o.edge_data = float4(N * 0.5f + 0.5f, EdgeId(input.uv1, input.vtx_flags));
+  o.edge_data = EdgeData(input.uv, input.uv1, input.vtx_flags);
   return o;
 }
 )HLSL";
@@ -537,6 +563,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
 layout(set = 0, binding = 18) uniform texture2D g_shadow_map;
 layout(set = 0, binding = 19) uniform texture2D g_detail;
+layout(set = 0, binding = 20) uniform texture2D g_clouds[2];
 layout(set = 1, binding = 0) uniform sampler g_albedo_sampler;
 layout(set = 1, binding = 1) uniform samplerShadow g_shadow_sampler;
 
@@ -594,23 +621,37 @@ float SampleShadowPcf(vec4 shadow_clip, float half_index) {
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
 }
 
-float EdgeId(vec2 uv1, vec4 vtx_flags) {
-  bool is_static = g_skin_meta.x < 0.5;
-  if (is_static && vtx_flags.b >= 0.9) {
-    return 0.0;
-  }
-  bool region_ids = g_detail_params.z > 0.001 || g_toon_spec.w > 0.5;
-  if (!region_ids || !is_static) {
-    return g_object_meta.x;
-  }
-  float region = floor(32.0 * fract(2.0 * uv1.y)) * 32.0 + floor(64.0 * fract(uv1.x));
-  float object_index = round(g_object_meta.x * 255.0);
-  return (mod(object_index + region * 97.0, 251.0) + 1.0) / 255.0;
+vec3 AddClouds(vec3 sky, vec2 uv) {
+  vec4 near_layer =
+      texture(sampler2D(g_clouds[0], g_albedo_sampler), uv + g_toon_light.xy);
+  vec4 far_layer =
+      texture(sampler2D(g_clouds[1], g_albedo_sampler), uv + g_toon_light.zw);
+  sky = mix(sky, near_layer.rgb, near_layer.a);
+  return mix(sky, far_layer.rgb, far_layer.a);
+}
+
+float Gloss(vec3 N, vec3 world_pos) {
+  vec3 v = normalize(g_camera_pos.xyz - world_pos);
+  vec3 l = normalize(v + vec3(g_toon_light.x, 0.0, 0.0));
+  vec3 r = normalize(2.0 * dot(N, l) * N - l);
+  return g_toon_spec.x * pow(max(dot(r, v), 0.0), g_toon_spec.z);
+}
+
+float PaletteCell(vec2 uv) {
+  return floor(32.0 * fract(2.0 * uv.y)) * 32.0 + floor(64.0 * fract(uv.x));
+}
+
+vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
+  bool palette = g_albedo_params.x > 0.5;
+  float key = g_object_meta.x * 2.0 + (palette ? 1.0 : PaletteCell(uv1) * 194.0);
+  float cell = palette ? (mod(PaletteCell(uv0), 251.0) + 1.0) / 255.0 : 0.0;
+  return vec4(vtx_flags.b >= 0.9 ? 1.0 : 0.0, palette ? 1.0 : 0.0, cell,
+              (mod(key, 251.0) + 1.0) / 255.0);
 }
 
 float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
-  if (g_toon_spec.w < 1.5 || g_toon_params.w >= 0.5 || g_toon_spec.x <= 0.0 ||
-      vtx_flags.r > 0.9) {
+  if (abs(g_toon_spec.w - 2.0) > 0.5 || g_toon_params.w >= 0.5 ||
+      g_toon_spec.x <= 0.0 || vtx_flags.r > 0.9) {
     return 1.0;
   }
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -633,9 +674,12 @@ float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos, float depth) {
     return 1.0;
   }
   float in_light = step(0.5, ShadowVisibility(N, L, shadow_clip, world_pos));
-  float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0);
+  float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0) *
+                 g_albedo_params.y;
   float factor = mix(1.0, g_cel_params.y, shadow);
-  bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
+  bool uses_facing = g_albedo_params.z > 0.5
+                         ? g_albedo_params.z > 1.5
+                         : g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
   }
@@ -704,6 +748,12 @@ void main() {
     vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
+  if (g_toon_spec.w > 2.5) {
+    base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
+  }
+  if (g_albedo_params.w > 0.5) {
+    base_srgb = AddClouds(base_srgb, in_uv);
+  }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;
   vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) *
@@ -717,7 +767,7 @@ void main() {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * in_vtx_flags.a;
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
-  out_edge_data = vec4(N * 0.5 + 0.5, EdgeId(in_uv1, in_vtx_flags));
+  out_edge_data = EdgeData(in_uv, in_uv1, in_vtx_flags);
 }
 )GLSL";
 
@@ -748,54 +798,117 @@ VsOut vs_fullscreen(uint id : SV_VertexID) {
   return o;
 }
 
-// Id 0 marks pixels the game's edge search skips (vertex color flag).
-float IdDiff(float a, float b) {
-  return (a < 0.002f || b < 0.002f) ? 0.0f : abs(a - b);
+float Differs(float a, float b) {
+  return smoothstep(0.002f, 0.006f, abs(a - b));
 }
 
-// Scene alpha holds saturate(140 depth). The game takes the nearest depth over
-// a 1 px cross and drops ink where that is at most 0.1 (c22).
+// Edge search 6116B6CC7219148B for one neighbour. Two palette pixels with the
+// same id ink where their palette cell differs; otherwise ink needs different
+// ids. The no-ink flag on either pixel blocks it, unless this pixel is palette.
+// Id 0 is the cleared background.
+float PairInk(float4 c, float4 n) {
+  if (c.a < 0.002f || n.a < 0.002f) {
+    return 0.0f;
+  }
+  float no_flag = (1.0f - step(0.5f, c.r)) * (1.0f - step(0.5f, n.r));
+  bool c_palette = c.g > 0.5f;
+  float id_diff = Differs(c.a, n.a);
+  if (c_palette && n.g > 0.5f && id_diff < 0.5f) {
+    return no_flag * Differs(c.b, n.b);
+  }
+  return id_diff * (c_palette ? 1.0f : no_flag);
+}
+
+float FieldGap(float4 a, float4 b) {
+  return dot(abs(a - b), float4(1.0f, 1.0f, 1.0f, 1.0f));
+}
+
+float4 Snap(float4 best, float4 candidate, float4 center) {
+  return FieldGap(candidate, center) < FieldGap(best, center) ? candidate : best;
+}
+
+// The MSAA resolve averages the fields of a boundary pixel; the game's G-buffer
+// has one sample. Along `step`, a pixel whose fields match neither side takes
+// the closer one, the side that covered most of it.
+float4 EdgeTexel(float2 uv, float2 step) {
+  float4 c = g_edge.Sample(g_linear_clamp, uv);
+  float4 before = g_edge.Sample(g_linear_clamp, uv - step);
+  float4 after = g_edge.Sample(g_linear_clamp, uv + step);
+  if (min(FieldGap(before, c), FieldGap(after, c)) < 0.002f) {
+    return c;
+  }
+  return Snap(before, after, c);
+}
+
+float PairInkAlong(float2 uv, float2 step) {
+  return PairInk(EdgeTexel(uv, step), EdgeTexel(uv + step, step));
+}
+
+// The game's taps at +-0.5 px land on this pixel and on the right and lower
+// neighbours, so its lines are one pixel wide on one side of a boundary.
+float EdgeAt(float2 uv, float2 t) {
+  return max(PairInkAlong(uv, float2(t.x, 0.0f)), PairInkAlong(uv, float2(0.0f, t.y)));
+}
+
+// The game's blur of the edge buffer: the pixel and its 1 px cross, averaged.
+float EdgeCross(float2 uv, float2 t, float center) {
+  float sum = center + EdgeAt(uv + float2(t.x, 0.0f), t) +
+              EdgeAt(uv - float2(t.x, 0.0f), t) + EdgeAt(uv + float2(0.0f, t.y), t) +
+              EdgeAt(uv - float2(0.0f, t.y), t);
+  return sum * 0.2f;
+}
+
+// Ten bilinear taps from -4.5 to +4.5 px along `step`: the end pixels count half.
+float EdgeRun(float2 uv, float2 t, float2 step) {
+  float sum = 0.5f * (EdgeAt(uv - 5.0f * step, t) + EdgeAt(uv + 5.0f * step, t));
+  [loop] for (int i = -4; i <= 4; ++i) {
+    sum += EdgeAt(uv + float(i) * step, t);
+  }
+  return sum;
+}
+
+// Scene alpha holds saturate(140 depth); the game takes the nearest depth over
+// a 1 px cross.
 float InkFade(float center, float2 uv, float2 t) {
   float fade = center;
   fade = max(fade, g_hdr.Sample(g_linear_clamp, uv + float2(t.x, 0.0f)).a);
   fade = max(fade, g_hdr.Sample(g_linear_clamp, uv - float2(t.x, 0.0f)).a);
   fade = max(fade, g_hdr.Sample(g_linear_clamp, uv + float2(0.0f, t.y)).a);
   fade = max(fade, g_hdr.Sample(g_linear_clamp, uv - float2(0.0f, t.y)).a);
-  return fade > 0.1f ? fade : 0.0f;
+  return fade;
+}
+
+// Composite 346B23B40037EB24: an edge pixel goes black by the fade; its
+// neighbours darken by 0.75 x fade x the average of a 10 px row and column;
+// at fade <= 0.1 (c22) only by 0.75 x fade x the blur.
+float InkAmount(float2 uv, float2 t, float fade) {
+  float edge = EdgeAt(uv, t);
+  float blur = EdgeCross(uv, t, edge);
+  if (blur <= 0.05f) {
+    return 0.0f;
+  }
+  if (fade <= 0.1f) {
+    return 0.75f * fade * blur;
+  }
+  if (edge >= 0.5f) {
+    return fade;
+  }
+  float spread = EdgeRun(uv, t, float2(t.x, 0.0f)) + EdgeRun(uv, t, float2(0.0f, t.y));
+  return 0.075f * fade * spread;
 }
 
 float4 ps_composite(VsOut input) : SV_Target0 {
   float2 uv = input.uv;
   float2 t = g_texel_size.xy;
   float4 hdr_px = g_hdr.Sample(g_linear_clamp, uv);
-  float3 hdr = hdr_px.rgb;
-  float4 c = g_edge.Sample(g_linear_clamp, uv);
-
   if (g_texel_size.w > 0.5f && g_texel_size.w < 1.5f) {
-    return float4(c.rgb, 1.0f);
+    return float4(g_edge.Sample(g_linear_clamp, uv).rgb, 1.0f);
   }
-
-  // The game's edge search only reaches the right, lower and lower-right
-  // neighbours, so its lines are one pixel wide on one side of a boundary.
-  float4 r = g_edge.Sample(g_linear_clamp, uv + float2(t.x, 0.0f));
-  float4 d = g_edge.Sample(g_linear_clamp, uv + float2(0.0f, t.y));
-  float4 rd = g_edge.Sample(g_linear_clamp, uv + t);
-
-  float id_diff = max(max(IdDiff(c.a, r.a), IdDiff(c.a, d.a)), IdDiff(c.a, rd.a));
-  float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
-                     length(c.rgb - rd.rgb));
-
-  float id_edge = smoothstep(0.002f, 0.006f, id_diff);
-  float n_edge = smoothstep(0.28f, 0.55f, n_diff);
-  float ink = saturate(max(id_edge, n_edge * 0.7f)) * g_texel_size.z;
-  ink *= InkFade(hdr_px.a, uv, t);
-
+  float ink = saturate(InkAmount(uv, t, InkFade(hdr_px.a, uv, t)) * g_texel_size.z);
   if (g_texel_size.w >= 1.5f) {
     return float4(ink.xxx, 1.0f);
   }
-
-  float3 out_rgb = lerp(saturate(hdr), g_ink_color.rgb, ink);
-  return float4(out_rgb, 1.0f);
+  return float4(lerp(saturate(hdr_px.rgb), g_ink_color.rgb, ink), 1.0f);
 }
 )HLSL";
 
@@ -825,12 +938,69 @@ layout(set = 1, binding = 0) uniform sampler g_linear_clamp;
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
 
-float IdDiff(float a, float b) {
-  return (a < 0.002 || b < 0.002) ? 0.0 : abs(a - b);
-}
-
 float HdrAlpha(vec2 uv) {
   return texture(sampler2D(g_tex[0], g_linear_clamp), uv).a;
+}
+
+vec4 EdgeTexel(vec2 uv) {
+  return texture(sampler2D(g_tex[1], g_linear_clamp), uv);
+}
+
+float Differs(float a, float b) {
+  return smoothstep(0.002, 0.006, abs(a - b));
+}
+
+float PairInk(vec4 c, vec4 n) {
+  if (c.a < 0.002 || n.a < 0.002) {
+    return 0.0;
+  }
+  float no_flag = (1.0 - step(0.5, c.r)) * (1.0 - step(0.5, n.r));
+  bool c_palette = c.g > 0.5;
+  float id_diff = Differs(c.a, n.a);
+  if (c_palette && n.g > 0.5 && id_diff < 0.5) {
+    return no_flag * Differs(c.b, n.b);
+  }
+  return id_diff * (c_palette ? 1.0 : no_flag);
+}
+
+float FieldGap(vec4 a, vec4 b) {
+  return dot(abs(a - b), vec4(1.0));
+}
+
+vec4 Snap(vec4 best, vec4 candidate, vec4 center) {
+  return FieldGap(candidate, center) < FieldGap(best, center) ? candidate : best;
+}
+
+vec4 SnappedTexel(vec2 uv, vec2 step) {
+  vec4 c = EdgeTexel(uv);
+  vec4 before = EdgeTexel(uv - step);
+  vec4 after = EdgeTexel(uv + step);
+  if (min(FieldGap(before, c), FieldGap(after, c)) < 0.002) {
+    return c;
+  }
+  return Snap(before, after, c);
+}
+
+float PairInkAlong(vec2 uv, vec2 step) {
+  return PairInk(SnappedTexel(uv, step), SnappedTexel(uv + step, step));
+}
+
+float EdgeAt(vec2 uv, vec2 t) {
+  return max(PairInkAlong(uv, vec2(t.x, 0.0)), PairInkAlong(uv, vec2(0.0, t.y)));
+}
+
+float EdgeCross(vec2 uv, vec2 t, float center) {
+  float sum = center + EdgeAt(uv + vec2(t.x, 0.0), t) + EdgeAt(uv - vec2(t.x, 0.0), t) +
+              EdgeAt(uv + vec2(0.0, t.y), t) + EdgeAt(uv - vec2(0.0, t.y), t);
+  return sum * 0.2;
+}
+
+float EdgeRun(vec2 uv, vec2 t, vec2 step) {
+  float sum = 0.5 * (EdgeAt(uv - 5.0 * step, t) + EdgeAt(uv + 5.0 * step, t));
+  for (int i = -4; i <= 4; ++i) {
+    sum += EdgeAt(uv + float(i) * step, t);
+  }
+  return sum;
 }
 
 float InkFade(float center, vec2 uv, vec2 t) {
@@ -839,41 +1009,40 @@ float InkFade(float center, vec2 uv, vec2 t) {
   fade = max(fade, HdrAlpha(uv - vec2(t.x, 0.0)));
   fade = max(fade, HdrAlpha(uv + vec2(0.0, t.y)));
   fade = max(fade, HdrAlpha(uv - vec2(0.0, t.y)));
-  return fade > 0.1 ? fade : 0.0;
+  return fade;
+}
+
+float InkAmount(vec2 uv, vec2 t, float fade) {
+  float edge = EdgeAt(uv, t);
+  float blur = EdgeCross(uv, t, edge);
+  if (blur <= 0.05) {
+    return 0.0;
+  }
+  if (fade <= 0.1) {
+    return 0.75 * fade * blur;
+  }
+  if (edge >= 0.5) {
+    return fade;
+  }
+  float spread = EdgeRun(uv, t, vec2(t.x, 0.0)) + EdgeRun(uv, t, vec2(0.0, t.y));
+  return 0.075 * fade * spread;
 }
 
 void main() {
   vec2 uv = in_uv;
   vec2 t = g_texel_size.xy;
   vec4 hdr_px = texture(sampler2D(g_tex[0], g_linear_clamp), uv);
-  vec3 hdr = hdr_px.rgb;
-  vec4 c = texture(sampler2D(g_tex[1], g_linear_clamp), uv);
-
   if (g_texel_size.w > 0.5 && g_texel_size.w < 1.5) {
-    out_color = vec4(c.rgb, 1.0);
+    out_color = vec4(texture(sampler2D(g_tex[1], g_linear_clamp), uv).rgb, 1.0);
     return;
   }
-
-  vec4 r = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(t.x, 0.0));
-  vec4 d = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(0.0, t.y));
-  vec4 rd = texture(sampler2D(g_tex[1], g_linear_clamp), uv + t);
-
-  float id_diff = max(max(IdDiff(c.a, r.a), IdDiff(c.a, d.a)), IdDiff(c.a, rd.a));
-  float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
-                     length(c.rgb - rd.rgb));
-
-  float id_edge = smoothstep(0.002, 0.006, id_diff);
-  float n_edge = smoothstep(0.28, 0.55, n_diff);
-  float ink = clamp(max(id_edge, n_edge * 0.7), 0.0, 1.0) * g_texel_size.z;
-  ink *= InkFade(hdr_px.a, uv, t);
-
+  float fade = InkFade(hdr_px.a, uv, t);
+  float ink = clamp(InkAmount(uv, t, fade) * g_texel_size.z, 0.0, 1.0);
   if (g_texel_size.w >= 1.5) {
     out_color = vec4(vec3(ink), 1.0);
     return;
   }
-
-  vec3 out_rgb = mix(clamp(hdr, 0.0, 1.0), g_ink_color.rgb, ink);
-  out_color = vec4(out_rgb, 1.0);
+  out_color = vec4(mix(clamp(hdr_px.rgb, 0.0, 1.0), g_ink_color.rgb, ink), 1.0);
 }
 )GLSL";
 
