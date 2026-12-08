@@ -280,6 +280,12 @@ Differences seen in several levels:
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
 5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-6. 3D particles, billboards, water, far backdrops.
+6. 3D particles, billboards, water, far backdrops. Leads (not ported):
+   `sub_82772CA8` draws quad lists with 64-byte vertices (call site `82773394`;
+   skipping it removes the glow behind the checklist icon). `sub_82751E38` is
+   a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
+   triangle strips with 32-byte vertices (position, then five floats: 0/1
+   flags, u, and a per-strip value), probably ribbons or trails. Skipping that
+   caller stalls level start. The other caller (`8275F6E4`) is not identified.
 7. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
    meshes twice; harmless today but wasteful.
