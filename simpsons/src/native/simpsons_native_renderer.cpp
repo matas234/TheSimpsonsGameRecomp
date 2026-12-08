@@ -126,7 +126,7 @@ struct alignas(16) FrameConstants {
   float light_view_proj[16];
   float camera_pos[4];
   float sun_dir[4];        // xyz=direction to the light, w=shadow_strength
-  float cel_params[4];     // x=lit N.L threshold, y=shadowed brightness
+  float cel_params[4];     // x=N.L threshold, y=shadowed, z=facing away
   float shadow_params[4];  // w=1/shadow_map_size
 };
 
@@ -272,12 +272,13 @@ void FillBumpToonConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
   dcb.toon_spec[3] = 1.0f;
 }
 
-// Cel lighting as the game's world pixel shaders do it: lit when N.L passes
-// c253.w and the pixel is outside cast shadow, otherwise scaled by c252.x.
+// Cel lighting as the game's composite applies it: x 0.75 (c27) in cast shadow,
+// x 0.55 (c25) where the material uses N.L and N.L is at most c253.w.
 void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enabled,
                            FrameConstants& fcb) {
   constexpr float kLitThreshold = 0.125f;
-  constexpr float kShadowedBrightness = 0.7f;
+  constexpr float kShadowedBrightness = 0.75f;
+  constexpr float kFacingAwayBrightness = 0.55f;
   constexpr float kDefaultLightDir[3] = {0.45f, 0.78f, 0.42f};
   const float* dir = lighting.has_light_dir ? lighting.light_dir : kDefaultLightDir;
   fcb.sun_dir[0] = dir[0];
@@ -286,7 +287,7 @@ void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enable
   fcb.sun_dir[3] = shadows_enabled ? 1.0f : 0.0f;
   fcb.cel_params[0] = kLitThreshold;
   fcb.cel_params[1] = kShadowedBrightness;
-  fcb.cel_params[2] = 0.0f;
+  fcb.cel_params[2] = kFacingAwayBrightness;
   fcb.cel_params[3] = 0.0f;
   fcb.shadow_params[3] = 1.0f / float(kShadowMapSize);
 }

@@ -19,7 +19,7 @@ cbuffer FrameCB : register(b0) {
   row_major float4x4 g_light_view_proj;
   float4 g_camera_pos;
   float4 g_sun_dir;       // xyz = direction to the light, w = shadow_strength (0=off)
-  float4 g_cel_params;    // x = lit N.L threshold, y = shadowed brightness
+  float4 g_cel_params;    // x = N.L threshold, y = shadowed, z = facing away
   float4 g_shadow_params; // w = shadow_texel_size (1/shadow_dim)
 };
 
@@ -222,6 +222,41 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
   return shadowed ? color * 0.75f : color;
 }
 
+// The composite darkens a pixel by c27 when it is in cast shadow and by c25 when
+// its material asks for N.L shading and N.L is at most c253.w. Detail materials
+// ask through c47.w; native applies N.L to every other material, which matches
+// the game better than leaving them flat.
+float CelFactor(float3 N, float3 L, float4 shadow_clip) {
+  float in_light = SampleShadowPcf(shadow_clip);
+  if (dot(N, L) <= 0.0f) {
+    in_light = 1.0f;  // The sun shadow map is ignored on surfaces facing away.
+  }
+  float factor = lerp(g_cel_params.y, 1.0f, in_light);
+  bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
+  if (uses_facing && dot(N, L) <= g_cel_params.x) {
+    factor *= g_cel_params.z;
+  }
+  return factor;
+}
+
+// The game's G-buffer id adds a region number taken from the second UV set in
+// its detail and bump toon shaders, so their ink also separates regions inside
+// one mesh. Vertices with color blue >= 0.9 get no id ink (returned as 0).
+float EdgeId(float2 uv1, float4 vtx_flags) {
+  bool is_static = g_skin_meta.x < 0.5f;
+  if (is_static && vtx_flags.b >= 0.9f) {
+    return 0.0f;
+  }
+  bool region_ids = g_detail_params.z > 0.001f || g_toon_spec.w > 0.5f;
+  if (!region_ids || !is_static) {
+    return g_object_meta.x;
+  }
+  float region =
+      floor(32.0f * frac(2.0f * uv1.y)) * 32.0f + floor(64.0f * frac(uv1.x));
+  float object_index = round(g_object_meta.x * 255.0f);
+  return (fmod(object_index + region * 97.0f, 251.0f) + 1.0f) / 255.0f;
+}
+
 PsOutput ps_main(VsOutput input) {
   float4 texel = g_albedo.Sample(g_albedo_sampler, input.uv);
   float alpha = texel.a * g_base_color.a;
@@ -231,9 +266,6 @@ PsOutput ps_main(VsOutput input) {
 
   float3 N = normalize(input.world_normal);
   float3 L = normalize(g_sun_dir.xyz);
-  // The game's world shaders light a pixel when N.L passes a threshold and it is
-  // outside cast shadow; everything else is darkened by one constant factor.
-  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(input.shadow_clip);
 
   float3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001f) {
@@ -243,7 +275,7 @@ PsOutput ps_main(VsOutput input) {
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
-  float3 shaded = albedo * lerp(g_cel_params.y, 1.0f, lit);
+  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip);
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
   if (g_toon_spec.w > 0.5f) {
     final_rgb = ShadeBumpToon(input, texel.rgb, texel.a);
@@ -251,7 +283,7 @@ PsOutput ps_main(VsOutput input) {
 
   PsOutput o;
   o.hdr_color = float4(final_rgb, alpha);
-  o.edge_data = float4(N * 0.5f + 0.5f, g_object_meta.x);
+  o.edge_data = float4(N * 0.5f + 0.5f, EdgeId(input.uv1, input.vtx_flags));
   return o;
 }
 )HLSL";
@@ -496,6 +528,33 @@ float SampleShadowPcf(vec4 shadow_clip) {
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
 }
 
+float EdgeId(vec2 uv1, vec4 vtx_flags) {
+  bool is_static = g_skin_meta.x < 0.5;
+  if (is_static && vtx_flags.b >= 0.9) {
+    return 0.0;
+  }
+  bool region_ids = g_detail_params.z > 0.001 || g_toon_spec.w > 0.5;
+  if (!region_ids || !is_static) {
+    return g_object_meta.x;
+  }
+  float region = floor(32.0 * fract(2.0 * uv1.y)) * 32.0 + floor(64.0 * fract(uv1.x));
+  float object_index = round(g_object_meta.x * 255.0);
+  return (mod(object_index + region * 97.0, 251.0) + 1.0) / 255.0;
+}
+
+float CelFactor(vec3 N, vec3 L, vec4 shadow_clip) {
+  float in_light = SampleShadowPcf(shadow_clip);
+  if (dot(N, L) <= 0.0) {
+    in_light = 1.0;
+  }
+  float factor = mix(g_cel_params.y, 1.0, in_light);
+  bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
+  if (uses_facing && dot(N, L) <= g_cel_params.x) {
+    factor *= g_cel_params.z;
+  }
+  return factor;
+}
+
 vec3 SurfaceTangent(vec3 N, vec3 world_pos, vec2 uv) {
   vec3 dp1 = dFdx(world_pos);
   vec3 dp2 = dFdy(world_pos);
@@ -546,7 +605,6 @@ void main() {
 
   vec3 N = normalize(in_world_normal);
   vec3 L = normalize(g_sun_dir.xyz);
-  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(in_shadow_clip);
 
   vec3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001) {
@@ -555,14 +613,14 @@ void main() {
     base_srgb = ApplyDetail(base_srgb, detail);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
-  vec3 shaded = albedo * mix(g_cel_params.y, 1.0, lit);
+  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip);
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
   if (g_toon_spec.w > 0.5) {
     final_rgb = ShadeBumpToon(texel.rgb, texel.a);
   }
 
   out_hdr_color = vec4(final_rgb, alpha);
-  out_edge_data = vec4(N * 0.5 + 0.5, g_object_meta.x);
+  out_edge_data = vec4(N * 0.5 + 0.5, EdgeId(in_uv1, in_vtx_flags));
 }
 )GLSL";
 
@@ -593,6 +651,11 @@ VsOut vs_fullscreen(uint id : SV_VertexID) {
   return o;
 }
 
+// Id 0 marks pixels the game's edge search skips (vertex color flag).
+float IdDiff(float a, float b) {
+  return (a < 0.002f || b < 0.002f) ? 0.0f : abs(a - b);
+}
+
 float4 ps_composite(VsOut input) : SV_Target0 {
   float2 uv = input.uv;
   float2 t = g_texel_size.xy;
@@ -609,7 +672,7 @@ float4 ps_composite(VsOut input) : SV_Target0 {
   float4 d = g_edge.Sample(g_linear_clamp, uv + float2(0.0f, t.y));
   float4 rd = g_edge.Sample(g_linear_clamp, uv + t);
 
-  float id_diff = max(max(abs(c.a - r.a), abs(c.a - d.a)), abs(c.a - rd.a));
+  float id_diff = max(max(IdDiff(c.a, r.a), IdDiff(c.a, d.a)), IdDiff(c.a, rd.a));
   float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
                      length(c.rgb - rd.rgb));
 
@@ -652,6 +715,10 @@ layout(set = 1, binding = 0) uniform sampler g_linear_clamp;
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
 
+float IdDiff(float a, float b) {
+  return (a < 0.002 || b < 0.002) ? 0.0 : abs(a - b);
+}
+
 void main() {
   vec2 uv = in_uv;
   vec2 t = g_texel_size.xy;
@@ -667,7 +734,7 @@ void main() {
   vec4 d = texture(sampler2D(g_tex[1], g_linear_clamp), uv + vec2(0.0, t.y));
   vec4 rd = texture(sampler2D(g_tex[1], g_linear_clamp), uv + t);
 
-  float id_diff = max(max(abs(c.a - r.a), abs(c.a - d.a)), abs(c.a - rd.a));
+  float id_diff = max(max(IdDiff(c.a, r.a), IdDiff(c.a, d.a)), IdDiff(c.a, rd.a));
   float n_diff = max(max(length(c.rgb - r.rgb), length(c.rgb - d.rgb)),
                      length(c.rgb - rd.rgb));
 

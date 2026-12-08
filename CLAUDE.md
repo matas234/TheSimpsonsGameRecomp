@@ -56,7 +56,7 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.834.
+  different camera. Current SSIM native vs emulated: about 0.843.
 - The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
   anything under `tools/rexglue-sdk`, copy
   `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
@@ -111,8 +111,18 @@ Shading pipeline (Land of Chocolate):
   outline buffer (`6116B6CC7219148B` edge search, `380049563CA2AB0A` blur) and a
   lookup texture on `tf2` indexed by packed material data. The final color tracks
   the texture's RGB (blue is preserved), so it is not a pure (R,G) palette.
-- Cel lighting: lit when `N·L > 0.125` (`c253.w`) and outside cast shadow,
-  otherwise × 0.7 (`c252.x`). Gamma space, no tone mapping, no ambient or rim.
+- Cel lighting happens in the composite, from flags the world shaders write:
+  × 0.75 (`c27`) when the G-buffer `.w` says cast shadow, × 0.55 (`c25`) when the
+  0.25 flag in `.z` says N·L ≤ 0.125. E170 sets that flag only when its `c47.w`
+  is at least 0.5; most detail materials have `c47.w = 0` and get no N·L shading
+  (forcing it lowered SSIM on four levels). Native applies N·L to every material
+  without detail parameters, which measured better than leaving them flat. Gamma
+  space, no tone mapping, no ambient or rim. (Earlier notes said × 0.7 from
+  `c252.x`; 0.7 is only the G-buffer `.w` value for "lit".)
+- E170 output: same direct-color packing as the bump toon shader below, color =
+  base × detail. `.w = 0.7` lit or `1.0` shadowed. Shadow: two 1024² maps; the one
+  on `tf1` applies only where the normal's y > 0, the sun map on `tf0` only where
+  N·L > 0, and only when `c47.z > 0.5`.
 - Light direction: pixel constant `c36`, world space, one value per level
   (`(0.663, 0.643, 0.383)` here). Native reads it from `sub_8245EC68` uploads.
 - Only characters cast shadows. Static world casts none.
@@ -150,17 +160,61 @@ Shading pipeline (Land of Chocolate):
   - `w < 0.6`: palette. Row `floor(32 y)`, column `floor(32 frac(32 y))`.
     `.z` holds flags weighted 0.5, 0.25, 0.125 (× 0.55) and 0.0625 (+0.1 added).
     Which world shaders use this mode is not decoded yet (E170 is not).
-- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`; `.z` and
-  `.w` hold flags at 0.46 and 0.6, `.x` an id, `.y` a depth-like value) at eight
-  ±0.5 px offsets (`c20`-`c27` × `c50.x`). With point sampling the −0.5 offsets
+- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the same
+  buffer as the composite's `tf3`) at eight ±0.5 px offsets (`c20`-`c27` ×
+  `c50.x`). For direct-color pixels it inks where `.x` ids differ, unless either
+  pixel has the 0.5 flag in `.z` (vertex color blue ≥ 0.9). For two palette
+  pixels with the same id it inks where `.y` (the palette index) differs. It never
+  looks at normals. The id is
+  `c40.x + 32 floor(32 frac(2 v1)) + floor(64 frac(u1))` over 2046, with `c40.x`
+  per object and `(u1, v1)` the second UV set, so regions inside a mesh get ink.
+  Native adds that region term for detail and bump toon materials only (other
+  shaders use the second UV set as real UVs and would ink everywhere), writes id 0
+  for flagged vertices, and keeps its normal-based edges, since dropping them
+  lowered SSIM. With point sampling the −0.5 offsets
   land on the pixel itself, so only the right, lower and lower-right neighbours
   count and the line sits on one side of a boundary. Native compares the same
   three neighbours. The composite then dilates `tf1` over a 1 px cross, scales by
   `c20.x` (140), thresholds at `c22.x` (0.1) and darkens the color by
   `1 - 0.75 * tf0` (`c50.x * c253.x`); that part is not ported (unverified
   reading of the disassembly).
-- Emulated also draws ink at material boundaries inside one mesh (pink window
-  frames against the wall); native's edge ids are per draw, so it misses those.
+
+## Other levels (sweep of 2026-12-08)
+
+Captured with `--quick_launch_level=<id>` (ids in `simpsons/src/debug_menu.cpp`),
+native at `frame_delay=900` against emulated at about 32 s. Timed or busy levels
+(EIGHTY_BITES, COLOSSAL_DONUT, GRAND_THEFT_SCRATCHY, RHYMES_WITH_COMPLAINING) reach
+different moments in the two runs, so their SSIM says little. CHEATER never showed a
+3D scene within 70 s and DOLPHINS never reached frame 900; both need a longer run.
+
+| Level | SSIM | Level | SSIM |
+|---|---|---|---|
+| BARTMAN_BEGINS | 0.81 | BARGAIN_BIN | 0.59 |
+| TREEHUGGER | 0.86 | NEVERQUEST | 0.74 |
+| MOB_RULES | 0.77 | MEDAL_OF_HOMER | 0.61 |
+| SPRINGFIELD_STOOD_STILL | 0.57 | BIG_SUPER | 0.74 |
+| SPR_HUB (the house) | 0.84 | | |
+
+Differences seen in several levels:
+
+- Extra ink between terrain pieces and on rugs (Treehugger, Neverquest, Big Super,
+  the house): partly fixed by the vertex color flag; grass/path borders in
+  Treehugger still get ink.
+- Character shadows: native draws long sun-direction streaks; the game shows short
+  soft blobs under the feet (Medal of Homer, Big Super, the house).
+- Characters look greyed by N·L (Homer's shirt in Bartman Begins and the house);
+  the character shader is not decoded yet.
+- No distance fog or haze in native (Mob Rules, Grand Theft Scratchy, Rhymes).
+- Static world shadows exist in some levels (building shadows on the Mob Rules
+  sidewalk), so "only characters cast shadows" holds for Land of Chocolate only.
+- Missing effects: particles, torch fire, light cones (Bartman Begins), the water
+  shader (Big Super), dust.
+- Missing far backdrops (tree line in Neverquest, church spire in Springfield Stood
+  Still, smokestacks in Grand Theft Scratchy) and the dark crack-line layer on cave
+  and cliff walls (Bartman Begins, Big Super).
+- Lane markings: yellow in native, orange in emulated (Mob Rules).
+- Native runs sometimes show a "Connect Controller" message that emulated runs do
+  not; not investigated.
 
 ## Debugging techniques that work
 
@@ -176,12 +230,14 @@ Shading pipeline (Land of Chocolate):
 
 ## Open work (most useful first)
 
-1. Decode which materials write palette-mode G-buffer values (E170's output
-   encoding) and check native's cel approximation against the composite notes.
-2. Ink at material boundaries inside a mesh (see the ink notes above).
-3. Character self-shadowing and ground blob shadow.
+1. Character shadows and self-shadowing: native's sun-direction streaks are too
+   long; the game shows short blobs. Read the two shadow matrices (E170 VS
+   `c22`-`c29`) and decode the character pixel shader.
+2. Distance fog (missing in several levels; see the level sweep).
+3. Find which shaders write palette-mode G-buffer values (E170 and the bump toon
+   shader write direct color) and port them.
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
 5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-6. 3D particles and billboards.
-7. Confirm the 0.125 / 0.7 constants in other levels.
+6. 3D particles, billboards, water, far backdrops.
+7. Static world shadows in levels that have them (Mob Rules).
