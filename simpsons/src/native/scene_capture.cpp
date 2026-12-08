@@ -44,6 +44,8 @@ REX_EXTERN(__imp__sub_82401AF0);
 REX_EXTERN(sub_82401AF0);
 REX_EXTERN(__imp__sub_826BE8C0);
 REX_EXTERN(sub_826BE8C0);
+REX_EXTERN(__imp__sub_824544F0);
+REX_EXTERN(sub_824544F0);
 
 namespace simpsons::native {
 
@@ -1134,4 +1136,14 @@ REX_FUNC(sub_826BE8C0) {
   // Font/prompt flushes go through RwIm2DRenderPrimitive -> sub_823F4B60 (lr=0x823F4C00),
   // which RecordNonIndexedDraw captures in exact painter's order alongside APT/Flash 2D HUD.
   __imp__sub_826BE8C0(ctx, base);
+}
+
+// D3DDevice_Swap runs on the thread that issues the frame's draws, so publishing
+// here never splits a frame. The swap callback (sub_82453EB0) runs on another
+// thread and cut frames mid-recording.
+REX_FUNC(sub_824544F0) {
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::PublishCapturedScene();
+  }
+  __imp__sub_824544F0(ctx, base);
 }

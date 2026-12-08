@@ -42,7 +42,7 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 | Mode / Feature | Status | Notes |
 |---|---|---|
 | **Emulated Xenos Renderer** (default, `native_guest_renderer = false`) | **Playable / Recommended** | Looks great on both Vulkan and Direct3D 12, supports up to 4× resolution scaling, no flickering. |
-| **Native RW4.5 Renderer** (opt-in via `F5` or in-game menu) | **Experimental / WIP** | Renders live 3D worlds, skinned characters, EA textures, shadows, ink outlines, and RW4.5 font overlays (`~0.64` SSIM vs Emulated Xenos; `0.99+` D3D12↔Vulkan parity), but currently suffers from focused-window flickering and 4 missing visual features (see [Known Issues](#known-issues)). |
+| **Native RW4.5 Renderer** (opt-in via `F5` or in-game menu) | **Experimental / WIP** | Renders live 3D worlds, skinned characters, EA textures, shadows, ink outlines, and RW4.5 font overlays (`~0.64` SSIM vs Emulated Xenos; `0.99+` D3D12↔Vulkan parity), but still has visual gaps vs Emulated (see [Known Issues](#known-issues)). |
 | **Built-in ISO Installer & Auto-Discovery** | **Implemented** | Native C++/ImGui XDVDFS ISO extractor + automatic `extracted/` lookup when launching `simpsons.exe` directly. |
 | **PC Keyboard & Mouse (`mnk_mode`)** | **Implemented** | Auto-enables on desktop PC when no gamepad is connected (respecting explicit CLI/TOML overrides); `F1` displays bindings. |
 | **Auto-VRR Frame Pacing** | **Implemented** | Queries host display refresh rate and sets `AutoFrameCapHz` automatically unless overridden or in `original_console_mode`. |
@@ -67,18 +67,17 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 
 ### Active Fork / Native Renderer Issues
 
-1. **Native Renderer Flickering & Glitching When Window Is Focused (UNRESOLVED — Top Priority):**
-   - Enabling the experimental Native Renderer (`F5` or `Options → Recomp settings → Native renderer`) still causes noticeable **glitching and flickering while the game window is focused** (reproduced on Windows with Vulkan on a 280 Hz VRR display).
-   - **Key diagnostic observation:** **Unfocusing the game window stops the flickering**, while the default **Emulated Xenos (non-native) renderer does not flicker at all** whether focused or unfocused.
-   - Adding `EndSubmission(true)` before returning from `RefreshGuestOutput` fixed one presentation race, but **did not eliminate the focused-window flickering**. Root cause is still under active investigation (Vulkan validation layers, `VulkanPresenter` / swapchain flip-model interaction, frame-capture synchronization between CPU game thread and GPU thread, and `MnkInputDriver` focus behavior).
-   - **Workaround:** Keep **Native Renderer disabled** (`native_guest_renderer = false`, the default) for normal gameplay.
+1. **Native Renderer Flickering When Window Is Focused (RESOLVED):**
+   - Scene objects popped in and out on Vulkan while the window was focused.
+   - Cause: the captured scene was published from the swap callback (`sub_82453EB0`), which runs on a different thread than the one recording the frame's draws, so frames were cut mid-recording and lost a chunk of their meshes. Thread scheduling (changed by focus and backend) decided how often that happened.
+   - Fix: publish from `D3DDevice_Swap` (`sub_824544F0`) on the recording thread. Vulkan synchronization validation was clean before and after; the bug was in the captured data, not GPU sync.
 
 2. **Why Native Still Looks Different from Non-Native (Not a Settings Issue):**
 
    Even when stationary/unfocused (without flickering), the Native Renderer currently achieves `~0.64` SSIM against the Emulated Xenos renderer in *Land of Chocolate* because **4 core RenderWare 4.5 / EA visual passes have not been implemented yet**:
 
    1. **Multi-texture / detail layers** — the graham-cracker panels, wall sprinkles, and chocolate plaza tiles use a secondary texture/UV channel in EA's RW4.5 shader blocks that the native pass doesn't sample yet.
-   2. **3D skybox dome** — *Land of Chocolate*'s pink illustrated clouds come from `8244C450` (`8276AD28` / `8276BDAC`), not captured yet (so Native falls back to the pale blue clear color).
+   2. **Sky color** — in the default *Land of Chocolate* view the Emulated sky is a flat pink `(249,152,175)`, not a dome mesh. Every gameplay clear through `sub_824529C0` is black, so Native falls back to its hardcoded pale blue. The pink is likely applied in the post-process pass (`sub_826B08B0`) or a resolve clear; not yet confirmed. (`8276AD28` / `8276BDAC` were ruled out: they draw a rotated 2D sprite.)
    3. **Shoppe glass opacity** — Ye Olde Chocolate Shoppe's glass stores its translucency in an EA shader float constant rather than `RpMaterial` alpha, so it currently draws opaque cyan over the chocolates inside.
    4. **APT/Flash 2D HUD** — `[RMB]` renders via RW4.5 font canvas, while Homer's head / green burp cloud / meter bar come from the separate APT/Flash 2D pass (`823F4C00`).
 
@@ -100,12 +99,12 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 ## What Needs to Be Done (Roadmap)
 
 ### P0 — Stability & Correctness
-- [ ] **Root-cause and eliminate Native Renderer focused-window flickering:** Run Vulkan validation layers (`--vulkan_validation`), capture consecutive presented frames while focused vs. unfocused on high-refresh/VRR displays, and isolate whether the cause is swapchain/presenter synchronization, `scene_capture.cpp` CPU↔GPU publish racing, or `MnkInputDriver`/focus handling.
+- [x] **Root-cause and eliminate Native Renderer focused-window flickering:** scene publish moved onto the draw-recording thread (`D3DDevice_Swap`).
 - [ ] **Keep `--original_console_mode=true` strictly isolated:** Verify every new pass and option remains a 100% no-op in console-accurate mode.
 
 ### P1 — Native Renderer Visual Parity (`~0.64` → `0.90+` SSIM vs Emulated Xenos & Xenia Canary)
 - [ ] **Multi-texture / detail layers:** Inspect EA RW4.5 shader blocks (`CaptureEaShaderBlockTexture`) and secondary vertex UVs (`TEXCOORD1` / blend weights) so building sprinkles, graham-cracker panels, and plaza chocolate tiles render accurately.
-- [ ] **3D skybox dome pass:** Hook `8244C450` (`8276AD28` / `8276BDAC`) so *Land of Chocolate* renders its pink illustrated cloud dome and every episode renders its authored skybox.
+- [ ] **Sky color:** find where Emulated gets the pink *Land of Chocolate* sky (post-process `sub_826B08B0` or a resolve clear) and feed it to Native instead of the hardcoded clear color.
 - [ ] **EA shader constant alpha / glass translucency:** Parse shader float opacity parameters from EA shader blocks so Shoppe windows (`SALE 50% OFF`) and other translucent materials blend properly in Pass 1B.
 - [ ] **APT/Flash 2D HUD pass & 2D text fix:** Capture the APT/Flash 2D pass (`823F4C00` via `8244CF78`) for Homer's burp meter, health donut, objective cloud backing, and checklist icons, and fix multi-flush font capture in `sub_826BE8C0` so inline-icon objective strings aren't truncated.
 - [ ] **3D particles & billboards:** Capture and render `sub_82751E38` / `82751E7C` particle/billboard draws in Pass 1B.
