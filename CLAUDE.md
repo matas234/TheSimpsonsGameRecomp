@@ -220,7 +220,7 @@ Shading pipeline (Land of Chocolate):
   frame unchanged, so neither of them draws the remaining paleness of far
   buildings.
 
-## Other levels (sweep of 2026-12-08)
+## Other levels (sweep of 2026-12-08, after the palette change)
 
 Captured with `--quick_launch_level=<id>` (ids in `simpsons/src/debug_menu.cpp`),
 native at `frame_delay=900` against emulated at about 32 s. Timed or busy levels
@@ -232,11 +232,14 @@ enemy positions and HUD hints alone). CHEATER never showed a
 
 | Level | SSIM | Level | SSIM |
 |---|---|---|---|
-| BARTMAN_BEGINS | 0.81 | BARGAIN_BIN | 0.59 |
-| TREEHUGGER | 0.86 | NEVERQUEST | 0.74 |
-| MOB_RULES | 0.77 | MEDAL_OF_HOMER | 0.61 |
-| SPRINGFIELD_STOOD_STILL | 0.57 | BIG_SUPER | 0.74 |
-| SPR_HUB (the house) | 0.84 | | |
+| BARTMAN_BEGINS | 0.79 | BARGAIN_BIN | 0.62 |
+| TREEHUGGER | 0.87 | NEVERQUEST | 0.84 |
+| MOB_RULES | 0.85 | MEDAL_OF_HOMER | 0.62 |
+| SPRINGFIELD_STOOD_STILL | 0.36* | BIG_SUPER | 0.77-0.80 |
+| SPR_HUB (the house) | 0.86 | LAND_OF_CHOCOLATE | 0.85 |
+
+\* A fight moved the camera between runs (0.57 in an earlier sweep); not a
+rendering change.
 
 Differences seen in several levels:
 
