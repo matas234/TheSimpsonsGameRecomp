@@ -77,6 +77,8 @@ struct CapturedDrawItem {
   bool is_transparent = false;
   bool two_sided = false;
   bool casts_shadow = true;
+  // Drawn only into the sun shadow map (the game's sub_82706378 caster pass).
+  bool shadow_only = false;
 };
 
 struct CapturedLighting {
@@ -85,6 +87,12 @@ struct CapturedLighting {
   // World-space direction to the light, from the world pixel shaders' c36.
   bool has_light_dir = false;
   float light_dir[3] = {0.0f, 1.0f, 0.0f};
+  // The game's shadow map projections (caster VS c0-c3, rows dotted with the
+  // world position): the top-down character map and the sun map for props.
+  bool has_topdown_shadow = false;
+  float topdown_shadow[16] = {};
+  bool has_sun_shadow = false;
+  float sun_shadow[16] = {};
 };
 
 struct CapturedOverlay2DVertex {

@@ -35,6 +35,8 @@
 REX_EXTERN(__imp__sub_826FF4C8);
 REX_EXTERN(sub_826FF4C8);
 REX_EXTERN(__imp__sub_82701220);
+REX_EXTERN(__imp__sub_82706378);
+REX_EXTERN(sub_82706378);
 REX_EXTERN(sub_82701220);
 REX_EXTERN(__imp__sub_82700318);
 REX_EXTERN(sub_82700318);
@@ -115,6 +117,7 @@ struct ActiveMeshScope {
   uint32_t shared_bone_count = 0;
   bool shared_bones_uploaded = false;
   uint32_t recorded_draws = 0;
+  bool shadow_caster = false;
 };
 
 thread_local LastSkinPalette t_last_skin_palette{};
@@ -682,6 +685,10 @@ bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t a
   return true;
 }
 
+void MarkActiveScopeShadowCaster() {
+  t_active_scope.shadow_caster = true;
+}
+
 void EndActiveMeshScope(const ActiveMeshScope& prev) {
   t_active_scope = prev;
 }
@@ -941,11 +948,79 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   g_accumulating.overlay_batches.push_back(batch);
 }
 
+// Reads the caster pass's projection (VS c0-c3). Returns false if unreadable.
+bool LoadShadowProjection(const uint8_t* base, uint32_t device, float out[16]) {
+  constexpr uint32_t kVertexConstantShadowOffset = 0x780;
+  const uint32_t addr = device + kVertexConstantShadowOffset;
+  if (!IsGuestRangeReadable(addr, 64)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < 16; ++i) {
+    out[i] = LoadGuestFloat(base, addr + i * 4);
+    if (!IsFinite(out[i])) return false;
+  }
+  return true;
+}
+
+// The top-down character map measures depth along world y only.
+bool IsTopDownProjection(const float m[16]) {
+  return std::fabs(m[8]) < 1e-4f && std::fabs(m[10]) < 1e-4f && std::fabs(m[9]) > 1e-4f;
+}
+
+void StoreShadowProjection(const float m[16], bool top_down) {
+  CapturedLighting& lighting = g_accumulating.lighting;
+  bool& has = top_down ? lighting.has_topdown_shadow : lighting.has_sun_shadow;
+  float* dst = top_down ? lighting.topdown_shadow : lighting.sun_shadow;
+  has = true;
+  std::copy(m, m + 16, dst);
+}
+
+// The game's sub_82706378 draws shadow casters. Characters go to the top-down
+// map (native draws them from their skinned scene items); static props go to the
+// sun map, which native only learns about here.
+void RecordShadowCasterDraw(const uint8_t* base, uint32_t device_addr,
+                            uint32_t prim_type, int32_t base_vertex,
+                            uint32_t start_index, uint32_t prim_count) {
+  float projection[16];
+  if (!LoadShadowProjection(base, device_addr, projection)) {
+    return;
+  }
+  const bool top_down = IsTopDownProjection(projection);
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (!t_recording_cmdbuf) {
+    StoreShadowProjection(projection, top_down);
+  }
+  if (top_down || t_active_scope.skinned) {
+    return;
+  }
+  CapturedDrawItem item{};
+  item.mesh = t_active_scope.alloc;
+  item.world = t_active_scope.world;
+  item.prim_type = prim_type;
+  item.base_vertex = base_vertex;
+  item.start_index = start_index;
+  item.prim_count = prim_count;
+  item.shadow_only = true;
+  item.casts_shadow = true;
+  if (t_recording_cmdbuf) {
+    g_cmdbuf_draws[t_recording_cmdbuf].push_back(item);
+    return;
+  }
+  if (g_accumulating.draws.size() < kMaxCapturedDrawsPerFrame) {
+    g_accumulating.draws.push_back(item);
+  }
+}
+
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
   (void)caller_lr;
   if (!t_active_scope.active || prim_count == 0 || prim_count > 500000) {
+    return;
+  }
+  if (t_active_scope.shadow_caster) {
+    RecordShadowCasterDraw(base, device_addr, prim_type, base_vertex, start_index,
+                           prim_count);
     return;
   }
 
@@ -1265,6 +1340,17 @@ REX_FUNC(sub_826FF4C8) {
   if (is_color_pass) {
     simpsons::native::EndActiveMeshScope(prev);
   }
+}
+
+// Shadow caster pass: (pipeline, atomic, mesh section, ...).
+REX_FUNC(sub_82706378) {
+  simpsons::native::ActiveMeshScope prev{};
+  if (simpsons::native::BeginActiveMeshScope(base, ctx.r5.u32, ctx.r4.u32, false, false,
+                                             prev)) {
+    simpsons::native::MarkActiveScopeShadowCaster();
+  }
+  __imp__sub_82706378(ctx, base);
+  simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701220) {

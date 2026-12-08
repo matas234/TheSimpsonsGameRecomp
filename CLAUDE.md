@@ -125,9 +125,18 @@ Shading pipeline (Land of Chocolate):
   N·L > 0, and only when `c47.z > 0.5`.
 - Light direction: pixel constant `c36`, world space, one value per level
   (`(0.663, 0.643, 0.383)` here). Native reads it from `sub_8245EC68` uploads.
-- Only characters cast shadows. Static world casts none. The character shadow
-  map (E170 VS `c26`-`c29`) is an orthographic view straight down world -y, so
-  shadows are blobs under the feet. Native now uses the same direction.
+- Shadow maps: `sub_82706378` (args: pipeline, atomic, mesh section) draws the
+  casters, depth only, with the projection in VS `c0`-`c3`. It fills two
+  orthographic maps. The top-down map (depth along world y, `c0.x = 0.125`, about
+  ±8 units) holds only characters (VS `47D846D84EC9C82E`, 48-byte skinned
+  vertices); world shaders apply it on `tf1` where the normal's y > 0, giving
+  blobs under the feet. The sun map (about ±16 units) holds chosen props: rigid
+  meshes (VS `130A4B1639599136`, `916E…`, strides 28 and 36) and 56-byte skinned
+  ones (`6622…`); world shaders apply it on `tf0` where N·L > 0 (railing and tree
+  shadows on the Mob Rules sidewalk). Most static world casts nothing (none in
+  Land of Chocolate). Native hooks `sub_82706378`, takes both matrices from it,
+  records its rigid props as shadow-only items, and renders a 2:1 atlas (left
+  top-down, right sun); skinned meshes go top-down when their stride is 48.
 - Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
   color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
   facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
@@ -168,7 +177,11 @@ Shading pipeline (Land of Chocolate):
     is `.z` minus the 0.5 flag. `w >= 0.9` means shadowed (× 0.75).
   - `w < 0.6`: palette. Row `floor(32 y)`, column `floor(32 frac(32 y))`.
     `.z` holds flags weighted 0.5, 0.25, 0.125 (× 0.55) and 0.0625 (+0.1 added).
-    Which world shaders use this mode is not decoded yet (E170 is not).
+    `4694B841BD086307` (the main Mob Rules world shader, also in the house)
+    writes this mode with no base texture: `.y` = `(32 floor(32 frac(2 v)) +
+    floor(64 frac(u))) / 1023`, so `uv0` addresses the level palette directly;
+    `.w` = 0.4 in cast shadow, 0.01 lit. Native draws these meshes with their
+    material texture, which looks right; not compared texel by texel.
 - Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the same
   buffer as the composite's `tf3`) at eight ±0.5 px offsets (`c20`-`c27` ×
   `c50.x`). For direct-color pixels it inks where `.x` ids differ, unless either
@@ -226,8 +239,6 @@ Differences seen in several levels:
   Treehugger still get ink.
 - Far buildings are still slightly paler in emulated (Mob Rules) after the ink
   fade; source not found (see "Not fog" above).
-- Static world shadows exist in some levels (building shadows on the Mob Rules
-  sidewalk), so "only characters cast shadows" holds for Land of Chocolate only.
 - Missing effects: particles, torch fire, light cones (Bartman Begins), the water
   shader (Big Super), dust.
 - Missing far backdrops (tree line in Neverquest, church spire in Springfield Stood
@@ -244,20 +255,25 @@ Differences seen in several levels:
   (it sees all draws). Write to a file with `fprintf`; `REXLOG_*` lines from that
   path get dropped.
 - Guest-side checks: temporary `REX_FUNC` overrides calling `__imp__sub_X`, and
-  env-var gated skips to bisect which function draws something.
+  env-var gated skips to bisect which function draws something. An override
+  needs `REX_EXTERN(sub_X);` before it, or it gets a C++ name and never runs.
+- Emulated-side bisecting: a temporary block in `IssueDraw` that returns early
+  for chosen pixel or vertex shader hashes shows which pass draws a feature.
+  Resolved render targets stay on the GPU, so guest memory dumps of shadow
+  maps read as zeros.
 - Draw telemetry: `--draw_telemetry=true`.
 - In bash heredocs on Windows, `"\n"` inside Python replacement strings can turn
   into real newlines in C++ sources; check the result before building.
 
 ## Open work (most useful first)
 
-1. Check character shadow size and softness against emulated (the direction
-   now matches; the extent and PCF radius are guesses).
+1. Shadow softness: the game filters with a 3×3 PCF and native with 4 taps.
 2. Remaining paleness of far geometry (see "Not fog" above).
-3. Find which shaders write palette-mode G-buffer values (E170 and the bump toon
-   shader write direct color) and port them.
+3. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
+   `6EB5…`) against native's material textures.
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
 5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
 6. 3D particles, billboards, water, far backdrops.
-7. Static world shadows in levels that have them (Mob Rules).
+7. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
+   meshes twice; harmless today but wasteful.

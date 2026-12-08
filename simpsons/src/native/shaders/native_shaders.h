@@ -21,6 +21,7 @@ cbuffer FrameCB : register(b0) {
   float4 g_sun_dir;       // xyz = direction to the light, w = shadow_strength (0=off)
   float4 g_cel_params;    // x = N.L threshold, y = shadowed, z = facing away
   float4 g_shadow_params; // x = shadow fade, y = ink fade, w = 1/shadow_dim
+  row_major float4x4 g_sun_view_proj;  // Sun map (props), right half of the atlas
 };
 
 cbuffer DrawCB : register(b1) {
@@ -112,6 +113,9 @@ float4 vs_shadow(VsInput input) : SV_POSITION {
   float3 local_pos, local_nrm;
   ApplySkinning(input, local_pos, local_nrm);
   float4 wp = mul(float4(local_pos, 1.0f), g_world);
+  if (g_skin_meta.w > 0.5f) {
+    return mul(wp, g_sun_view_proj);
+  }
   return mul(wp, g_light_view_proj);
 }
 
@@ -156,7 +160,12 @@ float3 ApplyDetail(float3 base_rgb, float3 detail) {
   return saturate(base_rgb * factor * g_detail_params.z);
 }
 
-float SampleShadowPcf(float4 shadow_clip) {
+float ShadowTap(float2 uv, float cmp_z) {
+  return g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, uv, cmp_z);
+}
+
+// The shadow texture is an atlas: half 0 = top-down characters, 1 = sun props.
+float SampleShadowPcf(float4 shadow_clip, float half_index) {
   if (g_sun_dir.w <= 0.001f || abs(shadow_clip.w) < 1e-5f) {
     return 1.0f;
   }
@@ -166,13 +175,14 @@ float SampleShadowPcf(float4 shadow_clip) {
       ndc.z <= 0.001f || ndc.z >= 0.999f) {
     return 1.0f;
   }
-  float t = g_shadow_params.w;
+  suv.x = (suv.x + half_index) * 0.5f;
+  float2 t = float2(0.5f, 1.0f) * g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004f;  // Reversed-Z: closer to light = larger Z
   float vis = 0.0f;
-  vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2(-t, -t), cmp_z);
-  vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2( t, -t), cmp_z);
-  vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2(-t,  t), cmp_z);
-  vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2( t,  t), cmp_z);
+  vis += ShadowTap(suv + t * float2(-1.0f, -1.0f), cmp_z);
+  vis += ShadowTap(suv + t * float2( 1.0f, -1.0f), cmp_z);
+  vis += ShadowTap(suv + t * float2(-1.0f,  1.0f), cmp_z);
+  vis += ShadowTap(suv + t * float2( 1.0f,  1.0f), cmp_z);
   return lerp(1.0f, vis * 0.25f, saturate(g_sun_dir.w));
 }
 
@@ -218,7 +228,8 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
   float spec = pow(abs(dot(r, v)), g_toon_spec.z) * base_alpha * g_toon_spec.x;
   spec = spec < g_toon_params.z ? 0.0f : spec;
   float3 color = QuantizeBumpToon(saturate(band * base_rgb + spec * g_toon_params.w));
-  bool shadowed = g_toon_spec.y > 0.5f && SampleShadowPcf(input.shadow_clip) < 0.5f;
+  bool shadowed =
+      g_toon_spec.y > 0.5f && SampleShadowPcf(input.shadow_clip, 0.0f) < 0.5f;
   return shadowed ? color * 0.75f : color;
 }
 
@@ -242,12 +253,20 @@ float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
   return (in_rim && keyed) ? g_cel_params.z : 1.0f;
 }
 
-float CelFactor(float3 N, float3 L, float4 shadow_clip, float depth) {
+// The top-down character map lands only on upward-facing surfaces, the sun map
+// only on surfaces facing the sun.
+float ShadowVisibility(float3 N, float3 L, float4 shadow_clip, float3 world_pos) {
+  float top_down = N.y > 0.0f ? SampleShadowPcf(shadow_clip, 0.0f) : 1.0f;
+  float4 sun_clip = mul(float4(world_pos, 1.0f), g_sun_view_proj);
+  float sun = dot(N, L) > 0.0f ? SampleShadowPcf(sun_clip, 1.0f) : 1.0f;
+  return min(top_down, sun);
+}
+
+float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5f) {
     return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRimFactor).
   }
-  // The top-down character shadow map only lands on upward-facing surfaces.
-  float in_light = N.y > 0.0f ? SampleShadowPcf(shadow_clip) : 1.0f;
+  float in_light = ShadowVisibility(N, L, shadow_clip, world_pos);
   float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth);
   float factor = lerp(1.0f, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
@@ -294,7 +313,7 @@ PsOutput ps_main(VsOutput input) {
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
   float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
-  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip, depth) *
+  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip, input.world_pos, depth) *
                   CharacterRimFactor(N, input.world_pos, input.vtx_flags);
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
   if (g_toon_spec.w > 0.5f && g_toon_spec.w < 1.5f) {
@@ -319,6 +338,7 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   vec4 g_sun_dir;
   vec4 g_cel_params;
   vec4 g_shadow_params;
+  mat4 g_sun_view_proj;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -373,7 +393,7 @@ void main() {
     }
   }
   vec4 wp = g_world * vec4(local_pos, 1.0);
-  gl_Position = g_light_view_proj * wp;
+  gl_Position = (g_skin_meta.w > 0.5 ? g_sun_view_proj : g_light_view_proj) * wp;
 }
 )GLSL";
 
@@ -387,6 +407,7 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   vec4 g_sun_dir;
   vec4 g_cel_params;
   vec4 g_shadow_params;
+  mat4 g_sun_view_proj;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -480,6 +501,7 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   vec4 g_sun_dir;
   vec4 g_cel_params;
   vec4 g_shadow_params;
+  mat4 g_sun_view_proj;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -529,7 +551,11 @@ vec3 ApplyDetail(vec3 base_rgb, vec3 detail) {
   return clamp(base_rgb * factor * g_detail_params.z, 0.0, 1.0);
 }
 
-float SampleShadowPcf(vec4 shadow_clip) {
+float ShadowTap(vec2 uv, float cmp_z) {
+  return texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(uv, cmp_z));
+}
+
+float SampleShadowPcf(vec4 shadow_clip, float half_index) {
   if (g_sun_dir.w <= 0.001 || abs(shadow_clip.w) < 1e-5) {
     return 1.0;
   }
@@ -539,13 +565,14 @@ float SampleShadowPcf(vec4 shadow_clip) {
       ndc.z <= 0.001 || ndc.z >= 0.999) {
     return 1.0;
   }
-  float t = g_shadow_params.w;
+  suv.x = (suv.x + half_index) * 0.5;
+  vec2 t = vec2(0.5, 1.0) * g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004;
   float vis = 0.0;
-  vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2(-t, -t), cmp_z));
-  vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2( t, -t), cmp_z));
-  vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2(-t,  t), cmp_z));
-  vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2( t,  t), cmp_z));
+  vis += ShadowTap(suv + t * vec2(-1.0, -1.0), cmp_z);
+  vis += ShadowTap(suv + t * vec2( 1.0, -1.0), cmp_z);
+  vis += ShadowTap(suv + t * vec2(-1.0,  1.0), cmp_z);
+  vis += ShadowTap(suv + t * vec2( 1.0,  1.0), cmp_z);
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
 }
 
@@ -576,11 +603,18 @@ float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
   return (in_rim && keyed) ? g_cel_params.z : 1.0;
 }
 
-float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, float depth) {
+float ShadowVisibility(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos) {
+  float top_down = N.y > 0.0 ? SampleShadowPcf(shadow_clip, 0.0) : 1.0;
+  vec4 sun_clip = g_sun_view_proj * vec4(world_pos, 1.0);
+  float sun = dot(N, L) > 0.0 ? SampleShadowPcf(sun_clip, 1.0) : 1.0;
+  return min(top_down, sun);
+}
+
+float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5) {
     return 1.0;
   }
-  float in_light = N.y > 0.0 ? SampleShadowPcf(shadow_clip) : 1.0;
+  float in_light = ShadowVisibility(N, L, shadow_clip, world_pos);
   float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0);
   float factor = mix(1.0, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
@@ -627,7 +661,7 @@ vec3 ShadeBumpToon(vec3 base_rgb, float base_alpha) {
   spec = spec < g_toon_params.z ? 0.0 : spec;
   vec3 lit_rgb = clamp(band * base_rgb + spec * g_toon_params.w, 0.0, 1.0);
   vec3 color = QuantizeBumpToon(lit_rgb);
-  bool shadowed = g_toon_spec.y > 0.5 && SampleShadowPcf(in_shadow_clip) < 0.5;
+  bool shadowed = g_toon_spec.y > 0.5 && SampleShadowPcf(in_shadow_clip, 0.0) < 0.5;
   return shadowed ? color * 0.75 : color;
 }
 
@@ -649,7 +683,7 @@ void main() {
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;
-  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, depth) *
+  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) *
                 CharacterRimFactor(N, in_world_pos, in_vtx_flags);
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
   if (g_toon_spec.w > 0.5 && g_toon_spec.w < 1.5) {
