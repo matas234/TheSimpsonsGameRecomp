@@ -359,5 +359,13 @@ Differences seen in several levels:
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-5. Pretzel dough reads about 0.55x its texture in native and 0.58x in emulated
-   (Land of Chocolate); source not found.
+5. Pretzels (Land of Chocolate), shading now matches; two color differences
+   remain. Check them against what the emulator really does before porting:
+   - The beige dough is slightly green in native: about (120, 112, 72) against
+     (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and
+     B, with G equal. Source not found.
+   - Emulated shows color banding on the pretzels that native does not. Likely
+     the G-buffer's direct-color packing: E902/D477 store R and G as 5-bit
+     fields (capped at 0.96) and B as 0.2 B in a 10-bit field, and the
+     composite reads them back (`R = frac(32 y)`, `G = g5/32 + 1/64`). Native
+     shades at full precision. Not verified.
