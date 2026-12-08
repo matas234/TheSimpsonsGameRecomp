@@ -335,7 +335,9 @@ PsOutput ps_main(VsOutput input) {
 
   PsOutput o;
   float ink_fade = saturate(g_shadow_params.y * depth);
-  o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? alpha : ink_fade);
+  // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
+  float blend_alpha = alpha * input.vtx_flags.a;
+  o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
   o.edge_data = float4(N * 0.5f + 0.5f, EdgeId(input.uv1, input.vtx_flags));
   return o;
 }
@@ -712,7 +714,9 @@ void main() {
   }
 
   float ink_fade = clamp(g_shadow_params.y * depth, 0.0, 1.0);
-  out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? alpha : ink_fade);
+  // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
+  float blend_alpha = alpha * in_vtx_flags.a;
+  out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
   out_edge_data = vec4(N * 0.5 + 0.5, EdgeId(in_uv1, in_vtx_flags));
 }
 )GLSL";
@@ -959,6 +963,95 @@ void main() {
   vec4 texel = texture(sampler2D(g_overlay_tex, g_overlay_sampler), in_uv);
   vec4 out_c = texel * in_color;
   if (out_c.a <= 0.002) {
+    discard;
+  }
+  out_color = out_c;
+}
+)GLSL";
+
+// ============================================================================
+// Pass 1C: game particles (VS 6F79F4AB2FC4F35E, evaluated on the CPU into view
+// space) over the scene, depth-tested but not depth-written. The game's pixel
+// shader outputs 2 * texture * colour.
+// ============================================================================
+
+inline constexpr char kParticleHlsl[] = R"HLSL(
+cbuffer ParticleCB : register(b0) {
+  float4 g_proj;  // native projection: x = -sx, y = sy, z = depth scale, w = depth bias
+};
+
+Texture2D<float4> g_particle_tex : register(t0);
+SamplerState g_particle_sampler : register(s0);
+
+struct VsIn {
+  float3 view : POSITION;
+  float2 uv : TEXCOORD0;
+  float4 color : COLOR0;
+};
+
+struct VsOut {
+  float4 pos : SV_POSITION;
+  float2 uv : TEXCOORD0;
+  float4 color : COLOR0;
+};
+
+VsOut vs_particle(VsIn input) {
+  VsOut o;
+  o.pos = float4(input.view.x * g_proj.x, input.view.y * g_proj.y,
+                 input.view.z * g_proj.z + g_proj.w, input.view.z);
+  o.uv = input.uv;
+  o.color = input.color;
+  return o;
+}
+
+float4 ps_particle(VsOut input) : SV_Target0 {
+  float4 out_c = 2.0f * g_particle_tex.Sample(g_particle_sampler, input.uv) * input.color;
+  // The game's 8-bit target clamps alpha; the float HDR target would not.
+  out_c.a = saturate(out_c.a);
+  if (out_c.a <= 0.0f) {
+    discard;
+  }
+  return out_c;
+}
+)HLSL";
+
+inline constexpr char kParticleVsGlsl[] = R"GLSL(
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform ParticleCB {
+  vec4 g_proj;
+};
+
+layout(location = 0) in vec3 in_view;
+layout(location = 1) in vec2 in_uv;
+layout(location = 2) in vec4 in_color;
+
+layout(location = 0) out vec2 out_uv;
+layout(location = 1) out vec4 out_color;
+
+void main() {
+  gl_Position = vec4(in_view.x * g_proj.x, in_view.y * g_proj.y,
+                     in_view.z * g_proj.z + g_proj.w, in_view.z);
+  out_uv = in_uv;
+  out_color = in_color;
+}
+)GLSL";
+
+inline constexpr char kParticlePsGlsl[] = R"GLSL(
+#version 450
+
+layout(set = 0, binding = 16) uniform texture2D g_particle_tex;
+layout(set = 1, binding = 0) uniform sampler g_particle_sampler;
+
+layout(location = 0) in vec2 in_uv;
+layout(location = 1) in vec4 in_color;
+
+layout(location = 0) out vec4 out_color;
+
+void main() {
+  vec4 out_c = 2.0 * texture(sampler2D(g_particle_tex, g_particle_sampler), in_uv) * in_color;
+  out_c.a = clamp(out_c.a, 0.0, 1.0);
+  if (out_c.a <= 0.0) {
     discard;
   }
   out_color = out_c;

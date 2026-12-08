@@ -76,6 +76,10 @@ struct CapturedDrawItem {
   bool skinned = false;
   bool is_transparent = false;
   bool two_sided = false;
+  // Shop glass (pixel shader 1A994434D48A5E92): texture colour without lighting.
+  bool glass = false;
+  bool cull_back = false;  // The game's back-face culling for this draw
+  bool depth_write = false;  // RB_DEPTHCONTROL z write, honoured for blended draws
   bool casts_shadow = true;
   // Drawn only into the sun shadow map (the game's sub_82706378 caster pass).
   bool shadow_only = false;
@@ -115,6 +119,28 @@ struct CapturedOverlay2DBatch {
   uint32_t vertex_count = 0;
 };
 
+// One corner of a game particle, in RenderWare view space (before projection).
+struct CapturedParticleVertex {
+  float view[3] = {};
+  float u = 0.0f;
+  float v = 0.0f;
+  float r = 1.0f;
+  float g = 1.0f;
+  float b = 1.0f;
+  float a = 1.0f;
+  float pad = 0.0f;
+};
+static_assert(sizeof(CapturedParticleVertex) == 40);
+
+struct CapturedParticleBatch {
+  CapturedTextureInfo tex;
+  bool additive = true;  // RB_BLENDCONTROL dest = one; otherwise inverse source alpha
+  // Draw only where the particle is behind scene depth (soft-occlusion emitters).
+  bool behind_geometry = false;
+  uint32_t first_vertex = 0;
+  uint32_t vertex_count = 0;
+};
+
 struct NativeFrameScene {
   uint64_t sequence = 0;
   CapturedCamera camera;
@@ -123,6 +149,8 @@ struct NativeFrameScene {
   std::vector<std::array<float, 16>> bones;  // Flat array of row-major 4x4 bone matrices
   std::vector<CapturedOverlay2DBatch> overlay_batches;
   std::vector<CapturedOverlay2DVertex> overlay_vertices;
+  std::vector<CapturedParticleBatch> particle_batches;
+  std::vector<CapturedParticleVertex> particle_vertices;
 };
 
 void InitSceneCapture(rex::Runtime* runtime);
