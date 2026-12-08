@@ -203,6 +203,18 @@ Shading pipeline (Land of Chocolate):
   constants; `c46` is the material's speed, `c22.x` the game clock). The sky is in
   a static command buffer, so native refreshes the scroll from the live `c22.x` on
   each replay. Native binds the layers at `t4`/`t5` (Vulkan binding 20).
+- Sky and far backdrop: `FC18` writes `z = w`, so the sky lies on the far plane.
+  `49EB` also discards where `tf3` is set, read at the screen position mapped
+  through `c23`. At draw time `c23 = (0, 0, 1, 1)`, so `tf3` is a screen-space mask
+  of the far backdrop (overworld mountains, cooling towers, the Uranus globe),
+  not a panorama; material slot 27 holds only a placeholder, and binding it cut a
+  fixed shape out of the sky. Native gets the same result by drawing the sky with
+  clip `z = 0` (reversed-Z far plane, `albedo_params.w` +2), so the sky fills only
+  pixels nothing else covered. Before this the sky dome hid the backdrop
+  (`docs/images/overworld-backdrop-native.png` shows it drawn). Two differences
+  remain: the backdrop gets no ink in native but has outlines in emulated, and
+  the text on the Uranus ring spins in emulated, so the backdrop is animated
+  (UV scroll or a moving mesh, not found yet); native draws it still.
 - Per-draw switches in the world shaders, read from the constant shadow
   (`CaptureShaderSwitches`): `4694`/`E902` receive cast shadow when
   `c47.x != 0` and use the N·L band when `c46.x != 0`; `D477` (pretzel
@@ -232,6 +244,22 @@ Shading pipeline (Land of Chocolate):
   boundary pixels, which inked both sides of a line (2 px). Along each compared
   axis the composite snaps a pixel whose fields match neither neighbour to the
   closer one (`EdgeTexel`), which gives the game's 1 px lines.
+- Ink details that matter. The G-buffer `.x` is 10-bit, so a direct-color id
+  reads `round((base + cell) / 2) / 1023` and matches a palette mesh of the same
+  base when its second-UV cell is near the base. The shader picks the mode, not
+  the texture: `E170` and `E902` write `.w >= 0.6` (direct) even when they sample
+  a 64×64 palette (`PaletteMode` = 2). Neighbouring palette cells are one 8-bit
+  step apart in native's edge target, and that counts as a difference. Thin
+  flagged lines (Homer's hair zigzag and ear curl) are black geometry, not ink.
+  Any flag coverage blocks ink, and the composite unmixes a partly flagged pixel
+  against an unflagged neighbour (`UnmixFlagged`): with one covered sample in
+  four it takes the line color, so the line stays solid and 1 px. SSIM: Mob
+  Rules 0.879 to 0.890, Big Super 0.821 to 0.832. The hair still reads slightly
+  heavier than in emulated.
+- Palette shaders (`4694`, characters `4BF6`) also write the palette half
+  (`frac(v) >= 0.5`) as the 0.25 bit of `.z`; the edge search adds it to the
+  cell. Native ignores it. The Land of Chocolate shop sign still shows a doubled
+  outline and dots inside the "C" ring; the cause is not found.
 - The game's depth pre-pass (return address `0x826FF588`) draws world meshes with
   `RB_COLOR_MASK` 0 before the real draws. Scene capture skips draws with color
   writes off; drawn in color they z-fought the real draw with a stale ink id
@@ -321,9 +349,11 @@ Differences seen in several levels:
   fade; source not found (see "Not fog" above).
 - Missing effects: particles, torch fire, light cones (Bartman Begins), the water
   shader (Big Super), dust.
-- Missing far backdrops (tree line in Neverquest, church spire in Springfield Stood
-  Still, smokestacks in Grand Theft Scratchy) and the dark crack-line layer on cave
-  and cliff walls (Bartman Begins, Big Super).
+- Far backdrops were hidden by the sky dome; the overworld's now draw (see the
+  sky notes). Not rechecked: the tree line in Neverquest, the church spire in
+  Springfield Stood Still and the smokestacks in Grand Theft Scratchy. The dark
+  crack-line layer on cave and cliff walls (Bartman Begins, Big Super) is still
+  missing.
 - Lane markings get ink outlines in native but not in emulated (Mob Rules).
 - Native runs sometimes show a "Connect Controller" message that emulated runs do
   not; not investigated.
@@ -358,14 +388,16 @@ Differences seen in several levels:
    `6EB5…`) against native's material textures.
 3. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-4. 3D particles, billboards, water, far backdrops. Particles from
+4. Far backdrop: ink outlines and the spinning Uranus ring text (see the sky
+   notes).
+5. 3D particles, billboards, water. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
    `docs/native-particles.md`. `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-5. Pretzels (Land of Chocolate), shading now matches; two color differences
+6. Pretzels (Land of Chocolate), shading now matches; two color differences
    remain. Check them against what the emulator really does before porting:
    - The beige dough is slightly green in native: about (120, 112, 72) against
      (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and
