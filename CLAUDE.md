@@ -134,8 +134,8 @@ Shading pipeline (Land of Chocolate):
   meshes (VS `130A4B1639599136`, `916E…`, strides 28 and 36) and 56-byte skinned
   ones (`6622…`); world shaders apply it on `tf0` where N·L > 0 (railing and tree
   shadows on the Mob Rules sidewalk). Most static world casts nothing (none in
-  Land of Chocolate). Both maps are 1024². The game makes nine compare taps and blends
-  the four 2×2 sums by `frac(uv · 1024)`, which equals four bilinear compare
+  Land of Chocolate). Both maps are 1024². The game makes nine compare taps
+  and blends the four 2×2 sums by `frac(uv · 1024)`, which equals four bilinear compare
   taps half a texel from the center, then stores shadow as an on/off flag in
   the G-buffer, so edges come out hard and stepped. Native uses 1024² halves,
   the same four taps and a 0.5 threshold (Mob Rules 0.854 to 0.857). Native
