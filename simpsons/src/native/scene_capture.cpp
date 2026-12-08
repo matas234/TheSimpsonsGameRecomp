@@ -371,10 +371,11 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     }
   }
 
-  // EA RW4.5 Detail / Multi-Texture Layer parameters:
-  //   0xC0852CFE: float4 [uv_scale_u, uv_scale_v, strength, blend_mode]
-  //   0x72EAB412: float4 [tint_r, tint_g, tint_b, coord_flag]
-  //   0x73EAB412: float4 [bias_r, bias_g, bias_b, 0]
+  // EA RW4.5 detail layer parameters, verified against the GPU constants of the
+  // detail pixel shader (E170B95B0BC27F3C):
+  //   0xC0852CFE = c47: [uv_scale_u, uv_scale_v, 1, 0]
+  //   0x72EAB412 = c46: [contrast_r, contrast_g, contrast_b, world_projection]
+  //   0x73EAB412 = c45: [bias_r, bias_g, bias_b, 0]
   //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
   bool has_detail_params = false;
   CapturedTextureInfo detail_slot23{};
@@ -413,7 +414,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       } else if (w1 == 0x72EAB412u) {
         for (int c = 0; c < 4; ++c) {
           const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
-          if (IsFinite(v)) item.detail_tint[c] = v;
+          if (IsFinite(v)) item.detail_contrast[c] = v;
         }
       } else if (w1 == 0x73EAB412u) {
         for (int c = 0; c < 4; ++c) {
@@ -434,6 +435,25 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
   }
 
   return found_albedo;
+}
+
+// The detail intensity (pixel shader c49.w) is not in the EA parameter block,
+// so read it from the device's pixel constant shadow, which holds this draw's.
+void CaptureDetailIntensity(const uint8_t* base, uint32_t device,
+                            CapturedDrawItem& item) {
+  constexpr uint32_t kPixelConstantShadowOffset = 0x1780;
+  constexpr uint32_t kDetailIntensityConstant = 49;
+  if (item.detail_params[2] <= 0.0f) {
+    return;
+  }
+  const uint32_t addr =
+      device + kPixelConstantShadowOffset + kDetailIntensityConstant * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    item.detail_params[2] = 0.0f;
+    return;
+  }
+  const float intensity = LoadGuestFloat(base, addr + 12);
+  item.detail_params[2] = IsFinite(intensity) && intensity > 0.0f ? intensity : 0.0f;
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -909,6 +929,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
   if (matched_sub_addr) {
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
+    CaptureDetailIntensity(base, device_addr, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.

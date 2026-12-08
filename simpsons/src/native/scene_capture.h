@@ -48,9 +48,10 @@ struct CapturedDrawItem {
   CapturedMeshAlloc mesh;
   CapturedTextureInfo albedo_tex;
   CapturedTextureInfo detail_tex;
-  float detail_params[4] = {0.0f, 0.0f, 0.0f, 0.0f};  // xy=uv_scale, z=strength(>0 active), w=mode
-  float detail_tint[4] = {1.0f, 1.0f, 1.0f, 0.0f};    // rgb=tint, w=coord_mode
-  float detail_bias[4] = {0.5f, 0.5f, 0.5f, 0.0f};    // rgb=neutral/bias, w=0
+  // The detail layer's pixel shader constants: c47, c49.w, c46 and c45.
+  float detail_params[4] = {0.0f, 0.0f, 0.0f, 0.0f};    // xy=uv scale, z=intensity
+  float detail_contrast[4] = {2.0f, 2.0f, 2.0f, 0.0f};  // rgb=contrast, w=projection
+  float detail_bias[4] = {0.5f, 0.5f, 0.5f, 0.0f};      // rgb=bias
   std::array<float, 16> world{};  // Row-major 4x4 affine world matrix
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float alpha_cutout = 0.0f;

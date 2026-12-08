@@ -28,9 +28,9 @@ cbuffer DrawCB : register(b1) {
   float4 g_base_color;
   float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
   float4 g_skin_meta;     // x = bone_count (0=static, >0=skinned), y = detail_has_alpha
-  float4 g_detail_params; // xy = uv_scale, z = strength (>0 = active), w = mode
-  float4 g_detail_tint;   // rgb = tint, w = coord_mode
-  float4 g_detail_bias;   // rgb = neutral/bias, w = reserved
+  float4 g_detail_params;   // xy = uv scale (c47), z = intensity (c49.w, >0 = active)
+  float4 g_detail_contrast; // rgb = contrast (c46), w = world projection flag
+  float4 g_detail_bias;     // rgb = bias (c45)
 };
 
 struct BoneMat {
@@ -131,6 +131,27 @@ VsOutput vs_main(VsInput input) {
   return o;
 }
 
+// Detail layer coordinates as the game's world vertex shader makes them: uv0, or
+// world position projected along the dominant normal axis (z first, then y).
+float2 DetailUv(float3 n, float3 world_pos, float2 uv) {
+  if (g_detail_contrast.w <= 0.5f) {
+    return uv * g_detail_params.xy;
+  }
+  float3 an = abs(n);
+  float2 projected = (an.z > max(an.x, an.y)) ? world_pos.xy
+                   : (an.y > an.x)            ? world_pos.xz
+                                              : world_pos.yz;
+  return projected * g_detail_params.xy;
+}
+
+// The game's detail blend: scale by 1 + sign(d) * saturate(|d| * contrast) with
+// d = detail - bias, then by the intensity.
+float3 ApplyDetail(float3 base_rgb, float3 detail) {
+  float3 d = detail - g_detail_bias.rgb;
+  float3 factor = 1.0f + sign(d) * saturate(abs(d) * g_detail_contrast.rgb);
+  return saturate(base_rgb * factor * g_detail_params.z);
+}
+
 float SampleShadowPcf(float4 shadow_clip) {
   if (g_sun_dir.w <= 0.001f || abs(shadow_clip.w) < 1e-5f) {
     return 1.0f;
@@ -166,20 +187,9 @@ PsOutput ps_main(VsOutput input) {
 
   float3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001f) {
-    float2 det_uv;
-    if (g_detail_tint.w > 0.5f) {
-      float3 an = abs(N);
-      float2 world_uv = (an.y >= an.x && an.y >= an.z) ? input.world_pos.xz
-                      : (an.x >= an.z)                 ? input.world_pos.zy
-                                                       : input.world_pos.xy;
-      det_uv = world_uv * g_detail_params.xy;
-    } else {
-      det_uv = input.uv * g_detail_params.xy;
-    }
-    float4 det = g_detail.Sample(g_albedo_sampler, det_uv);
-    float strength = saturate(g_detail_params.z);
-    float3 mod_col = saturate(base_srgb * (det.rgb * 2.0f));
-    base_srgb = lerp(base_srgb, mod_col, strength);
+    float2 det_uv = DetailUv(input.world_normal, input.world_pos, input.uv);
+    float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
+    base_srgb = ApplyDetail(base_srgb, detail);
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
@@ -211,7 +221,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -279,7 +289,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -372,7 +382,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_object_meta;
   vec4 g_skin_meta;
   vec4 g_detail_params;
-  vec4 g_detail_tint;
+  vec4 g_detail_contrast;
   vec4 g_detail_bias;
 };
 
@@ -391,6 +401,23 @@ layout(location = 5) in vec2 in_uv1;
 
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec4 out_edge_data;
+
+vec2 DetailUv(vec3 n, vec3 world_pos, vec2 uv) {
+  if (g_detail_contrast.w <= 0.5) {
+    return uv * g_detail_params.xy;
+  }
+  vec3 an = abs(n);
+  vec2 projected = (an.z > max(an.x, an.y)) ? world_pos.xy
+                 : (an.y > an.x)            ? world_pos.xz
+                                            : world_pos.yz;
+  return projected * g_detail_params.xy;
+}
+
+vec3 ApplyDetail(vec3 base_rgb, vec3 detail) {
+  vec3 d = detail - g_detail_bias.rgb;
+  vec3 factor = 1.0 + sign(d) * clamp(abs(d) * g_detail_contrast.rgb, 0.0, 1.0);
+  return clamp(base_rgb * factor * g_detail_params.z, 0.0, 1.0);
+}
 
 float SampleShadowPcf(vec4 shadow_clip) {
   if (g_sun_dir.w <= 0.001 || abs(shadow_clip.w) < 1e-5) {
@@ -425,20 +452,9 @@ void main() {
 
   vec3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001) {
-    vec2 det_uv;
-    if (g_detail_tint.w > 0.5) {
-      vec3 an = abs(N);
-      vec2 world_uv = (an.y >= an.x && an.y >= an.z) ? in_world_pos.xz
-                    : (an.x >= an.z)                 ? in_world_pos.zy
-                                                     : in_world_pos.xy;
-      det_uv = world_uv * g_detail_params.xy;
-    } else {
-      det_uv = in_uv * g_detail_params.xy;
-    }
-    vec4 det = texture(sampler2D(g_detail, g_albedo_sampler), det_uv);
-    float strength = clamp(g_detail_params.z, 0.0, 1.0);
-    vec3 mod_col = clamp(base_srgb * (det.rgb * 2.0), 0.0, 1.0);
-    base_srgb = mix(base_srgb, mod_col, strength);
+    vec2 det_uv = DetailUv(in_world_normal, in_world_pos, in_uv);
+    vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
+    base_srgb = ApplyDetail(base_srgb, detail);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   vec3 shaded = albedo * mix(g_cel_params.y, 1.0, lit);

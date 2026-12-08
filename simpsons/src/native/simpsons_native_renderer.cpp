@@ -135,9 +135,9 @@ struct alignas(16) DrawConstants {
   float base_color[4];
   float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
   float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1)
-  float detail_params[4]; // xy=uv_scale, z=strength(>0 active), w=mode
-  float detail_tint[4];   // rgb=tint, w=coord_mode
-  float detail_bias[4];   // rgb=neutral/bias, w=0
+  float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
+  float detail_contrast[4];  // rgb=contrast, w=world projection flag
+  float detail_bias[4];      // rgb=bias
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -1313,7 +1313,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           const bool detail_has_alpha = (dfmt == 6u || dfmt == 19u || dfmt == 20u);
           dcb.skin_meta[1] = detail_has_alpha ? 1.0f : 0.0f;
           std::memcpy(dcb.detail_params, item.detail_params, sizeof(dcb.detail_params));
-          std::memcpy(dcb.detail_tint, item.detail_tint, sizeof(dcb.detail_tint));
+          std::memcpy(dcb.detail_contrast, item.detail_contrast,
+                      sizeof(dcb.detail_contrast));
           std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
         }
         if (apply_skin) ++skinned_draws;
