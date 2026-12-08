@@ -50,6 +50,7 @@ Texture2D<float4> g_albedo : register(t0);
 StructuredBuffer<BoneMat> g_bones : register(t1);
 Texture2D<float> g_shadow_map : register(t2);
 Texture2D<float4> g_detail : register(t3);
+Texture2D<float4> g_clouds[2] : register(t4);
 SamplerState g_albedo_sampler : register(s0);
 SamplerComparisonState g_shadow_sampler : register(s1);
 
@@ -285,6 +286,14 @@ float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float 
   return factor;
 }
 
+// The sky shader (49EB) lays two scrolling cloud layers over the base by alpha.
+float3 AddClouds(float3 sky, float2 uv) {
+  float4 near_layer = g_clouds[0].Sample(g_albedo_sampler, uv + g_toon_light.xy);
+  float4 far_layer = g_clouds[1].Sample(g_albedo_sampler, uv + g_toon_light.zw);
+  sky = lerp(sky, near_layer.rgb, near_layer.a);
+  return lerp(sky, far_layer.rgb, far_layer.a);
+}
+
 // D477's highlight: V offset by c40.z along world x, reflected about N, against V.
 float Gloss(float3 N, float3 world_pos) {
   float3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -336,6 +345,9 @@ PsOutput ps_main(VsOutput input) {
   }
   if (g_toon_spec.w > 2.5f) {
     base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
+  }
+  if (g_albedo_params.w > 0.5f) {
+    base_srgb = AddClouds(base_srgb, input.uv);
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
@@ -551,6 +563,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
 layout(set = 0, binding = 18) uniform texture2D g_shadow_map;
 layout(set = 0, binding = 19) uniform texture2D g_detail;
+layout(set = 0, binding = 20) uniform texture2D g_clouds[2];
 layout(set = 1, binding = 0) uniform sampler g_albedo_sampler;
 layout(set = 1, binding = 1) uniform samplerShadow g_shadow_sampler;
 
@@ -606,6 +619,15 @@ float SampleShadowPcf(vec4 shadow_clip, float half_index) {
   vis += ShadowTap(suv + t * vec2(-1.0,  1.0), cmp_z);
   vis += ShadowTap(suv + t * vec2( 1.0,  1.0), cmp_z);
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
+}
+
+vec3 AddClouds(vec3 sky, vec2 uv) {
+  vec4 near_layer =
+      texture(sampler2D(g_clouds[0], g_albedo_sampler), uv + g_toon_light.xy);
+  vec4 far_layer =
+      texture(sampler2D(g_clouds[1], g_albedo_sampler), uv + g_toon_light.zw);
+  sky = mix(sky, near_layer.rgb, near_layer.a);
+  return mix(sky, far_layer.rgb, far_layer.a);
 }
 
 float Gloss(vec3 N, vec3 world_pos) {
@@ -728,6 +750,9 @@ void main() {
   }
   if (g_toon_spec.w > 2.5) {
     base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
+  }
+  if (g_albedo_params.w > 0.5) {
+    base_srgb = AddClouds(base_srgb, in_uv);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;

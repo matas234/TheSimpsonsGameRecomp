@@ -408,7 +408,9 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     const uint32_t w2 = LoadGuestU32(base, entry + 8);
     const uint32_t ptype = w0 & 0xFFu;
     const uint32_t pslot = (w0 >> 16) & 0x3Fu;
-    if (ptype == 1u && i != albedo_param_idx) {
+    if (ptype == 1u && (pslot == 25u || pslot == 26u)) {
+      try_param_index(i, item.cloud_tex[pslot - 25u]);
+    } else if (ptype == 1u && i != albedo_param_idx) {
       CapturedTextureInfo cand{};
       if (try_param_index(i, cand)) {
         if (pslot == 23u) {
@@ -565,6 +567,41 @@ uint64_t PixelShaderHash(const uint8_t* base, uint32_t device) {
   return hash;
 }
 
+bool LoadVertexConstant(const uint8_t* base, uint32_t device, uint32_t reg,
+                        float out[4]) {
+  constexpr uint32_t kVertexConstantShadowOffset = 0x780;
+  const uint32_t addr = device + kVertexConstantShadowOffset + reg * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    return false;
+  }
+  for (uint32_t c = 0; c < 4; ++c) {
+    out[c] = LoadGuestFloat(base, addr + c * 4);
+    if (!IsFinite(out[c])) return false;
+  }
+  return true;
+}
+
+// The sky's vertex shader (FC18) scrolls the cloud layers' UVs by c46 * c22.x,
+// with c22.x the game's clock. The sky sits in a static command buffer, so the
+// offsets are refreshed from the live clock on every replay.
+void ScrollSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float clock[4] = {};
+  if (!LoadVertexConstant(base, device, 22, clock)) {
+    return;
+  }
+  for (int i = 0; i < 4; ++i) {
+    item.cloud_uv[i] = std::fmod(item.cloud_speed[i] * clock[0], 1.0f);
+  }
+}
+
+void CaptureSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  if (!LoadVertexConstant(base, device, 46, item.cloud_speed)) {
+    return;
+  }
+  item.sky_clouds = true;
+  ScrollSkyClouds(base, device, item);
+}
+
 // The world shaders switch cast shadow and the N.L band per draw from their
 // constants; D477 also adds a specular highlight (see CLAUDE.md).
 void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
@@ -573,7 +610,12 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   constexpr uint64_t kCandyWall = 0xE902670C54F23E05ull;
   constexpr uint64_t kChocolate = 0xD47763174A0A2B92ull;
   constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
+  constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
   item.pixel_shader = PixelShaderHash(base, device);
+  if (item.pixel_shader == kSky) {
+    CaptureSkyClouds(base, device, item);
+    return;
+  }
   float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
   if (!LoadPixelConstant(base, device, 40, c40) ||
       !LoadPixelConstant(base, device, 45, c45) ||
@@ -1604,6 +1646,9 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
       return;
     }
     g_accumulating.draws.push_back(item);
+    if (item.sky_clouds) {
+      ScrollSkyClouds(base, device, g_accumulating.draws.back());
+    }
     if (item.ink_id_at_replay && has_ink_id) {
       g_accumulating.draws.back().object_id = ink_id;
     }

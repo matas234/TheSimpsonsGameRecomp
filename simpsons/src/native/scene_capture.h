@@ -88,6 +88,10 @@ struct CapturedDrawItem {
   bool receives_shadow = true;
   int32_t facing_band = -1;  // The N.L band: 1 on, 0 off, -1 unknown
   float gloss[4] = {};  // D477 specular: x = scale c47.x, y = power c50.x, z = c40.z
+  bool sky_clouds = false;  // 49EB sky: two scrolling cloud layers over the base
+  CapturedTextureInfo cloud_tex[2];
+  float cloud_speed[4] = {};  // UV scroll per clock unit (VS c46): xy near, zw far
+  float cloud_uv[4] = {};     // UV offsets of the cloud layers at this frame
 };
 
 struct CapturedLighting {

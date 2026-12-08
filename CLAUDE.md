@@ -197,6 +197,12 @@ Shading pipeline (Land of Chocolate):
   and its size. XXH3 of that code is the runtime's shader hash
   (`PixelShaderHash`). Literal constants (`c251`-`c255`) live in the blob, not
   in the device's constant shadow.
+- Sky: pixel shader `49EB` with vertex shader `FC18`. It lays two cloud layers
+  (`tf1`, `tf2`; material texture slots 25 and 26) over the base sky (`tf0`) by
+  their alpha, near layer first. Their UVs scroll by `c46 * c22.x` (vertex
+  constants; `c46` is the material's speed, `c22.x` the game clock). The sky is in
+  a static command buffer, so native refreshes the scroll from the live `c22.x` on
+  each replay. Native binds the layers at `t4`/`t5` (Vulkan binding 20).
 - Per-draw switches in the world shaders, read from the constant shadow
   (`CaptureShaderSwitches`): `4694`/`E902` receive cast shadow when
   `c47.x != 0` and use the N·L band when `c46.x != 0`; `D477` (pretzel
