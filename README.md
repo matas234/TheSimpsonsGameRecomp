@@ -77,7 +77,7 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
    Even when stationary/unfocused (without flickering), the Native Renderer currently achieves `~0.64` SSIM against the Emulated Xenos renderer in *Land of Chocolate* because **4 core RenderWare 4.5 / EA visual passes have not been implemented yet**:
 
    1. **Multi-texture / detail layers** — the graham-cracker panels, wall sprinkles, and chocolate plaza tiles use a secondary texture/UV channel in EA's RW4.5 shader blocks that the native pass doesn't sample yet.
-   2. **Sky color** — in the default *Land of Chocolate* view the Emulated sky is a flat pink `(249,152,175)`, not a dome mesh. Every gameplay clear through `sub_824529C0` is black, so Native falls back to its hardcoded pale blue. The pink is likely applied in the post-process pass (`sub_826B08B0`) or a resolve clear; not yet confirmed. (`8276AD28` / `8276BDAC` were ruled out: they draw a rotated 2D sprite.)
+   2. **Sky & static scenery (now captured)** — the sky and other static objects are recorded once at load into D3D command buffers (`sub_826F4D08` → `sub_82701448` → `sub_826F4F58`) and replayed every frame with `D3DDevice_RunCommandBuffer` (`sub_8245C7A0`). Native now stores each buffer's draws and appends them on replay. The sky shows pink but lighter than Emulated (`(233,187,205)` vs `(249,152,175)`) because it goes through the same lit, tone-mapped shader as the world.
    3. **Shoppe glass opacity** — Ye Olde Chocolate Shoppe's glass stores its translucency in an EA shader float constant rather than `RpMaterial` alpha, so it currently draws opaque cyan over the chocolates inside.
    4. **APT/Flash 2D HUD** — `[RMB]` renders via RW4.5 font canvas, while Homer's head / green burp cloud / meter bar come from the separate APT/Flash 2D pass (`823F4C00`).
 
@@ -104,7 +104,8 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 
 ### P1 — Native Renderer Visual Parity (`~0.64` → `0.90+` SSIM vs Emulated Xenos & Xenia Canary)
 - [ ] **Multi-texture / detail layers:** Inspect EA RW4.5 shader blocks (`CaptureEaShaderBlockTexture`) and secondary vertex UVs (`TEXCOORD1` / blend weights) so building sprinkles, graham-cracker panels, and plaza chocolate tiles render accurately.
-- [ ] **Sky color:** find where Emulated gets the pink *Land of Chocolate* sky (post-process `sub_826B08B0` or a resolve clear) and feed it to Native instead of the hardcoded clear color.
+- [x] **Sky & static scenery:** capture draws recorded into static command buffers and append them when the game replays them.
+- [ ] **Shading & tone match:** Native lighting and tone mapping differ from Emulated across the scene (the sky is lighter and less saturated, characters and buildings brighter); match the original EA shaders.
 - [ ] **EA shader constant alpha / glass translucency:** Parse shader float opacity parameters from EA shader blocks so Shoppe windows (`SALE 50% OFF`) and other translucent materials blend properly in Pass 1B.
 - [ ] **APT/Flash 2D HUD pass & 2D text fix:** Capture the APT/Flash 2D pass (`823F4C00` via `8244CF78`) for Homer's burp meter, health donut, objective cloud backing, and checklist icons, and fix multi-flush font capture in `sub_826BE8C0` so inline-icon objective strings aren't truncated.
 - [ ] **3D particles & billboards:** Capture and render `sub_82751E38` / `82751E7C` particle/billboard draws in Pass 1B.

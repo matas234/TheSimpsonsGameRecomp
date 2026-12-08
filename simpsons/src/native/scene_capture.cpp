@@ -12,6 +12,9 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/logging.h>
@@ -46,6 +49,12 @@ REX_EXTERN(__imp__sub_826BE8C0);
 REX_EXTERN(sub_826BE8C0);
 REX_EXTERN(__imp__sub_824544F0);
 REX_EXTERN(sub_824544F0);
+REX_EXTERN(__imp__sub_826F4D08);
+REX_EXTERN(sub_826F4D08);
+REX_EXTERN(__imp__sub_826F4F58);
+REX_EXTERN(sub_826F4F58);
+REX_EXTERN(__imp__sub_8245C7A0);
+REX_EXTERN(sub_8245C7A0);
 
 namespace simpsons::native {
 
@@ -109,6 +118,8 @@ thread_local LastSkinPalette t_last_skin_palette{};
 thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
 thread_local ActiveMeshScope t_active_scope{};
 thread_local uint32_t t_rw_stage0_raster = 0;
+// Command buffer the game is recording on this thread (0 when not recording).
+thread_local uint32_t t_recording_cmdbuf = 0;
 
 rex::Runtime* g_runtime = nullptr;
 std::atomic<bool> g_capture_ready{false};
@@ -117,6 +128,10 @@ NativeFrameScene g_accumulating;
 NativeFrameScene g_published;
 uint64_t g_sequence = 0;
 uint32_t g_empty_publish_streak = 0;
+// Draws recorded into static command buffers at load time, keyed by buffer handle.
+// The game replays these every frame (sky, distant scenery) without re-drawing.
+std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
+std::unordered_set<uint32_t> g_cmdbufs_replayed_this_frame;
 
 bool IsFinite(float v) {
   return std::isfinite(v) && std::fabs(v) < 1e7f;
@@ -525,8 +540,10 @@ bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t a
                           bool skinned, bool force_transparent, ActiveMeshScope& prev_out) {
   prev_out = t_active_scope;
   t_active_scope = {};
-  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
-      !rex::graphics::IsNativeRenderActive()) {
+  // Recordings happen once at load, so capture them even while native is off;
+  // that way an F5 toggle later still has the replayed objects.
+  const bool active = rex::graphics::IsNativeRenderActive() || t_recording_cmdbuf != 0;
+  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() || !active) {
     return false;
   }
   if (!mesh_section || !atomic || !IsGuestRangeReadable(mesh_section, 44) ||
@@ -598,6 +615,8 @@ void InitSceneCapture(rex::Runtime* runtime) {
   g_runtime = runtime;
   g_accumulating = {};
   g_published = {};
+  g_cmdbuf_draws.clear();
+  g_cmdbufs_replayed_this_frame.clear();
   g_sequence = 0;
   g_capture_ready.store(runtime != nullptr, std::memory_order_release);
 }
@@ -606,6 +625,8 @@ void ShutdownSceneCapture() {
   g_capture_ready.store(false, std::memory_order_release);
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   g_runtime = nullptr;
+  g_cmdbuf_draws.clear();
+  g_cmdbufs_replayed_this_frame.clear();
   g_accumulating.draws.clear();
   g_accumulating.bones.clear();
   g_accumulating.overlay_batches.clear();
@@ -916,6 +937,10 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
                                 t_active_scope.section_bone_count <= 256;
 
   std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (t_recording_cmdbuf) {
+    g_cmdbuf_draws[t_recording_cmdbuf].push_back(item);
+    return;
+  }
   if (!g_accumulating.camera.valid) {
     CaptureCameraLocked(base, g_accumulating.camera);
   }
@@ -1062,6 +1087,38 @@ void PublishCapturedScene() {
   g_accumulating.overlay_vertices.clear();
   g_accumulating.camera = {};
   g_accumulating.lighting = {};
+  g_cmdbufs_replayed_this_frame.clear();
+}
+
+void BeginCommandBufferCapture(uint32_t cmdbuf) {
+  t_recording_cmdbuf = cmdbuf;
+  if (!cmdbuf) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_cmdbuf_draws[cmdbuf].clear();
+}
+
+void EndCommandBufferCapture() {
+  t_recording_cmdbuf = 0;
+}
+
+void ReplayCommandBufferCapture(uint32_t cmdbuf) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  const auto it = g_cmdbuf_draws.find(cmdbuf);
+  if (it == g_cmdbuf_draws.end() || !g_cmdbufs_replayed_this_frame.insert(cmdbuf).second) {
+    return;
+  }
+  for (const CapturedDrawItem& item : it->second) {
+    if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
+      return;
+    }
+    g_accumulating.draws.push_back(item);
+  }
 }
 
 bool ConsumeCapturedScene(NativeFrameScene& out) {
@@ -1146,4 +1203,26 @@ REX_FUNC(sub_824544F0) {
     simpsons::native::PublishCapturedScene();
   }
   __imp__sub_824544F0(ctx, base);
+}
+
+// Begins recording a static command buffer for one RW atomic; returns its handle.
+REX_FUNC(sub_826F4D08) {
+  __imp__sub_826F4D08(ctx, base);
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::BeginCommandBufferCapture(ctx.r3.u32);
+  }
+}
+
+// Ends the recording started by sub_826F4D08.
+REX_FUNC(sub_826F4F58) {
+  simpsons::native::EndCommandBufferCapture();
+  __imp__sub_826F4F58(ctx, base);
+}
+
+// D3DDevice_RunCommandBuffer(device, cmdbuf, predication).
+REX_FUNC(sub_8245C7A0) {
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::ReplayCommandBufferCapture(ctx.r4.u32);
+  }
+  __imp__sub_8245C7A0(ctx, base);
 }

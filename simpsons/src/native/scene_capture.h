@@ -118,9 +118,15 @@ void RecordBeginVertices(const uint8_t* base, uint32_t device_addr, uint32_t cal
                          uint32_t prim_type, uint32_t vertex_count, uint32_t stride);
 void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_ptr);
 
-// Publishes the completed game-thread scene buffer at the true frame boundary
-// (right before VdSwap / sub_82453EB0) so the GPU thread never reads a partial frame.
+// Publishes the completed scene at D3DDevice_Swap, on the thread that records
+// the frame's draws, so the GPU thread never reads a partial frame.
 void PublishCapturedScene();
+
+// Static command buffers: draws captured between Begin and End belong to `cmdbuf`
+// and are appended to the frame each time the game replays that buffer.
+void BeginCommandBufferCapture(uint32_t cmdbuf);
+void EndCommandBufferCapture();
+void ReplayCommandBufferCapture(uint32_t cmdbuf);
 
 // Copies the most recently published complete scene into `out`. Returns true if
 // a non-empty valid scene is available.
