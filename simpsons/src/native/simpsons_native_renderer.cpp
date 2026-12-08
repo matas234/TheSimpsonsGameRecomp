@@ -103,7 +103,7 @@ constexpr uint32_t kMaxOverlayBatchesUpload = 512;
 constexpr uint32_t kMaxOverlayVerticesUpload = 32768;
 constexpr uint32_t kUploadRingFrames = 6;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
-constexpr uint32_t kShadowMapSize = 2048;
+constexpr uint32_t kShadowMapSize = 1024;  // The game's maps are 1024x1024.
 
 // EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
 constexpr uint32_t kDeclTypeFloat3 = 0x002A23B9;
@@ -126,18 +126,26 @@ struct alignas(16) FrameConstants {
   float light_view_proj[16];
   float camera_pos[4];
   float sun_dir[4];        // xyz=direction to the light, w=shadow_strength
-  float cel_params[4];     // x=lit N.L threshold, y=shadowed brightness
-  float shadow_params[4];  // w=1/shadow_map_size
+  float cel_params[4];     // x=N.L threshold, y=shadowed, z=facing away
+  float shadow_params[4];  // x=shadow fade, y=ink fade (x depth), w=1/shadow_map_size
+  float sun_view_proj[16];  // Sun shadow map (props), right half of the shadow atlas
 };
+static_assert(sizeof(FrameConstants) <= kCbStride);
 
 struct alignas(16) DrawConstants {
   float world[16];
   float base_color[4];
   float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
-  float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1)
+  float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1),
+                          // z=1 for alpha-blended draws, w=1 for sun map casters
   float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
   float detail_contrast[4];  // rgb=contrast, w=world projection flag
   float detail_bias[4];      // rgb=bias
+  float toon_light[4];       // bump toon c44
+  float toon_bands[4];       // bump toon c45
+  float toon_params[4];      // bump toon c46
+  float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
+  float albedo_params[4];    // x=1: point-sample the albedo (palette texture)
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -260,12 +268,75 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   proj_out[14] = b;
 }
 
-// Cel lighting as the game's world pixel shaders do it: lit when N.L passes
-// c253.w and the pixel is outside cast shadow, otherwise scaled by c252.x.
+void FillBumpToonConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.toon_light, item.toon_light, sizeof(dcb.toon_light));
+  std::memcpy(dcb.toon_bands, item.toon_bands, sizeof(dcb.toon_bands));
+  std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
+  std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
+  dcb.toon_spec[3] = 1.0f;
+}
+
+void FillCharacterRimConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.toon_light, item.toon_light, sizeof(dcb.toon_light));
+  std::memcpy(dcb.toon_bands, item.toon_bands, sizeof(dcb.toon_bands));
+  std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
+  std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
+  dcb.toon_spec[3] = 2.0f;
+}
+
+void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
+                                  float half_extent, float out_vp[16]);
+
+// Game shadow projection rows (clip_i = row_i . p) to native's row-vector
+// matrix, flipping z for native's reversed-Z shadow pass (both are orthographic).
+void ConvertGameShadowMatrix(const float rows[16], float out[16]) {
+  for (int i = 0; i < 4; ++i) {
+    out[i * 4 + 0] = rows[0 * 4 + i];
+    out[i * 4 + 1] = rows[1 * 4 + i];
+    out[i * 4 + 2] = rows[3 * 4 + i] - rows[2 * 4 + i];
+    out[i * 4 + 3] = rows[3 * 4 + i];
+  }
+}
+
+// Uses the game's own shadow projections when captured; otherwise a top-down
+// map for characters and a sun-direction map for props around the camera.
+void BuildShadowMatrices(const CapturedLighting* lighting, FrameConstants& fcb) {
+  const float kStraightDown[3] = {0.0f, 1.0f, 0.0f};
+  if (lighting && lighting->has_topdown_shadow) {
+    ConvertGameShadowMatrix(lighting->topdown_shadow, fcb.light_view_proj);
+  } else {
+    BuildDirectionalShadowMatrix(fcb.camera_pos, kStraightDown, lighting ? 48.0f : 6.0f,
+                                 fcb.light_view_proj);
+  }
+  if (lighting && lighting->has_sun_shadow) {
+    ConvertGameShadowMatrix(lighting->sun_shadow, fcb.sun_view_proj);
+  } else {
+    BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, 20.0f, fcb.sun_view_proj);
+  }
+}
+
+// Palette-mode materials carry a 64x64 8:8:8:8 palette; their UVs pick cells.
+bool IsPaletteTexture(const CapturedTextureInfo& tex) {
+  constexpr uint32_t kFormat8888 = 6;
+  return tex.valid && tex.width == 64 && tex.height == 64 &&
+         (tex.fetch[1] & 63u) == kFormat8888;
+}
+
+// The game puts only characters (48-byte skinned vertices) in its top-down
+// map; other skinned meshes and the caster-pass props go in the sun map.
+bool IsSunShadowCaster(const CapturedDrawItem& item) {
+  constexpr uint32_t kCharacterVertexStride = 48;
+  return item.shadow_only ||
+         (item.skinned && item.mesh.vertex_stride != kCharacterVertexStride);
+}
+
+// Cel lighting as the game's composite applies it: x 0.75 (c27) in cast shadow,
+// x 0.55 (c25) where the material uses N.L and N.L is at most c253.w.
 void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enabled,
                            FrameConstants& fcb) {
   constexpr float kLitThreshold = 0.125f;
-  constexpr float kShadowedBrightness = 0.7f;
+  constexpr float kShadowedBrightness = 0.75f;
+  constexpr float kFacingAwayBrightness = 0.55f;
   constexpr float kDefaultLightDir[3] = {0.45f, 0.78f, 0.42f};
   const float* dir = lighting.has_light_dir ? lighting.light_dir : kDefaultLightDir;
   fcb.sun_dir[0] = dir[0];
@@ -274,8 +345,12 @@ void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enable
   fcb.sun_dir[3] = shadows_enabled ? 1.0f : 0.0f;
   fcb.cel_params[0] = kLitThreshold;
   fcb.cel_params[1] = kShadowedBrightness;
-  fcb.cel_params[2] = 0.0f;
+  fcb.cel_params[2] = kFacingAwayBrightness;
   fcb.cel_params[3] = 0.0f;
+  // The game's composite fades cast shadow by saturate(160 depth) (c21) and ink
+  // by saturate(140 depth) (c20), so both disappear with distance.
+  fcb.shadow_params[0] = 160.0f;
+  fcb.shadow_params[1] = 140.0f;
   fcb.shadow_params[3] = 1.0f / float(kShadowMapSize);
 }
 
@@ -940,7 +1015,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     shadow_pipeline_ = device_->CreateGraphicsPipeline(shadow_pd);
 
     nrhi::TextureDesc shadow_td{};
-    shadow_td.width = kShadowMapSize;
+    shadow_td.width = kShadowMapSize * 2;  // Top-down map left, sun map right.
     shadow_td.height = kShadowMapSize;
     shadow_td.format = nrhi::Format::kD32_FLOAT;
     shadow_td.usage = nrhi::kTextureUsageDepthStencil;
@@ -1260,8 +1335,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         sky_clear[c] = std::clamp(scene.lighting.clear_color[c], 0.0f, 1.0f);
       }
     }
-    BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, has_game_scene ? 48.0f : 6.0f,
-                                 fcb.light_view_proj);
+    BuildShadowMatrices(has_game_scene ? &scene.lighting : nullptr, fcb);
     std::memcpy(cb_ptr + 0, &fcb, sizeof(fcb));
 
     // Pre-upload any newly encountered EA textures and meshes BEFORE opening any
@@ -1275,9 +1349,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       float view_depth_sq = 0.0f;
       bool transparent = false;
       bool casts_shadow = true;
+      bool sun_caster = false;
     };
     std::vector<PreparedDraw> opaque_draws;
     std::vector<PreparedDraw> alpha_draws;
+    std::vector<PreparedDraw> shadow_only_draws;
     uint32_t draw_slot = 0;
     uint32_t skinned_draws = 0;
     uint32_t textured_draws = 0;
@@ -1289,7 +1365,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         const auto& item = scene.draws[i];
         CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
         nrhi::TextureView* tex_view = texture_cache_.GetOrUpload(cmd, item.albedo_tex);
-        const bool has_detail = item.detail_tex.valid && item.detail_params[2] > 0.001f;
+        const bool has_detail =
+            item.detail_tex.valid && (item.detail_params[2] > 0.001f || item.bump_toon);
         nrhi::TextureView* detail_view =
             has_detail ? texture_cache_.GetOrUpload(cmd, item.detail_tex)
                        : texture_cache_.white_view();
@@ -1316,7 +1393,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           std::memcpy(dcb.detail_contrast, item.detail_contrast,
                       sizeof(dcb.detail_contrast));
           std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
+          if (item.bump_toon) FillBumpToonConstants(item, dcb);
         }
+        if (item.character_rim) FillCharacterRimConstants(item, dcb);
+        dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
+        dcb.albedo_params[0] = IsPaletteTexture(item.albedo_tex) ? 1.0f : 0.0f;
+        const bool sun_caster = IsSunShadowCaster(item);
+        dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;
         if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;
 
@@ -1333,8 +1416,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                         detail_view ? detail_view : texture_cache_.white_view(),
                         dx * dx + dy * dy + dz * dz,
                         item.is_transparent,
-                        item.casts_shadow};
-        if (pd.transparent) {
+                        item.casts_shadow,
+                        sun_caster};
+        if (item.shadow_only) {
+          shadow_only_draws.push_back(pd);
+        } else if (pd.transparent) {
           alpha_draws.push_back(pd);
         } else {
           opaque_draws.push_back(pd);
@@ -1433,26 +1519,23 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       cmd->Transition(shadow_tex_, prev_shadow, nrhi::ResourceState::kDepthWrite);
       cmd->SetRenderTargets(nullptr, 0, shadow_tex_);
       cmd->ClearDepthStencil(shadow_tex_, 0.0f);  // Reversed-Z far = 0.0
-      if (shadows_enabled && (!opaque_draws.empty() || (!has_game_scene && test_vb_ && test_ib_))) {
-        cmd->SetViewport(0.0f, 0.0f, float(kShadowMapSize), float(kShadowMapSize), 0.0f, 1.0f);
-        cmd->SetScissor(0, 0, int32_t(kShadowMapSize), int32_t(kShadowMapSize));
+      const bool has_casters = !opaque_draws.empty() || !shadow_only_draws.empty() ||
+                               (!has_game_scene && test_vb_ && test_ib_);
+      if (shadows_enabled && has_casters) {
         cmd->SetBindingLayout(scene_layout_);
         cmd->SetPipeline(shadow_pipeline_);
         cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
         cmd->SetConstantBuffer(0, cb_buf, 0, sizeof(FrameConstants));
         cmd->SetBufferSrv(3, bone_buf, 0, bone_upload_bytes);
         if (has_game_scene) {
-          for (const auto& pd : opaque_draws) {
-            if (!pd.casts_shadow) continue;
-            const uint64_t cb_off = uint64_t(kCbStride) * (2 + pd.cb_slot);
-            cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
-            cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
-                                 uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
-            cmd->SetIndexBuffer(pd.mesh->ib, 0, uint64_t(pd.mesh->index_count) * sizeof(uint32_t),
-                                true);
-            cmd->DrawIndexed(pd.mesh->index_count, 0, 0);
+          for (int half = 0; half < 2; ++half) {
+            const bool sun = half == 1;
+            SetShadowAtlasHalf(cmd, half);
+            DrawShadowCasters(cmd, cb_buf, opaque_draws, sun);
+            if (sun) DrawShadowCasters(cmd, cb_buf, shadow_only_draws, sun);
           }
         } else if (test_vb_ && test_ib_) {
+          SetShadowAtlasHalf(cmd, 0);
           cmd->SetConstantBuffer(1, cb_buf, uint64_t(kCbStride) * 2, sizeof(DrawConstants));
           cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
                                uint64_t(test_verts_.size()) * sizeof(NativeVertex));
@@ -1733,7 +1816,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
       pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
       pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
-      pd.blend[0].write_mask = 0xF;
+      // Alpha keeps the opaque pixel's ink fade for the composite.
+      pd.blend[0].write_mask = 0x7;
       // Preserve opaque object-ID/normal ink edges behind transparent geometry.
       pd.blend[1].enabled = false;
       pd.blend[1].write_mask = 0x0;
@@ -1894,6 +1978,28 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     vb_out = vb_dev;
     ib_out = ib_dev;
     return true;
+  }
+
+  void SetShadowAtlasHalf(nrhi::Cmd* cmd, int half) {
+    const int32_t left = half * int32_t(kShadowMapSize);
+    const float size = float(kShadowMapSize);
+    cmd->SetViewport(float(left), 0.0f, size, size, 0.0f, 1.0f);
+    cmd->SetScissor(left, 0, left + int32_t(kShadowMapSize), int32_t(kShadowMapSize));
+  }
+
+  template <typename DrawList>
+  void DrawShadowCasters(nrhi::Cmd* cmd, nrhi::Buffer* cb_buf, const DrawList& draws,
+                         bool sun) {
+    for (const auto& pd : draws) {
+      if (!pd.casts_shadow || pd.sun_caster != sun) continue;
+      const uint64_t cb_off = uint64_t(kCbStride) * (2 + pd.cb_slot);
+      cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
+      cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
+                           uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
+      const uint64_t ib_bytes = uint64_t(pd.mesh->index_count) * sizeof(uint32_t);
+      cmd->SetIndexBuffer(pd.mesh->ib, 0, ib_bytes, true);
+      cmd->DrawIndexed(pd.mesh->index_count, 0, 0);
+    }
   }
 
   CachedGpuMesh* GetOrUploadMesh(nrhi::Cmd* cmd, const CapturedDrawItem& item) {

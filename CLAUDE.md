@@ -56,7 +56,14 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.80.
+  different camera. Current SSIM native vs emulated: about 0.844.
+- The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
+  anything under `tools/rexglue-sdk`, copy
+  `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
+  game runs the old runtime.
+- `run_emulated_xenos_3d_case` stops as soon as its `*_shot_0.ppm` exists; delete
+  old shots before rerunning into the same folder. Its log paths are relative to
+  the repo root (the game's working directory), so pass absolute paths.
 - Harness runs are unfocused. Focus-dependent bugs need the game window forced to
   the foreground (`SetForegroundWindow` after an Alt key press).
 - Vulkan sync validation: Vulkan SDK at `C:\VulkanSDK\1.4.363.0`; set
@@ -104,11 +111,44 @@ Shading pipeline (Land of Chocolate):
   outline buffer (`6116B6CC7219148B` edge search, `380049563CA2AB0A` blur) and a
   lookup texture on `tf2` indexed by packed material data. The final color tracks
   the texture's RGB (blue is preserved), so it is not a pure (R,G) palette.
-- Cel lighting: lit when `N·L > 0.125` (`c253.w`) and outside cast shadow,
-  otherwise × 0.7 (`c252.x`). Gamma space, no tone mapping, no ambient or rim.
+- Cel lighting happens in the composite, from flags the world shaders write:
+  × 0.75 (`c27`) when the G-buffer `.w` says cast shadow, × 0.55 (`c25`) when the
+  0.25 flag in `.z` says N·L ≤ 0.125. E170 sets that flag only when its `c47.w`
+  is at least 0.5; most detail materials have `c47.w = 0` and get no N·L shading
+  (forcing it lowered SSIM on four levels). Native applies N·L to every material
+  without detail parameters, which measured better than leaving them flat. Gamma
+  space, no tone mapping, no ambient or rim. (Earlier notes said × 0.7 from
+  `c252.x`; 0.7 is only the G-buffer `.w` value for "lit".)
+- E170 output: same direct-color packing as the bump toon shader below, color =
+  base × detail. `.w = 0.7` lit or `1.0` shadowed. Shadow: two 1024² maps; the one
+  on `tf1` applies only where the normal's y > 0, the sun map on `tf0` only where
+  N·L > 0, and only when `c47.z > 0.5`.
 - Light direction: pixel constant `c36`, world space, one value per level
   (`(0.663, 0.643, 0.383)` here). Native reads it from `sub_8245EC68` uploads.
-- Only characters cast shadows. Static world casts none.
+- Shadow maps: `sub_82706378` (args: pipeline, atomic, mesh section) draws the
+  casters, depth only, with the projection in VS `c0`-`c3`. It fills two
+  orthographic maps. The top-down map (depth along world y, `c0.x = 0.125`, about
+  ±8 units) holds only characters (VS `47D846D84EC9C82E`, 48-byte skinned
+  vertices); world shaders apply it on `tf1` where the normal's y > 0, giving
+  blobs under the feet. The sun map (about ±16 units) holds chosen props: rigid
+  meshes (VS `130A4B1639599136`, `916E…`, strides 28 and 36) and 56-byte skinned
+  ones (`6622…`); world shaders apply it on `tf0` where N·L > 0 (railing and tree
+  shadows on the Mob Rules sidewalk). Most static world casts nothing (none in
+  Land of Chocolate). Both maps are 1024². The game makes nine compare taps
+  and blends the four 2×2 sums by `frac(uv · 1024)`, which equals four bilinear compare
+  taps half a texel from the center, then stores shadow as an on/off flag in
+  the G-buffer, so edges come out hard and stepped. Native uses 1024² halves,
+  the same four taps and a 0.5 threshold (Mob Rules 0.854 to 0.857). Native
+  hooks `sub_82706378`, takes both matrices from it,
+  records its rigid props as shadow-only items, and renders a 2:1 atlas (left
+  top-down, right sun); skinned meshes go top-down when their stride is 48.
+- Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
+  color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
+  facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
+  (1 + c33.y)` squared is at most `c33.z`; off when `c39.w >= 0.5`, `c47.x <= 0`
+  or vertex red > 0.9. Native ports this (`CharacterRimFactor`). Its effect on
+  SSIM is small; an earlier 0.77 to 0.85 jump in Bartman Begins came from the
+  two runs catching different moments.
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor
@@ -118,11 +158,109 @@ Shading pipeline (Land of Chocolate):
   when VS `c46.w > 0.5`. The EA block parameters `0xC0852CFE`, `0x72EAB412`,
   `0x73EAB412` equal `c47`, `c46`, `c45`; `c49.w` comes from the pixel constant
   shadow at draw time.
-- Ground (`E1C255A88844EA9B`): tangent-space normal map on `tf3`, its own light
-  vector `c44` (`(5, -300, -250)` for the plaza), banded N·L
-  (`c46.y * (c45.w + c45.w * facing)`), toon specular `pow(R·V, c50.x)` masked by
-  base alpha × `c47.x`, cut below `c46.z`, scaled by `c46.w`. Its output goes
-  through the composite's lookup texture, so a direct port does not match yet.
+- Bump toon (`E1C255A88844EA9B`, the cobbles): tangent-space normal map on `tf3`
+  (`n = normalize(n.x T + n.y cross(N, T) + c46.x n.z N)`, vertex tangent T), its
+  own light vector `c44` (`(5, -300, -250)` for the plaza; the sun `c36` when
+  `c44.w > 0.5` and `c44` is zero). With `d = saturate(n · c44)` unnormalized,
+  `band = c45.w * (1 + [d > c45.x] + [d > c45.y] + [d > c45.z]) * c46.y`. Specular
+  `|R·V|^c50.x * base.a * c47.x`, zeroed below `c46.z`, times `c46.w`, with
+  `R = 2|n·L| n - L`. Color `saturate(band * base + spec)`, written directly (not
+  through the palette): R and G packed as 5-bit fields, see the composite notes.
+  It samples the shadow map only when `c47.y > 0.5`. Native ports this
+  (`ShadeBumpToon`), finds it by the EA parameter `0xF98BC5D7` (`c44`) on a
+  static mesh with a slot-23 texture, reads `c44`-`c47` and `c50` from the pixel
+  constant shadow, and rebuilds T from screen-space derivatives.
+- Composite `346B23B40037EB24` inputs: `tf3` G-buffer (2_10_10_10), `tf1` depth
+  (24_8 float), `tf2` a 64×64 RGBA8 palette (lookups use texels 0-31
+  in x and y), `tf0`/`tf4` ink buffers.
+  Constants: `c25 = 0.55`, `c26 = 0.1`, `c27 = 0.75`, `c20 = 140`, `c21 = 160`,
+  `c22 = 0.1`, `c251 = (0.0225, 0.21, 1/64, 0)`, `c252 = (0, 0.95, 1/16, 0.5)`,
+  `c253 = (-0.5, 0.25, 0.085, 0.05)`, `c254 = (32, 5, 1/32, 1)`,
+  `c255 = (0.46, 0.9, 0.6, 0.125)`. G-buffer `.w` picks the mode:
+  - `w >= 0.6`: direct color. `.y = (32 g5 + r5) / 1023`, read back as
+    `G = g5/32 + 1/64`, `R = frac(32 y)` (1 when >= 0.95); `B = 5 * z'`, where `z'`
+    is `.z` minus the 0.5 flag. `w >= 0.9` means shadowed (× 0.75).
+  - `w < 0.6`: palette. Row `floor(32 y)`, column `floor(32 frac(32 y))`.
+    `.z` holds flags weighted 0.5, 0.25, 0.125 (× 0.55) and 0.0625 (+0.1 added).
+    `4694B841BD086307` (the main Mob Rules world shader, also in the house)
+    writes this mode with no base texture: `.y` = `(32 floor(32 frac(2 v)) +
+    floor(64 frac(u))) / 1023`, so `uv0` addresses the level palette directly;
+    `.w` = 0.4 in cast shadow, 0.01 lit. Native draws these meshes with their
+    material texture, a 64×64 8:8:8:8 palette per object set (not the
+    composite's `tf2` itself, but the colors match). It reads those textures
+    unfiltered at mip 0, as the composite's lookup does; filtering blended
+    neighbouring cells (Mob Rules lane markings came out yellow instead of
+    orange). SSIM: Big Super 0.78 to 0.79-0.80, Mob Rules about +0.004.
+- Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the same
+  buffer as the composite's `tf3`) at eight ±0.5 px offsets (`c20`-`c27` ×
+  `c50.x`). For direct-color pixels it inks where `.x` ids differ, unless either
+  pixel has the 0.5 flag in `.z` (vertex color blue ≥ 0.9). For two palette
+  pixels with the same id it inks where `.y` (the palette index) differs. It never
+  looks at normals. The id is
+  `c40.x + 32 floor(32 frac(2 v1)) + floor(64 frac(u1))` over 2046, with `c40.x`
+  per object and `(u1, v1)` the second UV set, so regions inside a mesh get ink.
+  Native adds that region term for detail and bump toon materials only (other
+  shaders use the second UV set as real UVs and would ink everywhere), writes id 0
+  for flagged vertices, and keeps its normal-based edges, since dropping them
+  lowered SSIM. With point sampling the −0.5 offsets
+  land on the pixel itself, so only the right, lower and lower-right neighbours
+  count and the line sits on one side of a boundary. Native compares the same
+  three neighbours.
+- Distance fades in the composite. `tf1` is the reversed-Z depth
+  (`n(f - z) / (z(f - n))`, near 0.1, far 2048). Ink strength is
+  `saturate(140 d)` (`c20`) with `d` the nearest depth over a 1 px cross, and
+  ink is dropped where that is at most 0.1 (`c22`). The cast-shadow factor is
+  `1 - 0.25 saturate(160 d)` (`c21`); the 0.55 N·L factor does not fade. Native
+  draws with the same projection, so its depth matches: the scene shader fades
+  shadow from `SV_Position.z` and writes the ink fade to scene alpha (alpha-blended
+  draws do not write alpha), and the composite takes the cross maximum. This
+  removed most of the "haze" difference: far geometry in the game has little or no
+  ink. SSIM: Mob Rules 0.79 to 0.84, Neverquest 0.76 to 0.83, Big Super 0.76 to
+  0.78, Treehugger 0.86 to 0.87.
+- Not fog: `6EE63F07B15045C3` is a full-screen pass that turns depth into
+  view distance and outputs `c0.rgb` with alpha `c0.w saturate((z - c1.x) c1.y)`
+  (`c0 = (0.6, 1, 0.8, 0.4)`, `c1.x = 50`, `c1.y = 1/110`, `c2` = near/far
+  terms). Skipping it, `7DB98E37533CE904` (same constants, drawn with it by
+  `sub_8276A820`) or every pass after the composite left the emulated Mob Rules
+  frame unchanged, so neither of them draws the remaining paleness of far
+  buildings.
+
+## Other levels (sweep of 2026-12-08, after the palette change)
+
+Captured with `--quick_launch_level=<id>` (ids in `simpsons/src/debug_menu.cpp`),
+native at `frame_delay=900` against emulated at about 32 s. Timed or busy levels
+(EIGHTY_BITES, COLOSSAL_DONUT, GRAND_THEFT_SCRATCHY, RHYMES_WITH_COMPLAINING) reach
+different moments in the two runs, so their SSIM says little. Fights make
+TREEHUGGER and MOB_RULES vary too (0.80 to 0.88 between runs of one build, from
+enemy positions and HUD hints alone). CHEATER never showed a
+3D scene within 70 s and DOLPHINS never reached frame 900; both need a longer run.
+
+| Level | SSIM | Level | SSIM |
+|---|---|---|---|
+| BARTMAN_BEGINS | 0.79 | BARGAIN_BIN | 0.62 |
+| TREEHUGGER | 0.87 | NEVERQUEST | 0.84 |
+| MOB_RULES | 0.85 | MEDAL_OF_HOMER | 0.62 |
+| SPRINGFIELD_STOOD_STILL | 0.36* | BIG_SUPER | 0.77-0.80 |
+| SPR_HUB (the house) | 0.86 | LAND_OF_CHOCOLATE | 0.85 |
+
+\* A fight moved the camera between runs (0.57 in an earlier sweep); not a
+rendering change.
+
+Differences seen in several levels:
+
+- Extra ink between terrain pieces and on rugs (Treehugger, Neverquest, Big Super,
+  the house): partly fixed by the vertex color flag; grass/path borders in
+  Treehugger still get ink.
+- Far buildings are still slightly paler in emulated (Mob Rules) after the ink
+  fade; source not found (see "Not fog" above).
+- Missing effects: particles, torch fire, light cones (Bartman Begins), the water
+  shader (Big Super), dust.
+- Missing far backdrops (tree line in Neverquest, church spire in Springfield Stood
+  Still, smokestacks in Grand Theft Scratchy) and the dark crack-line layer on cave
+  and cliff walls (Bartman Begins, Big Super).
+- Lane markings get ink outlines in native but not in emulated (Mob Rules).
+- Native runs sometimes show a "Connect Controller" message that emulated runs do
+  not; not investigated.
 
 ## Debugging techniques that work
 
@@ -131,19 +269,30 @@ Shading pipeline (Land of Chocolate):
   (it sees all draws). Write to a file with `fprintf`; `REXLOG_*` lines from that
   path get dropped.
 - Guest-side checks: temporary `REX_FUNC` overrides calling `__imp__sub_X`, and
-  env-var gated skips to bisect which function draws something.
+  env-var gated skips to bisect which function draws something. An override
+  needs `REX_EXTERN(sub_X);` before it, or it gets a C++ name and never runs.
+- Emulated-side bisecting: a temporary block in `IssueDraw` that returns early
+  for chosen pixel or vertex shader hashes shows which pass draws a feature.
+  Resolved render targets stay on the GPU, so guest memory dumps of shadow
+  maps read as zeros.
 - Draw telemetry: `--draw_telemetry=true`.
 - In bash heredocs on Windows, `"\n"` inside Python replacement strings can turn
   into real newlines in C++ sources; check the result before building.
 
 ## Open work (most useful first)
 
-1. Decode composite `346B23B40037EB24` and its `tf2` lookup texture; needed for the
-   bump-mapped ground and probably other materials.
-2. Ink outline weight (native lines are thicker).
-3. Character self-shadowing and ground blob shadow.
-4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
-5. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
+1. Remaining paleness of far geometry (see "Not fog" above).
+2. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
+   `6EB5…`) against native's material textures.
+3. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
+4. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-6. 3D particles and billboards.
-7. Confirm the 0.125 / 0.7 constants in other levels.
+5. 3D particles, billboards, water, far backdrops. Leads (not ported):
+   `sub_82772CA8` draws quad lists with 64-byte vertices (call site `82773394`;
+   skipping it removes the glow behind the checklist icon). `sub_82751E38` is
+   a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
+   triangle strips with 32-byte vertices (position, then five floats: 0/1
+   flags, u, and a per-strip value), probably ribbons or trails. Skipping that
+   caller stalls level start. The other caller (`8275F6E4`) is not identified.
+6. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
+   meshes twice; harmless today but wasteful.

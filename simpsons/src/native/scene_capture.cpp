@@ -35,6 +35,8 @@
 REX_EXTERN(__imp__sub_826FF4C8);
 REX_EXTERN(sub_826FF4C8);
 REX_EXTERN(__imp__sub_82701220);
+REX_EXTERN(__imp__sub_82706378);
+REX_EXTERN(sub_82706378);
 REX_EXTERN(sub_82701220);
 REX_EXTERN(__imp__sub_82700318);
 REX_EXTERN(sub_82700318);
@@ -84,6 +86,8 @@ constexpr uint32_t kMaterialTextureOffset = 0;
 constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
 // Clock/pause menu active flag (1 while pause/frontend menu is open over gameplay).
 constexpr uint32_t kClockPausedAddr = 0x82D572DC;
+// EA shader parameter holding the bump toon light vector (pixel shader c44).
+constexpr uint32_t kToonLightParam = 0xF98BC5D7;
 
 constexpr size_t kMaxCapturedDrawsPerFrame = 4096;
 constexpr size_t kMaxCapturedBonesPerFrame = 16384;
@@ -113,6 +117,7 @@ struct ActiveMeshScope {
   uint32_t shared_bone_count = 0;
   bool shared_bones_uploaded = false;
   uint32_t recorded_draws = 0;
+  bool shadow_caster = false;
 };
 
 thread_local LastSkinPalette t_last_skin_palette{};
@@ -378,6 +383,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
   //   0x73EAB412 = c45: [bias_r, bias_g, bias_b, 0]
   //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
   bool has_detail_params = false;
+  bool has_toon_light = false;
   CapturedTextureInfo detail_slot23{};
   CapturedTextureInfo detail_fallback{};
   for (uint32_t i = 0; i < param_count && i < 24u; ++i) {
@@ -397,6 +403,8 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
           detail_fallback = cand;
         }
       }
+    } else if (ptype == 5u && w1 == kToonLightParam) {
+      has_toon_light = true;
     } else if (ptype == 5u && w2 && IsGuestRangeReadable(w2, 16)) {
       if (w1 == 0xC0852CFEu) {
         const float f0 = LoadGuestFloat(base, w2 + 0);
@@ -432,6 +440,9 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     } else {
       item.detail_params[2] = 0.0f;
     }
+  } else if (has_toon_light && detail_slot23.valid && !item.skinned) {
+    item.bump_toon = true;
+    item.detail_tex = detail_slot23;
   }
 
   return found_albedo;
@@ -454,6 +465,52 @@ void CaptureDetailIntensity(const uint8_t* base, uint32_t device,
   }
   const float intensity = LoadGuestFloat(base, addr + 12);
   item.detail_params[2] = IsFinite(intensity) && intensity > 0.0f ? intensity : 0.0f;
+}
+
+bool LoadPixelConstant(const uint8_t* base, uint32_t device, uint32_t reg,
+                       float out[4]) {
+  constexpr uint32_t kPixelConstantShadowOffset = 0x1780;
+  const uint32_t addr = device + kPixelConstantShadowOffset + reg * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    return false;
+  }
+  for (uint32_t c = 0; c < 4; ++c) {
+    out[c] = LoadGuestFloat(base, addr + c * 4);
+    if (!IsFinite(out[c])) return false;
+  }
+  return true;
+}
+
+// The bump toon shader's constants are uploaded per draw, so read them from the
+// pixel constant shadow like the detail intensity.
+void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
+                              CapturedDrawItem& item) {
+  if (!item.bump_toon) {
+    return;
+  }
+  float spec[4] = {};
+  float power[4] = {};
+  item.bump_toon = LoadPixelConstant(base, device, 44, item.toon_light) &&
+                   LoadPixelConstant(base, device, 45, item.toon_bands) &&
+                   LoadPixelConstant(base, device, 46, item.toon_params) &&
+                   LoadPixelConstant(base, device, 47, spec) &&
+                   LoadPixelConstant(base, device, 50, power);
+  item.toon_spec[0] = spec[0];
+  item.toon_spec[1] = spec[1];
+  item.toon_spec[2] = power[0];
+}
+
+// The character pixel shader darkens a rim band from per-draw constants; read
+// them for skinned draws the same way.
+void CaptureCharacterRimConstants(const uint8_t* base, uint32_t device,
+                                  CapturedDrawItem& item) {
+  if (!item.skinned) {
+    return;
+  }
+  item.character_rim = LoadPixelConstant(base, device, 32, item.toon_light) &&
+                       LoadPixelConstant(base, device, 33, item.toon_bands) &&
+                       LoadPixelConstant(base, device, 39, item.toon_params) &&
+                       LoadPixelConstant(base, device, 47, item.toon_spec);
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -626,6 +683,10 @@ bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t a
   t_active_scope.alloc = alloc;
   t_active_scope.world = world;
   return true;
+}
+
+void MarkActiveScopeShadowCaster() {
+  t_active_scope.shadow_caster = true;
 }
 
 void EndActiveMeshScope(const ActiveMeshScope& prev) {
@@ -887,11 +948,79 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   g_accumulating.overlay_batches.push_back(batch);
 }
 
+// Reads the caster pass's projection (VS c0-c3). Returns false if unreadable.
+bool LoadShadowProjection(const uint8_t* base, uint32_t device, float out[16]) {
+  constexpr uint32_t kVertexConstantShadowOffset = 0x780;
+  const uint32_t addr = device + kVertexConstantShadowOffset;
+  if (!IsGuestRangeReadable(addr, 64)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < 16; ++i) {
+    out[i] = LoadGuestFloat(base, addr + i * 4);
+    if (!IsFinite(out[i])) return false;
+  }
+  return true;
+}
+
+// The top-down character map measures depth along world y only.
+bool IsTopDownProjection(const float m[16]) {
+  return std::fabs(m[8]) < 1e-4f && std::fabs(m[10]) < 1e-4f && std::fabs(m[9]) > 1e-4f;
+}
+
+void StoreShadowProjection(const float m[16], bool top_down) {
+  CapturedLighting& lighting = g_accumulating.lighting;
+  bool& has = top_down ? lighting.has_topdown_shadow : lighting.has_sun_shadow;
+  float* dst = top_down ? lighting.topdown_shadow : lighting.sun_shadow;
+  has = true;
+  std::copy(m, m + 16, dst);
+}
+
+// The game's sub_82706378 draws shadow casters. Characters go to the top-down
+// map (native draws them from their skinned scene items); static props go to the
+// sun map, which native only learns about here.
+void RecordShadowCasterDraw(const uint8_t* base, uint32_t device_addr,
+                            uint32_t prim_type, int32_t base_vertex,
+                            uint32_t start_index, uint32_t prim_count) {
+  float projection[16];
+  if (!LoadShadowProjection(base, device_addr, projection)) {
+    return;
+  }
+  const bool top_down = IsTopDownProjection(projection);
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (!t_recording_cmdbuf) {
+    StoreShadowProjection(projection, top_down);
+  }
+  if (top_down || t_active_scope.skinned) {
+    return;
+  }
+  CapturedDrawItem item{};
+  item.mesh = t_active_scope.alloc;
+  item.world = t_active_scope.world;
+  item.prim_type = prim_type;
+  item.base_vertex = base_vertex;
+  item.start_index = start_index;
+  item.prim_count = prim_count;
+  item.shadow_only = true;
+  item.casts_shadow = true;
+  if (t_recording_cmdbuf) {
+    g_cmdbuf_draws[t_recording_cmdbuf].push_back(item);
+    return;
+  }
+  if (g_accumulating.draws.size() < kMaxCapturedDrawsPerFrame) {
+    g_accumulating.draws.push_back(item);
+  }
+}
+
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
   (void)caller_lr;
   if (!t_active_scope.active || prim_count == 0 || prim_count > 500000) {
+    return;
+  }
+  if (t_active_scope.shadow_caster) {
+    RecordShadowCasterDraw(base, device_addr, prim_type, base_vertex, start_index,
+                           prim_count);
     return;
   }
 
@@ -930,6 +1059,8 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   if (matched_sub_addr) {
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
     CaptureDetailIntensity(base, device_addr, item);
+    CaptureBumpToonConstants(base, device_addr, item);
+    CaptureCharacterRimConstants(base, device_addr, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.
@@ -1209,6 +1340,17 @@ REX_FUNC(sub_826FF4C8) {
   if (is_color_pass) {
     simpsons::native::EndActiveMeshScope(prev);
   }
+}
+
+// Shadow caster pass: (pipeline, atomic, mesh section, ...).
+REX_FUNC(sub_82706378) {
+  simpsons::native::ActiveMeshScope prev{};
+  if (simpsons::native::BeginActiveMeshScope(base, ctx.r5.u32, ctx.r4.u32, false, false,
+                                             prev)) {
+    simpsons::native::MarkActiveScopeShadowCaster();
+  }
+  __imp__sub_82706378(ctx, base);
+  simpsons::native::EndActiveMeshScope(prev);
 }
 
 REX_FUNC(sub_82701220) {
