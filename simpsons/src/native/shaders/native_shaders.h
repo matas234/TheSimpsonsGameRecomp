@@ -313,16 +313,25 @@ float PaletteCell(float2 uv) {
   return floor(32.0f * frac(2.0f * uv.y)) * 32.0f + floor(64.0f * frac(uv.x));
 }
 
+// The edge search also counts the palette half (frac(v) >= 0.5, 0.25 in the
+// G-buffer .z; 4694 adds 0.125 for the N.L band, below the 0.21 it tests), so a
+// fold between the halves inks.
+float InkCell(float2 uv) {
+  return PaletteCell(uv) + (frac(uv.y) >= 0.5f ? 1056.0f : 0.0f);
+}
+
 // The G-buffer fields the game's edge search reads: r = no-ink flag (vertex
 // color blue >= 0.9), g = palette mode, b = palette cell (from uv0), a = id
 // (c40.x, or c49.z when set). Direct-color shaders write (id + cell of the second
 // UV set) / 2046 to a 10-bit channel, so they match a palette mesh of the same
 // id when that cell is near the id. The cell reads as zero on meshes without one.
+// Mode 3 (FB2DC319A4D877C5) is direct but writes the plain id.
 float4 EdgeData(float2 uv0, float2 uv1, float4 vtx_flags) {
   bool palette = g_albedo_params.x > 0.5f && g_albedo_params.x < 1.5f;
+  bool plain_id = palette || g_albedo_params.x > 2.5f;
   float id = 0.5f * g_object_meta.x;  // object_meta.x is the id in 1/2046 steps
-  float key = floor((palette ? id : 0.5f * (id + PaletteCell(uv1))) + 0.5f);
-  float cell = palette ? (fmod(PaletteCell(uv0), 251.0f) + 1.0f) / 255.0f : 0.0f;
+  float key = floor((plain_id ? id : 0.5f * (id + PaletteCell(uv1))) + 0.5f);
+  float cell = palette ? (fmod(InkCell(uv0), 251.0f) + 1.0f) / 255.0f : 0.0f;
   return float4(vtx_flags.b >= 0.9f ? 1.0f : 0.0f, palette ? 1.0f : 0.0f, cell,
                 (fmod(key, 251.0f) + 1.0f) / 255.0f);
 }
@@ -331,7 +340,7 @@ PsOutput ps_main(VsOutput input) {
   float4 texel = g_albedo.Sample(g_albedo_sampler, input.uv);
   // The game reads its palette unfiltered (the composite's point lookup), so
   // blending neighbouring cells would mix unrelated colors.
-  if (g_albedo_params.x > 0.5f) {
+  if (g_albedo_params.x > 0.5f && g_albedo_params.x < 2.5f) {
     uint tw, th;
     g_albedo.GetDimensions(tw, th);
     int2 texel_pos = int2(frac(input.uv) * float2(tw, th));
@@ -658,11 +667,16 @@ float PaletteCell(vec2 uv) {
   return floor(32.0 * fract(2.0 * uv.y)) * 32.0 + floor(64.0 * fract(uv.x));
 }
 
+float InkCell(vec2 uv) {
+  return PaletteCell(uv) + (fract(uv.y) >= 0.5 ? 1056.0 : 0.0);
+}
+
 vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
   bool palette = g_albedo_params.x > 0.5 && g_albedo_params.x < 1.5;
+  bool plain_id = palette || g_albedo_params.x > 2.5;
   float id = 0.5 * g_object_meta.x;
-  float key = floor((palette ? id : 0.5 * (id + PaletteCell(uv1))) + 0.5);
-  float cell = palette ? (mod(PaletteCell(uv0), 251.0) + 1.0) / 255.0 : 0.0;
+  float key = floor((plain_id ? id : 0.5 * (id + PaletteCell(uv1))) + 0.5);
+  float cell = palette ? (mod(InkCell(uv0), 251.0) + 1.0) / 255.0 : 0.0;
   return vec4(vtx_flags.b >= 0.9 ? 1.0 : 0.0, palette ? 1.0 : 0.0, cell,
               (mod(key, 251.0) + 1.0) / 255.0);
 }
@@ -747,7 +761,7 @@ vec3 ShadeBumpToon(vec3 base_rgb, float base_alpha) {
 
 void main() {
   vec4 texel = texture(sampler2D(g_albedo, g_albedo_sampler), in_uv);
-  if (g_albedo_params.x > 0.5) {
+  if (g_albedo_params.x > 0.5 && g_albedo_params.x < 2.5) {
     ivec2 size = textureSize(sampler2D(g_albedo, g_albedo_sampler), 0);
     ivec2 texel_pos = ivec2(fract(in_uv) * vec2(size));
     texel = texelFetch(sampler2D(g_albedo, g_albedo_sampler), texel_pos, 0);
@@ -801,6 +815,7 @@ cbuffer CompositeCB : register(b0) {
 
 Texture2D<float4> g_hdr : register(t0);
 Texture2D<float4> g_edge : register(t1);
+Texture2D<float4> g_blended : register(t2);
 SamplerState g_linear_clamp : register(s0);
 
 struct VsOut {
@@ -839,29 +854,12 @@ float PairInk(float4 c, float4 n) {
   return id_diff * (c_palette ? 1.0f : no_flag);
 }
 
-float FieldGap(float4 a, float4 b) {
-  return dot(abs(a - b), float4(1.0f, 1.0f, 1.0f, 1.0f));
-}
-
-float4 Snap(float4 best, float4 candidate, float4 center) {
-  return FieldGap(candidate, center) < FieldGap(best, center) ? candidate : best;
-}
-
-// The MSAA resolve averages the fields of a boundary pixel; the game's G-buffer
-// has one sample. Along `step`, a pixel whose fields match neither side takes
-// the closer one, the side that covered most of it.
-float4 EdgeTexel(float2 uv, float2 step) {
-  float4 c = g_edge.Sample(g_linear_clamp, uv);
-  float4 before = g_edge.Sample(g_linear_clamp, uv - step);
-  float4 after = g_edge.Sample(g_linear_clamp, uv + step);
-  if (min(FieldGap(before, c), FieldGap(after, c)) < 0.002f) {
-    return c;
-  }
-  return Snap(before, after, c);
+float4 EdgeTexel(float2 uv) {
+  return g_edge.Sample(g_linear_clamp, uv);
 }
 
 float PairInkAlong(float2 uv, float2 step) {
-  return PairInk(EdgeTexel(uv, step), EdgeTexel(uv + step, step));
+  return PairInk(EdgeTexel(uv), EdgeTexel(uv + step));
 }
 
 // The game's taps at +-0.5 px land on this pixel and on the right and lower
@@ -961,7 +959,9 @@ float4 ps_composite(VsOut input) : SV_Target0 {
     return float4(ink.xxx, 1.0f);
   }
   float3 color = saturate(UnmixFlagged(uv, t, hdr_px.rgb));
-  return float4(lerp(color, g_ink_color.rgb, ink), 1.0f);
+  float4 blended = g_blended.Sample(g_linear_clamp, uv);
+  float3 inked = lerp(color, g_ink_color.rgb, ink);
+  return float4(saturate(inked * blended.a + blended.rgb), 1.0f);
 }
 )HLSL";
 
@@ -985,7 +985,7 @@ layout(set = 0, binding = 0, std140) uniform CompositeCB {
   vec4 g_ink_color;
 };
 
-layout(set = 0, binding = 16) uniform texture2D g_tex[2];
+layout(set = 0, binding = 16) uniform texture2D g_tex[3];
 layout(set = 1, binding = 0) uniform sampler g_linear_clamp;
 
 layout(location = 0) in vec2 in_uv;
@@ -1016,26 +1016,8 @@ float PairInk(vec4 c, vec4 n) {
   return id_diff * (c_palette ? 1.0 : no_flag);
 }
 
-float FieldGap(vec4 a, vec4 b) {
-  return dot(abs(a - b), vec4(1.0));
-}
-
-vec4 Snap(vec4 best, vec4 candidate, vec4 center) {
-  return FieldGap(candidate, center) < FieldGap(best, center) ? candidate : best;
-}
-
-vec4 SnappedTexel(vec2 uv, vec2 step) {
-  vec4 c = EdgeTexel(uv);
-  vec4 before = EdgeTexel(uv - step);
-  vec4 after = EdgeTexel(uv + step);
-  if (min(FieldGap(before, c), FieldGap(after, c)) < 0.002) {
-    return c;
-  }
-  return Snap(before, after, c);
-}
-
 float PairInkAlong(vec2 uv, vec2 step) {
-  return PairInk(SnappedTexel(uv, step), SnappedTexel(uv + step, step));
+  return PairInk(EdgeTexel(uv), EdgeTexel(uv + step));
 }
 
 float EdgeAt(vec2 uv, vec2 t) {
@@ -1128,7 +1110,48 @@ void main() {
     return;
   }
   vec3 color = clamp(UnmixFlagged(uv, t, hdr_px.rgb), 0.0, 1.0);
-  out_color = vec4(mix(color, g_ink_color.rgb, ink), 1.0);
+  vec4 blended = texture(sampler2D(g_tex[2], g_linear_clamp), uv);
+  vec3 inked = mix(color, g_ink_color.rgb, ink);
+  out_color = vec4(clamp(inked * blended.a + blended.rgb, 0.0, 1.0), 1.0);
+}
+)GLSL";
+
+// The game's G-buffer has one sample per pixel, so the edge fields come from one
+// MSAA sample instead of an average; only the no-ink flag keeps its coverage.
+inline constexpr char kEdgePickHlsl[] = R"HLSL(
+Texture2DMS<float4> g_edge_ms : register(t0);
+
+float4 ps_edge_pick(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target0 {
+  int2 p = int2(pos.xy);
+  uint w, h, samples;
+  g_edge_ms.GetDimensions(w, h, samples);
+  float flag = 0.0f;
+  for (uint i = 0; i < samples; ++i) {
+    flag += g_edge_ms.Load(p, i).r;
+  }
+  return float4(flag / float(samples), g_edge_ms.Load(p, 0).gba);
+}
+)HLSL";
+
+inline constexpr char kEdgePickPsGlsl[] = R"GLSL(
+#version 450
+#extension GL_ARB_shader_texture_image_samples : require
+
+layout(set = 0, binding = 16) uniform texture2DMS g_edge_ms;
+layout(set = 1, binding = 0) uniform sampler g_point;
+
+layout(location = 0) in vec2 in_uv;
+layout(location = 0) out vec4 out_color;
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int samples = textureSamples(sampler2DMS(g_edge_ms, g_point));
+  float flag = 0.0;
+  for (int i = 0; i < samples; ++i) {
+    flag += texelFetch(sampler2DMS(g_edge_ms, g_point), p, i).r;
+  }
+  out_color = vec4(flag / float(samples),
+                   texelFetch(sampler2DMS(g_edge_ms, g_point), p, 0).gba);
 }
 )GLSL";
 

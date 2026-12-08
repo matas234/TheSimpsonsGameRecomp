@@ -1153,6 +1153,21 @@ struct D3D12NativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     cp_.SubmitBarriers();
   }
 
+  void SetSamplePositions(uint32_t sample_count, const int8_t* xy) override {
+    if (cp_.GetD3D12Provider().GetProgrammableSamplePositionsTier() ==
+            D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED ||
+        sample_count > 16) {
+      return;
+    }
+    D3D12_SAMPLE_POSITION positions[16] = {};
+    for (uint32_t i = 0; i < sample_count; ++i) {
+      positions[i] = {xy[2 * i], xy[2 * i + 1]};
+    }
+    const UINT pixel_count = sample_count ? 1 : 0;
+    auto& list = cp_.GetDeferredCommandList();
+    list.D3DSetSamplePositions(sample_count, pixel_count, positions);
+  }
+
   void CopyTextureToBuffer(nrhi::Buffer* dst, uint64_t dst_offset, uint32_t dst_row_pitch,
                            nrhi::Texture* src, uint32_t width, uint32_t height) override {
     auto* d = static_cast<D3D12BufferImpl*>(dst);

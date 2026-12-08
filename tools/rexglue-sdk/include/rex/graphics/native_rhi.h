@@ -477,6 +477,10 @@ class Cmd {
                                    uint64_t src_offset, uint32_t row_pitch, uint32_t width,
                                    uint32_t height) = 0;
   virtual void ResolveTexture(Texture* dst, Texture* src) = 0;
+
+  // MSAA sample positions for every pixel, x and y per sample in 1/16 px
+  // (-8..7); sample_count 0 restores the standard pattern. No-op by default.
+  virtual void SetSamplePositions(uint32_t /*sample_count*/, const int8_t* /*xy*/) {}
   virtual void CopyTextureToBuffer(Buffer* dst, uint64_t dst_offset, uint32_t dst_row_pitch,
                                    Texture* src, uint32_t width, uint32_t height) = 0;
 };

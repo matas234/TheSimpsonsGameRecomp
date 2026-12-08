@@ -336,10 +336,15 @@ bool IsPaletteTexture(const CapturedTextureInfo& tex) {
 }
 
 // albedo_params.x: 1 for a palette texture in a palette-mode shader, 2 when a
-// direct-color shader (E170, E902: G-buffer .w >= 0.6) samples one.
+// direct-color shader (E170, E902: G-buffer .w >= 0.6) samples one, 3 for a
+// direct-color shader that writes the plain id with no second-UV cell (FB2D).
 float PaletteMode(const CapturedDrawItem& item) {
   constexpr uint64_t kMainWorld = 0xE170B95B0BC27F3Cull;
   constexpr uint64_t kShadowedWorld = 0xE902670C54F23E05ull;
+  constexpr uint64_t kPlainIdWorld = 0xFB2DC319A4D877C5ull;
+  if (item.pixel_shader == kPlainIdWorld) {
+    return 3.0f;
+  }
   if (!IsPaletteTexture(item.albedo_tex)) {
     return 0.0f;
   }
@@ -930,10 +935,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return false;
     }
 
-    // 2. Composite binding layout: b0 CompositeCB, t0..t1 (HDR + Edge), s0 linear clamp
+    // 2. Composite binding layout: b0 CompositeCB, t0..t2 (HDR, edge, blended layer)
     const nrhi::BindingParam comp_params[2] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kPixel},
-        {nrhi::BindingParamKind::kTextureTable, 0, 0, 2, nrhi::Visibility::kPixel},
+        {nrhi::BindingParamKind::kTextureTable, 0, 0, 3, nrhi::Visibility::kPixel},
     };
     const nrhi::StaticSamplerDesc comp_sampler{0,
                                                0,
@@ -951,7 +956,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_ld.samplers = &comp_sampler;
     comp_ld.sampler_count = 1;
     composite_layout_ = device_->CreateBindingLayout(comp_ld);
-    if (!composite_layout_) {
+    const nrhi::BindingParam pick_param = {
+        nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel};
+    nrhi::BindingLayoutDesc pick_ld = comp_ld;
+    pick_ld.params = &pick_param;
+    pick_ld.param_count = 1;
+    edge_pick_layout_ = device_->CreateBindingLayout(pick_ld);
+    if (!composite_layout_ || !edge_pick_layout_) {
       Shutdown();
       return false;
     }
@@ -1001,6 +1012,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kCompositeHlsl,
                            sizeof(shaders::kCompositeHlsl) - 1, "ps_composite",
                            shaders::kCompositePsGlsl, sizeof(shaders::kCompositePsGlsl) - 1);
+    edge_pick_ps_ = make_shader(
+        nrhi::ShaderStage::kPixel, shaders::kEdgePickHlsl,
+        sizeof(shaders::kEdgePickHlsl) - 1, "ps_edge_pick", shaders::kEdgePickPsGlsl,
+        sizeof(shaders::kEdgePickPsGlsl) - 1);
     overlay_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kOverlay2DHlsl,
                               sizeof(shaders::kOverlay2DHlsl) - 1, "vs_overlay2d",
                               shaders::kOverlay2DVsGlsl, sizeof(shaders::kOverlay2DVsGlsl) - 1);
@@ -1014,7 +1029,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                                sizeof(shaders::kParticleHlsl) - 1, "ps_particle",
                                shaders::kParticlePsGlsl, sizeof(shaders::kParticlePsGlsl) - 1);
     if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_ || !overlay_vs_ ||
-        !overlay_ps_ || !particle_vs_ || !particle_ps_) {
+        !overlay_ps_ || !particle_vs_ || !particle_ps_ || !edge_pick_ps_) {
       REXGPU_ERROR("SimpsonsNativeRenderer: shader creation failed");
       Shutdown();
       return false;
@@ -1073,6 +1088,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
     comp_pd.color_format_count = 1;
     composite_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
+    comp_pd.layout = edge_pick_layout_;
+    comp_pd.pixel_shader = edge_pick_ps_;
+    comp_pd.color_formats[0] = nrhi::Format::kR8G8B8A8_UNORM;
+    edge_pick_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
 
     const nrhi::VertexAttr overlay_attrs[3] = {
         {"POSITION", 0, 0, nrhi::Format::kR32G32_FLOAT, 0, 0},
@@ -1233,6 +1252,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     shadow_initialized_ = false;
     device_->DestroyGraphicsPipeline(shadow_pipeline_);
     device_->DestroyGraphicsPipeline(composite_pipeline_);
+    device_->DestroyGraphicsPipeline(edge_pick_pipeline_);
+    edge_pick_pipeline_ = nullptr;
+    device_->DestroyShader(edge_pick_ps_);
+    edge_pick_ps_ = nullptr;
+    device_->DestroyBindingLayout(edge_pick_layout_);
+    edge_pick_layout_ = nullptr;
     device_->DestroyGraphicsPipeline(overlay_pipeline_);
     device_->DestroyShader(shadow_vs_);
     device_->DestroyShader(scene_vs_);
@@ -1668,18 +1693,21 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const bool use_msaa = active_msaa_ > 1 && hdr_msaa_tex_ && edge_msaa_tex_;
     nrhi::Texture* pass1_hdr = use_msaa ? hdr_msaa_tex_ : hdr_tex_;
     nrhi::Texture* pass1_edge = use_msaa ? edge_msaa_tex_ : edge_tex_;
+    nrhi::Texture* pass1_blend = use_msaa ? blend_msaa_tex_ : blend_tex_;
 
     if (use_msaa) {
       const nrhi::ResourceState prev_msaa =
           targets_initialized_ ? nrhi::ResourceState::kCopySource : nrhi::ResourceState::kCommon;
       cmd->Transition(hdr_msaa_tex_, prev_msaa, nrhi::ResourceState::kRenderTarget);
       cmd->Transition(edge_msaa_tex_, prev_msaa, nrhi::ResourceState::kRenderTarget);
+      cmd->Transition(blend_msaa_tex_, prev_msaa, nrhi::ResourceState::kRenderTarget);
     } else {
       const nrhi::ResourceState prev_hdr = targets_initialized_
                                                ? nrhi::ResourceState::kPixelShaderResource
                                                : nrhi::ResourceState::kCommon;
       cmd->Transition(hdr_tex_, prev_hdr, nrhi::ResourceState::kRenderTarget);
       cmd->Transition(edge_tex_, prev_hdr, nrhi::ResourceState::kRenderTarget);
+      cmd->Transition(blend_tex_, prev_hdr, nrhi::ResourceState::kRenderTarget);
     }
     if (!targets_initialized_) {
       cmd->Transition(depth_tex_, nrhi::ResourceState::kCommon, nrhi::ResourceState::kDepthWrite);
@@ -1695,6 +1723,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     const float edge_clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     cmd->ClearRenderTarget(pass1_hdr, sky_clear);
     cmd->ClearRenderTarget(pass1_edge, edge_clear);
+    if (use_msaa) {
+      CenterSampleZero(cmd, true);
+    }
     cmd->ClearDepthStencil(depth_tex_, 0.0f);  // Reversed-Z far plane = 0.0!
 
     cmd->SetViewport(0.0f, 0.0f, float(target_w_), float(target_h_), 0.0f, 1.0f);
@@ -1730,9 +1761,19 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
     };
 
+    // The game inks before its blended draws, so they go to their own layer
+    // (color over black, alpha = what still shows through) for the composite.
+    auto begin_blend_layer = [&]() {
+      nrhi::Texture* blend_rts[2] = {pass1_blend, pass1_edge};
+      cmd->SetRenderTargets(blend_rts, 2, depth_tex_);
+      const float blend_clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      cmd->ClearRenderTarget(pass1_blend, blend_clear);
+    };
+
     if (has_game_scene) {
       // Pass 1A: Opaque + Alpha-Cutout meshes (depth write ON)
       emit_draws(opaque_draws);
+      begin_blend_layer();
       // Pass 1B: Back-to-front sorted Alpha-Blended meshes (depth write OFF)
       if (!alpha_draws.empty()) {
         emit_draws(alpha_draws);
@@ -1776,30 +1817,36 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                            uint64_t(test_verts_.size()) * sizeof(NativeVertex));
       cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
       cmd->DrawIndexed(uint32_t(test_indices_.size()), 0, 0);
+      begin_blend_layer();
     }
 
     // Resolve MSAA -> 1x HDR + Edge targets when MSAA > 1.
     cmd->SetRenderTargets(nullptr, 0, nullptr);
     if (use_msaa) {
+      CenterSampleZero(cmd, false);
       const nrhi::ResourceState prev_1x = targets_initialized_
                                               ? nrhi::ResourceState::kPixelShaderResource
                                               : nrhi::ResourceState::kCommon;
       cmd->Transition(hdr_msaa_tex_, nrhi::ResourceState::kRenderTarget,
                       nrhi::ResourceState::kCopySource);
-      cmd->Transition(edge_msaa_tex_, nrhi::ResourceState::kRenderTarget,
+      cmd->Transition(blend_msaa_tex_, nrhi::ResourceState::kRenderTarget,
                       nrhi::ResourceState::kCopySource);
       cmd->Transition(hdr_tex_, prev_1x, nrhi::ResourceState::kCopyDest);
-      cmd->Transition(edge_tex_, prev_1x, nrhi::ResourceState::kCopyDest);
+      cmd->Transition(edge_tex_, prev_1x, nrhi::ResourceState::kRenderTarget);
+      cmd->Transition(blend_tex_, prev_1x, nrhi::ResourceState::kCopyDest);
       cmd->ResolveTexture(hdr_tex_, hdr_msaa_tex_);
-      cmd->ResolveTexture(edge_tex_, edge_msaa_tex_);
+      cmd->ResolveTexture(blend_tex_, blend_msaa_tex_);
       cmd->Transition(hdr_tex_, nrhi::ResourceState::kCopyDest,
                       nrhi::ResourceState::kPixelShaderResource);
-      cmd->Transition(edge_tex_, nrhi::ResourceState::kCopyDest,
+      PickEdgeSamples(cmd);
+      cmd->Transition(blend_tex_, nrhi::ResourceState::kCopyDest,
                       nrhi::ResourceState::kPixelShaderResource);
     } else {
       cmd->Transition(hdr_tex_, nrhi::ResourceState::kRenderTarget,
                       nrhi::ResourceState::kPixelShaderResource);
       cmd->Transition(edge_tex_, nrhi::ResourceState::kRenderTarget,
+                      nrhi::ResourceState::kPixelShaderResource);
+      cmd->Transition(blend_tex_, nrhi::ResourceState::kRenderTarget,
                       nrhi::ResourceState::kPixelShaderResource);
     }
     targets_initialized_ = true;
@@ -1829,8 +1876,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     cmd->SetPipeline(composite_pipeline_);
     cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
     cmd->SetConstantBuffer(0, cb_buf, kCbStride, sizeof(CompositeConstants));
-    nrhi::TextureView* views[2] = {hdr_view_, edge_view_};
-    cmd->SetTextureTable(1, views, 2);
+    nrhi::TextureView* views[3] = {hdr_view_, edge_view_, blend_view_};
+    cmd->SetTextureTable(1, views, 3);
     cmd->Draw(3, 0);
 
     // ---- Pass 3: Native 2D HUD / Font / Canvas Overlay -> Guest Output ----
@@ -1918,6 +1965,44 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     readback_in_flight_ = false;
   }
 
+  // The game renders 1x, so its G-buffer holds what covers each pixel centre.
+  // The edge pick reads sample 0: move it from the standard pattern to the
+  // centre (D3D12 only; elsewhere 1 px strips of a palette cell break into dots).
+  void CenterSampleZero(nrhi::Cmd* cmd, bool centered) {
+    static const int8_t k2x[4] = {0, 0, -4, -4};
+    static const int8_t k4x[8] = {0, 0, 6, -2, -6, 2, 2, 6};
+    static const int8_t k8x[16] = {0, 0, -1, 3, 5, 1, -3, -5,
+                                   -5, 5, -7, -1, 3, 7, 7, -7};
+    const int8_t* xy = active_msaa_ == 2 ? k2x : active_msaa_ == 4 ? k4x : k8x;
+    if (!centered || active_msaa_ > 8) {
+      cmd->SetSamplePositions(0, nullptr);
+      return;
+    }
+    cmd->SetSamplePositions(active_msaa_, xy);
+  }
+
+  // Replaces the MSAA resolve of the edge buffer (see kEdgePickHlsl). The MSAA
+  // texture ends in kCopySource, the state the next frame starts from.
+  void PickEdgeSamples(nrhi::Cmd* cmd) {
+    cmd->Transition(edge_msaa_tex_, nrhi::ResourceState::kRenderTarget,
+                    nrhi::ResourceState::kPixelShaderResource);
+    nrhi::Texture* rt[1] = {edge_tex_};
+    cmd->SetRenderTargets(rt, 1, nullptr);
+    cmd->SetViewport(0.0f, 0.0f, float(target_w_), float(target_h_), 0.0f, 1.0f);
+    cmd->SetScissor(0, 0, int32_t(target_w_), int32_t(target_h_));
+    cmd->SetBindingLayout(edge_pick_layout_);
+    cmd->SetPipeline(edge_pick_pipeline_);
+    cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+    nrhi::TextureView* views[1] = {edge_msaa_view_};
+    cmd->SetTextureTable(0, views, 1);
+    cmd->Draw(3, 0);
+    cmd->SetRenderTargets(nullptr, 0, nullptr);
+    cmd->Transition(edge_msaa_tex_, nrhi::ResourceState::kPixelShaderResource,
+                    nrhi::ResourceState::kCopySource);
+    cmd->Transition(edge_tex_, nrhi::ResourceState::kRenderTarget,
+                    nrhi::ResourceState::kPixelShaderResource);
+  }
+
   nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples, bool alpha_blend,
                                            bool cull_back = false,
                                            bool blended_depth_write = false) {
@@ -1957,11 +2042,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
       pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
       pd.blend[0].color_op = nrhi::BlendOp::kAdd;
-      pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
+      // Alpha is what still shows through of the inked scene behind.
+      pd.blend[0].src_alpha = nrhi::BlendFactor::kZero;
       pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
       pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
-      // Alpha keeps the opaque pixel's ink fade for the composite.
-      pd.blend[0].write_mask = 0x7;
+      pd.blend[0].write_mask = 0xF;
       // Preserve opaque object-ID/normal ink edges behind transparent geometry.
       pd.blend[1].enabled = false;
       pd.blend[1].write_mask = 0x0;
@@ -2002,8 +2087,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
     pd.blend[0].dst_color = additive ? nrhi::BlendFactor::kOne : nrhi::BlendFactor::kInvSrcAlpha;
     pd.blend[0].color_op = nrhi::BlendOp::kAdd;
-    // HDR alpha is the composite's ink fade. The game draws ink before particles,
-    // so alpha-blended particles cover it; additive glow leaves it.
+    // Alpha is what still shows through of the inked scene behind.
     pd.blend[0].src_alpha = nrhi::BlendFactor::kZero;
     pd.blend[0].dst_alpha = additive ? nrhi::BlendFactor::kOne : nrhi::BlendFactor::kInvSrcAlpha;
     pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
@@ -2059,16 +2143,19 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     edge_td.usage = nrhi::kTextureUsageRenderTarget;
     edge_td.initial_state = nrhi::ResourceState::kCommon;
     edge_tex_ = device_->CreateTexture(edge_td);
+    blend_tex_ = device_->CreateTexture(hdr_td);
 
     if (samples > 1) {
       hdr_td.sample_count = samples;
       edge_td.sample_count = samples;
       hdr_msaa_tex_ = device_->CreateTexture(hdr_td);
       edge_msaa_tex_ = device_->CreateTexture(edge_td);
-      if (!hdr_msaa_tex_ || !edge_msaa_tex_) {
+      blend_msaa_tex_ = device_->CreateTexture(hdr_td);
+      if (!hdr_msaa_tex_ || !edge_msaa_tex_ || !blend_msaa_tex_) {
         if (hdr_msaa_tex_) device_->DestroyTexture(hdr_msaa_tex_);
         if (edge_msaa_tex_) device_->DestroyTexture(edge_msaa_tex_);
-        hdr_msaa_tex_ = edge_msaa_tex_ = nullptr;
+        if (blend_msaa_tex_) device_->DestroyTexture(blend_msaa_tex_);
+        hdr_msaa_tex_ = edge_msaa_tex_ = blend_msaa_tex_ = nullptr;
         samples = 1;
       }
     }
@@ -2082,7 +2169,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     depth_td.initial_state = nrhi::ResourceState::kCommon;
     depth_tex_ = device_->CreateTexture(depth_td);
 
-    if (hdr_tex_ && edge_tex_ && depth_tex_) {
+    if (hdr_tex_ && edge_tex_ && blend_tex_ && depth_tex_) {
       nrhi::TextureViewDesc v0{};
       v0.texture = hdr_tex_;
       v0.format = nrhi::Format::kR16G16B16A16_FLOAT;
@@ -2092,6 +2179,15 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       v1.texture = edge_tex_;
       v1.format = nrhi::Format::kR8G8B8A8_UNORM;
       edge_view_ = device_->CreateTextureView(v1);
+
+      v0.texture = blend_tex_;
+      blend_view_ = device_->CreateTextureView(v0);
+
+      if (edge_msaa_tex_) {
+        v1.texture = edge_msaa_tex_;
+        v1.dimension = nrhi::ViewDimension::k2DMS;
+        edge_msaa_view_ = device_->CreateTextureView(v1);
+      }
 
       target_w_ = width;
       target_h_ = height;
@@ -2109,6 +2205,22 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     if (edge_view_) {
       device_->DestroyTextureView(edge_view_);
       edge_view_ = nullptr;
+    }
+    if (blend_view_) {
+      device_->DestroyTextureView(blend_view_);
+      blend_view_ = nullptr;
+    }
+    if (edge_msaa_view_) {
+      device_->DestroyTextureView(edge_msaa_view_);
+      edge_msaa_view_ = nullptr;
+    }
+    if (blend_msaa_tex_) {
+      device_->DestroyTexture(blend_msaa_tex_);
+      blend_msaa_tex_ = nullptr;
+    }
+    if (blend_tex_) {
+      device_->DestroyTexture(blend_tex_);
+      blend_tex_ = nullptr;
     }
     if (hdr_msaa_tex_) {
       device_->DestroyTexture(hdr_msaa_tex_);
@@ -2269,6 +2381,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Shader* particle_ps_ = nullptr;
   nrhi::Pipeline* particle_pipelines_[16]{};  // [behind * 8 + additive * 4 + MSAA slot]
   nrhi::Pipeline* composite_pipeline_ = nullptr;
+  nrhi::Pipeline* edge_pick_pipeline_ = nullptr;
+  nrhi::Shader* edge_pick_ps_ = nullptr;
+  nrhi::BindingLayout* edge_pick_layout_ = nullptr;
   nrhi::Pipeline* overlay_pipeline_ = nullptr;
 
   nrhi::Texture* shadow_tex_ = nullptr;
@@ -2280,9 +2395,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Texture* edge_tex_ = nullptr;
   nrhi::Texture* hdr_msaa_tex_ = nullptr;
   nrhi::Texture* edge_msaa_tex_ = nullptr;
+  nrhi::Texture* blend_tex_ = nullptr;
+  nrhi::Texture* blend_msaa_tex_ = nullptr;
   nrhi::Texture* depth_tex_ = nullptr;
   nrhi::TextureView* hdr_view_ = nullptr;
   nrhi::TextureView* edge_view_ = nullptr;
+  nrhi::TextureView* blend_view_ = nullptr;
+  nrhi::TextureView* edge_msaa_view_ = nullptr;
   uint32_t target_w_ = 0;
   uint32_t target_h_ = 0;
   uint32_t active_msaa_ = 1;

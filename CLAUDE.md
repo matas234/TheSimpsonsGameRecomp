@@ -240,10 +240,18 @@ Shading pipeline (Land of Chocolate):
   it, so recorded draws read 0 at record time; native takes it from the device
   shadow at `sub_8245C7A0` (RunCommandBuffer). Native writes the flag, palette
   mode, palette cell and a hashed id to its RGBA8 edge target and applies the
-  same rule in its composite. Native's 4x MSAA resolve averages those fields on
-  boundary pixels, which inked both sides of a line (2 px). Along each compared
-  axis the composite snaps a pixel whose fields match neither neighbour to the
-  closer one (`EdgeTexel`), which gives the game's 1 px lines.
+  same rule in its composite. The game's G-buffer is 1x (`RB_SURFACE_INFO`
+  MSAA 0), one sample at each pixel centre. Native renders 4x MSAA, so a pass
+  (`kEdgePickHlsl`) takes sample 0's mode, cell and id instead of the averaging
+  resolve, which inked both sides of a line and put ticks on slanted ones; only
+  the flag keeps its coverage. On D3D12 sample 0 is moved to the pixel centre
+  (`CenterSampleZero`, programmable sample positions), which makes native's
+  fields match the game's G-buffer pixel for pixel on the Land of Chocolate sign.
+  1 px strips of a palette cell (the sign's "C" tips) then ink as in the game;
+  off-centre, they broke into dots. Vulkan keeps the standard positions.
+- Emulated G-buffer readback: the edge search's `tf0` is `k_2_10_10_10_AS_16`
+  (format 54), tiled, 8-in-32 endian; with `--readback_resolve=fast` guest memory
+  holds it. Bits 0-9 are `.z`, 10-19 `.y`, 20-29 `.x`.
 - Ink details that matter. The G-buffer `.x` is 10-bit, so a direct-color id
   reads `round((base + cell) / 2) / 1023` and matches a palette mesh of the same
   base when its second-UV cell is near the base. The shader picks the mode, not
@@ -258,8 +266,21 @@ Shading pipeline (Land of Chocolate):
   heavier than in emulated.
 - Palette shaders (`4694`, characters `4BF6`) also write the palette half
   (`frac(v) >= 0.5`) as the 0.25 bit of `.z`; the edge search adds it to the
-  cell. Native ignores it. The Land of Chocolate shop sign still shows a doubled
-  outline and dots inside the "C" ring; the cause is not found.
+  cell (`InkCell`), so folds between the halves ink (Land of Chocolate curtain).
+  `4694` literals: `c252 = (0.39, 1024, 0, 0)`, `c253 = (1/1023, 0.125, 0.01,
+  0.9)`, `c254 = (0.5, 1, 32, 64)`, `c255 = (0.5, -1, 0.25, -0.5)`. `.z = 0.5
+  flag + 0.25 half + 0.125 c46.x band` (band: N·L <= 0.125); c46.x is 0 or 1 in
+  Land of Chocolate and Mob Rules, below the edge search's 0.21, so the band
+  never inks.
+- `FB2DC319A4D877C5` (sign faces) is direct color (`.w` 1.0 lit, 0.7 shadowed)
+  but writes the plain id `base / 1023` with no second-UV cell (`PaletteMode` 3).
+  Literals `c252 = (0.9, 0.3, 0, 0)`, `c253 = (1/1023, 0, 0.25, 0.96)`, `c254 =
+  (0.7, 0.125, 32, 1024)`, `c255 = (0.5, 1, 0.2, -0.5)`. Treating it as id + cell
+  doubled the shop sign's outline.
+- Glass and particles: the game draws them after the ink composite, so ink
+  behind glass keeps the glass tint. Native draws them into a separate
+  premultiplied layer (rgb over black, alpha = what still shows through) and
+  the composite applies `inked × a + rgb` after the ink.
 - The game's depth pre-pass (return address `0x826FF588`) draws world meshes with
   `RB_COLOR_MASK` 0 before the real draws. Scene capture skips draws with color
   writes off; drawn in color they z-fought the real draw with a stale ink id
@@ -386,18 +407,24 @@ Differences seen in several levels:
 1. Remaining paleness of far geometry (see "Not fog" above).
 2. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
    `6EB5…`) against native's material textures.
-3. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
+3. Land of Chocolate shop sign: the ink matches emulated pixel for pixel, but a
+   faint 1 px darker line joins the tips of the "C" crescent in native. It is
+   color, not ink: the 4x MSAA color resolve blends in a sub-pixel strip of the
+   brown wall (cell 615) that the game's 1x render misses. Mob Rules and Big
+   Super are not yet checked against the edge-pick and snap changes, and Vulkan
+   keeps sample 0 off-centre.
+4. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-4. Far backdrop: ink outlines and the spinning Uranus ring text (see the sky
+5. Far backdrop: ink outlines and the spinning Uranus ring text (see the sky
    notes).
-5. 3D particles, billboards, water. Particles from
+6. 3D particles, billboards, water. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
    `docs/native-particles.md`. `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-6. Pretzels (Land of Chocolate), shading now matches; two color differences
+7. Pretzels (Land of Chocolate), shading now matches; two color differences
    remain. Check them against what the emulator really does before porting:
    - The beige dough is slightly green in native: about (120, 112, 72) against
      (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and
