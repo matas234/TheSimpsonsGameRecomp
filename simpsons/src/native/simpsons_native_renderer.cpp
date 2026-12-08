@@ -117,8 +117,9 @@ struct NativeVertex {
   float weights[4];     // loc 3: BLENDWEIGHT (kR32G32B32A32_FLOAT)
   uint8_t indices[4];   // loc 4: BLENDINDICES (kR8G8B8A8_UINT)
   uint8_t color[4];     // loc 5: COLOR0 (kR8G8B8A8_UNORM)
+  float uv1[2];         // loc 6: TEXCOORD1 (kR32G32_FLOAT)
 };
-static_assert(sizeof(NativeVertex) == 56);
+static_assert(sizeof(NativeVertex) == 64);
 
 struct alignas(16) FrameConstants {
   float view_proj[16];
@@ -132,9 +133,13 @@ struct alignas(16) FrameConstants {
 struct alignas(16) DrawConstants {
   float world[16];
   float base_color[4];
-  float object_meta[4];  // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
-  float skin_meta[4];    // x=bone_count
+  float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
+  float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1)
+  float detail_params[4]; // xy=uv_scale, z=strength(>0 active), w=mode
+  float detail_tint[4];   // rgb=tint, w=coord_mode
+  float detail_bias[4];   // rgb=neutral/bias, w=0
 };
+static_assert(sizeof(DrawConstants) <= kCbStride);
 
 struct alignas(16) CompositeConstants {
   float texel_size[4];  // xy=1/render_w,1/render_h, z=ink_strength, w=debug_view
@@ -439,6 +444,8 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
   uint32_t nrm_fmt = 0;
   int32_t uv_offset = -1;
   uint32_t uv_fmt = 0;
+  int32_t uv1_offset = -1;
+  uint32_t uv1_fmt = 0;
   int32_t weight_offset = -1;
   uint32_t weight_fmt = 0;
   int32_t idx_offset = -1;
@@ -472,6 +479,12 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
       if (offset + sz <= m.vertex_stride) {
         uv_offset = int32_t(offset);
         uv_fmt = fmt;
+      }
+    } else if (semantic == 0x00050100u && (fmt == 37 || fmt == 31 || fmt == 25)) {
+      const uint32_t sz = fmt == 37 ? 8u : 4u;
+      if (offset + sz <= m.vertex_stride) {
+        uv1_offset = int32_t(offset);
+        uv1_fmt = fmt;
       }
     } else if (semantic == 0x00010000u && (fmt == 6 || fmt == 26 || fmt == 38)) {
       const uint32_t sz = fmt == 6 ? 4u : (fmt == 26 ? 8u : 16u);
@@ -635,6 +648,23 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
       dst.uv[0] = 0.0f;
       dst.uv[1] = 0.0f;
     }
+    if (uv1_offset >= 0) {
+      if (uv1_fmt == 37) {
+        dst.uv1[0] = LoadGuestFloat(base, va + uint32_t(uv1_offset) + 0);
+        dst.uv1[1] = LoadGuestFloat(base, va + uint32_t(uv1_offset) + 4);
+      } else if (uv1_fmt == 31) {
+        const uint8_t* p = GuestToHost(base, va + uint32_t(uv1_offset));
+        dst.uv1[0] = HalfToFloat(LoadBe16(p + 0));
+        dst.uv1[1] = HalfToFloat(LoadBe16(p + 2));
+      } else {
+        const uint8_t* p = GuestToHost(base, va + uint32_t(uv1_offset));
+        dst.uv1[0] = float(int16_t(LoadBe16(p + 0))) / 32767.0f;
+        dst.uv1[1] = float(int16_t(LoadBe16(p + 2))) / 32767.0f;
+      }
+    } else {
+      dst.uv1[0] = dst.uv[0];
+      dst.uv1[1] = dst.uv[1];
+    }
 
     if (weight_offset >= 0) {
       if (weight_fmt == 6) {
@@ -710,6 +740,8 @@ void BuildDonutMesh(std::vector<NativeVertex>& verts, std::vector<uint32_t>& ind
       nv.normal[2] = cv * su;
       nv.uv[0] = float(i) / float(kSegU);
       nv.uv[1] = float(j) / float(kSegV);
+      nv.uv1[0] = nv.uv[0];
+      nv.uv1[1] = nv.uv[1];
       nv.weights[0] = 1.0f;
       nv.color[0] = nv.color[1] = nv.color[2] = nv.color[3] = 255;
       verts.push_back(nv);
@@ -747,14 +779,15 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     // 1. Scene binding layout:
     //    param 0 = b0 FrameCB, param 1 = b1 DrawCB, param 2 = t0 AlbedoTex,
-    //    param 3 = t1 BoneBuffer, param 4 = t2 ShadowMap,
-    //    s0 = AnisoWrap albedo, s1 = LinearClamp comparison shadow PCF
-    const nrhi::BindingParam scene_params[5] = {
+    //    param 3 = t1 BoneBuffer, param 4 = t2 ShadowMap, param 5 = t3 DetailTex,
+    //    s0 = AnisoWrap albedo/detail, s1 = LinearClamp comparison shadow PCF
+    const nrhi::BindingParam scene_params[6] = {
         {nrhi::BindingParamKind::kConstantBuffer, 0, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kConstantBuffer, 1, 0, 1, nrhi::Visibility::kAll},
         {nrhi::BindingParamKind::kTextureTable, 0, 0, 1, nrhi::Visibility::kPixel},
         {nrhi::BindingParamKind::kBufferSrv, 1, 0, 1, nrhi::Visibility::kVertex},
         {nrhi::BindingParamKind::kTextureTable, 2, 0, 1, nrhi::Visibility::kPixel},
+        {nrhi::BindingParamKind::kTextureTable, 3, 0, 1, nrhi::Visibility::kPixel},
     };
     const nrhi::StaticSamplerDesc scene_samplers[2] = {
         {0, 0, nrhi::Filter::kAnisotropic, nrhi::AddressMode::kWrap, nrhi::AddressMode::kWrap,
@@ -765,7 +798,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     };
     nrhi::BindingLayoutDesc scene_ld{};
     scene_ld.params = scene_params;
-    scene_ld.param_count = 5;
+    scene_ld.param_count = 6;
     scene_ld.samplers = scene_samplers;
     scene_ld.sampler_count = 2;
     scene_layout_ = device_->CreateBindingLayout(scene_ld);
@@ -859,20 +892,21 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
 
     // 4. Shadow depth-only pipeline + Composite pipeline
-    const nrhi::VertexAttr shadow_attrs[6] = {
+    const nrhi::VertexAttr shadow_attrs[7] = {
         {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
         {"NORMAL", 0, 1, nrhi::Format::kR32G32B32_FLOAT, 0, 12},
         {"TEXCOORD", 0, 2, nrhi::Format::kR32G32_FLOAT, 0, 24},
         {"BLENDWEIGHT", 0, 3, nrhi::Format::kR32G32B32A32_FLOAT, 0, 32},
         {"BLENDINDICES", 0, 4, nrhi::Format::kR8G8B8A8_UINT, 0, 48},
         {"COLOR", 0, 5, nrhi::Format::kR8G8B8A8_UNORM, 0, 52},
+        {"TEXCOORD", 1, 6, nrhi::Format::kR32G32_FLOAT, 0, 56},
     };
     nrhi::GraphicsPipelineDesc shadow_pd{};
     shadow_pd.layout = scene_layout_;
     shadow_pd.vertex_shader = shadow_vs_;
     shadow_pd.pixel_shader = nullptr;
     shadow_pd.vertex_attrs = shadow_attrs;
-    shadow_pd.vertex_attr_count = 6;
+    shadow_pd.vertex_attr_count = 7;
     shadow_pd.vertex_strides[0] = sizeof(NativeVertex);
     shadow_pd.vertex_stride_count = 1;
     shadow_pd.cull_mode = nrhi::CullMode::kNone;
@@ -1139,6 +1173,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       const size_t count = std::min<size_t>(scene.bones.size(), kMaxBonesPerFrameUpload);
       bone_upload_bytes = uint64_t(count) * 64ull;
       std::memcpy(bone_ptr, scene.bones.data(), size_t(bone_upload_bytes));
+      device_->FlushForWrite(bone_buf, 0, bone_upload_bytes);
     }
 
     // Upload procedural test mesh on first use.
@@ -1231,6 +1266,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       uint32_t cb_slot = 0;
       CachedGpuMesh* mesh = nullptr;
       nrhi::TextureView* tex = nullptr;
+      nrhi::TextureView* detail_tex = nullptr;
       float view_depth_sq = 0.0f;
       bool transparent = false;
       bool casts_shadow = true;
@@ -1248,6 +1284,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         const auto& item = scene.draws[i];
         CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
         nrhi::TextureView* tex_view = texture_cache_.GetOrUpload(cmd, item.albedo_tex);
+        const bool has_detail = item.detail_tex.valid && item.detail_params[2] > 0.001f;
+        nrhi::TextureView* detail_view =
+            has_detail ? texture_cache_.GetOrUpload(cmd, item.detail_tex)
+                       : texture_cache_.white_view();
         if (!gpu_mesh || gpu_mesh->failed || !gpu_mesh->vb || !gpu_mesh->ib ||
             gpu_mesh->index_count == 0) {
           continue;
@@ -1263,6 +1303,14 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
             (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
         dcb.object_meta[3] = apply_skin ? float(item.bone_offset) : 0.0f;
         dcb.skin_meta[0] = apply_skin ? float(item.bone_count) : 0.0f;
+        if (has_detail && detail_view && detail_view != texture_cache_.white_view()) {
+          const uint32_t dfmt = item.detail_tex.fetch[1] & 63u;
+          const bool detail_has_alpha = (dfmt == 6u || dfmt == 19u || dfmt == 20u);
+          dcb.skin_meta[1] = detail_has_alpha ? 1.0f : 0.0f;
+          std::memcpy(dcb.detail_params, item.detail_params, sizeof(dcb.detail_params));
+          std::memcpy(dcb.detail_tint, item.detail_tint, sizeof(dcb.detail_tint));
+          std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
+        }
         if (apply_skin) ++skinned_draws;
         if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;
 
@@ -1276,6 +1324,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                         draw_slot,
                         gpu_mesh,
                         tex_view ? tex_view : texture_cache_.white_view(),
+                        detail_view ? detail_view : texture_cache_.white_view(),
                         dx * dx + dy * dy + dz * dz,
                         item.is_transparent,
                         item.casts_shadow};
@@ -1328,6 +1377,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           uint32_t(std::min<size_t>(scene.overlay_vertices.size(), kMaxOverlayVerticesUpload));
       std::memcpy(overlay_vb_mapped_[ring], scene.overlay_vertices.data(),
                   size_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
+      device_->FlushForWrite(overlay_vb_rings_[ring], 0,
+                             uint64_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
       const float out_aspect =
           frame.output_height ? float(frame.output_width) / float(frame.output_height) : (16.0f / 9.0f);
       const size_t batch_count =
@@ -1362,6 +1413,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
             {cb_slot, tv ? tv : texture_cache_.white_view(), b.first_vertex, b.vertex_count});
       }
     }
+
+    // Flush CPU writes to the frame/draw/overlay constant buffer ring before Pass 0 reads it.
+    const uint64_t cb_used_bytes =
+        uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + prepared_overlays.size());
+    device_->FlushForWrite(cb_buf, 0, cb_used_bytes);
 
     // ---- Pass 0: Real-Time 2048x2048 Reversed-Z Directional Shadow Map ----
     if (shadow_tex_ && shadow_view_) {
@@ -1423,6 +1479,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
     if (!targets_initialized_) {
       cmd->Transition(depth_tex_, nrhi::ResourceState::kCommon, nrhi::ResourceState::kDepthWrite);
+    } else {
+      // Explicit inter-frame depth execution/memory barrier so consecutive frames
+      // cannot overlap depth clear/tests with the previous frame's depth writes.
+      cmd->Transition(depth_tex_, nrhi::ResourceState::kDepthWrite,
+                      nrhi::ResourceState::kDepthWrite);
     }
 
     nrhi::Texture* rts[2] = {pass1_hdr, pass1_edge};
@@ -1448,6 +1509,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
         nrhi::TextureView* albedo[1] = {pd.tex};
         cmd->SetTextureTable(2, albedo, 1);
+        nrhi::TextureView* detail[1] = {pd.detail_tex};
+        cmd->SetTextureTable(5, detail, 1);
         cmd->SetVertexBuffer(0, pd.mesh->vb, 0, sizeof(NativeVertex),
                              uint64_t(pd.mesh->vertex_count) * sizeof(NativeVertex));
         cmd->SetIndexBuffer(pd.mesh->ib, 0, uint64_t(pd.mesh->index_count) * sizeof(uint32_t),
@@ -1480,6 +1543,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       cmd->SetConstantBuffer(1, cb_buf, uint64_t(kCbStride) * 2, sizeof(DrawConstants));
       nrhi::TextureView* albedo[1] = {texture_cache_.white_view()};
       cmd->SetTextureTable(2, albedo, 1);
+      cmd->SetTextureTable(5, albedo, 1);
       cmd->SetVertexBuffer(0, test_vb_, 0, sizeof(NativeVertex),
                            uint64_t(test_verts_.size()) * sizeof(NativeVertex));
       cmd->SetIndexBuffer(test_ib_, 0, uint64_t(test_indices_.size()) * sizeof(uint32_t), true);
@@ -1528,6 +1592,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     ccb.ink_color[2] = 0.03f;
     ccb.ink_color[3] = 1.05f;
     std::memcpy(cb_ptr + kCbStride, &ccb, sizeof(ccb));
+    device_->FlushForWrite(cb_buf, kCbStride, sizeof(ccb));
 
     nrhi::Texture* out_rt[1] = {frame.guest_output};
     cmd->SetRenderTargets(out_rt, 1, nullptr);
@@ -1631,20 +1696,21 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     nrhi::Pipeline*& slot_ref = alpha_blend ? alpha_pipelines_[slot] : scene_pipelines_[slot];
     if (slot_ref) return slot_ref;
 
-    const nrhi::VertexAttr attrs[6] = {
+    const nrhi::VertexAttr attrs[7] = {
         {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
         {"NORMAL", 0, 1, nrhi::Format::kR32G32B32_FLOAT, 0, 12},
         {"TEXCOORD", 0, 2, nrhi::Format::kR32G32_FLOAT, 0, 24},
         {"BLENDWEIGHT", 0, 3, nrhi::Format::kR32G32B32A32_FLOAT, 0, 32},
         {"BLENDINDICES", 0, 4, nrhi::Format::kR8G8B8A8_UINT, 0, 48},
         {"COLOR", 0, 5, nrhi::Format::kR8G8B8A8_UNORM, 0, 52},
+        {"TEXCOORD", 1, 6, nrhi::Format::kR32G32_FLOAT, 0, 56},
     };
     nrhi::GraphicsPipelineDesc pd{};
     pd.layout = scene_layout_;
     pd.vertex_shader = scene_vs_;
     pd.pixel_shader = scene_ps_;
     pd.vertex_attrs = attrs;
-    pd.vertex_attr_count = 6;
+    pd.vertex_attr_count = 7;
     pd.vertex_strides[0] = sizeof(NativeVertex);
     pd.vertex_stride_count = 1;
     pd.cull_mode = nrhi::CullMode::kNone;

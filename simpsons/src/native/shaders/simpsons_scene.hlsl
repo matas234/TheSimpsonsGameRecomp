@@ -13,8 +13,11 @@ cbuffer FrameCB : register(b0) {
 cbuffer DrawCB : register(b1) {
   row_major float4x4 g_world;
   float4 g_base_color;
-  float4 g_object_meta;  // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
-  float4 g_skin_meta;    // x = bone_count (0=static, >0=skinned), yzw = reserved
+  float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
+  float4 g_skin_meta;     // x = bone_count (0=static, >0=skinned), y = detail_has_alpha
+  float4 g_detail_params; // xy = uv_scale, z = strength (>0 = active), w = mode
+  float4 g_detail_tint;   // rgb = tint, w = coord_mode
+  float4 g_detail_bias;   // rgb = neutral/bias, w = reserved
 };
 
 struct BoneMat {
@@ -27,6 +30,7 @@ struct BoneMat {
 Texture2D<float4> g_albedo : register(t0);
 StructuredBuffer<BoneMat> g_bones : register(t1);
 Texture2D<float> g_shadow_map : register(t2);
+Texture2D<float4> g_detail : register(t3);
 SamplerState g_albedo_sampler : register(s0);
 SamplerComparisonState g_shadow_sampler : register(s1);
 
@@ -37,6 +41,7 @@ struct VsInput {
   float4 weights : BLENDWEIGHT;
   uint4 indices : BLENDINDICES;
   float4 color : COLOR0;
+  float2 uv1 : TEXCOORD1;
 };
 
 struct VsOutput {
@@ -46,6 +51,7 @@ struct VsOutput {
   float2 uv : TEXCOORD2;
   float4 vtx_flags : TEXCOORD3;
   float4 shadow_clip : TEXCOORD4;
+  float2 uv1 : TEXCOORD5;
 };
 
 struct PsOutput {
@@ -104,6 +110,7 @@ VsOutput vs_main(VsInput input) {
   float len = length(wn);
   o.world_normal = len > 1e-5f ? (wn / len) : float3(0.0f, 1.0f, 0.0f);
   o.uv = input.uv;
+  o.uv1 = input.uv1;
   o.vtx_flags = input.color;
   float4 swp = float4(wp.xyz + o.world_normal * 0.04f, 1.0f);
   o.shadow_clip = mul(swp, g_light_view_proj);
@@ -150,7 +157,24 @@ PsOutput ps_main(VsOutput input) {
   float rim = pow(saturate(1.0f - abs(dot(N, V))), 3.0f) * saturate(ndotl + 0.35f) *
               g_sky_color.w * (1.0f - eye_suppress) * shadow_vis;
 
-  float3 tex_linear = pow(max(texel.rgb, 0.0001f), 2.2f);
+  float3 base_srgb = texel.rgb;
+  if (g_detail_params.z > 0.001f) {
+    float2 det_uv;
+    if (g_detail_tint.w > 0.5f) {
+      float3 an = abs(N);
+      float2 world_uv = (an.y >= an.x && an.y >= an.z) ? input.world_pos.xz
+                      : (an.x >= an.z)                 ? input.world_pos.zy
+                                                       : input.world_pos.xy;
+      det_uv = world_uv * g_detail_params.xy;
+    } else {
+      det_uv = input.uv * g_detail_params.xy;
+    }
+    float4 det = g_detail.Sample(g_albedo_sampler, det_uv);
+    float strength = saturate(g_detail_params.z);
+    float3 mod_col = saturate(base_srgb * (det.rgb * 2.0f));
+    base_srgb = lerp(base_srgb, mod_col, strength);
+  }
+  float3 tex_linear = pow(max(base_srgb, 0.0001f), 2.2f);
   float3 albedo = tex_linear * g_base_color.rgb;
   float3 lit = albedo * (ambient * 0.24f + lerp(0.54f, 1.06f, cel) * float3(1.02f, 0.99f, 0.94f)) +
                rim * 0.45f * float3(1.0f, 0.97f, 0.88f);

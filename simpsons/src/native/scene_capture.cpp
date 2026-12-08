@@ -12,6 +12,9 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <rex/graphics/native_guest_renderer.h>
 #include <rex/logging.h>
@@ -44,6 +47,14 @@ REX_EXTERN(__imp__sub_82401AF0);
 REX_EXTERN(sub_82401AF0);
 REX_EXTERN(__imp__sub_826BE8C0);
 REX_EXTERN(sub_826BE8C0);
+REX_EXTERN(__imp__sub_824544F0);
+REX_EXTERN(sub_824544F0);
+REX_EXTERN(__imp__sub_826F4D08);
+REX_EXTERN(sub_826F4D08);
+REX_EXTERN(__imp__sub_826F4F58);
+REX_EXTERN(sub_826F4F58);
+REX_EXTERN(__imp__sub_8245C7A0);
+REX_EXTERN(sub_8245C7A0);
 
 namespace simpsons::native {
 
@@ -107,6 +118,8 @@ thread_local LastSkinPalette t_last_skin_palette{};
 thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
 thread_local ActiveMeshScope t_active_scope{};
 thread_local uint32_t t_rw_stage0_raster = 0;
+// Command buffer the game is recording on this thread (0 when not recording).
+thread_local uint32_t t_recording_cmdbuf = 0;
 
 rex::Runtime* g_runtime = nullptr;
 std::atomic<bool> g_capture_ready{false};
@@ -115,6 +128,10 @@ NativeFrameScene g_accumulating;
 NativeFrameScene g_published;
 uint64_t g_sequence = 0;
 uint32_t g_empty_publish_streak = 0;
+// Draws recorded into static command buffers at load time, keyed by buffer handle.
+// The game replays these every frame (sky, distant scenery) without re-drawing.
+std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
+std::unordered_set<uint32_t> g_cmdbufs_replayed_this_frame;
 
 bool IsFinite(float v) {
   return std::isfinite(v) && std::fabs(v) < 1e7f;
@@ -250,8 +267,8 @@ bool CaptureTextureFromD3DBase(const uint8_t* base, uint32_t d3d_tex_addr,
   return CaptureTextureFromFetchDwords(fetch, d3d_tex_addr, alloc, false, tex_out);
 }
 
-bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uint32_t shader_idx,
-                                 CapturedTextureInfo& tex_out) {
+bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, uint32_t shader_idx,
+                                  CapturedDrawItem& item) {
   if (!mesh_section || !IsGuestRangeReadable(mesh_section, 56)) {
     return false;
   }
@@ -277,7 +294,7 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
     return false;
   }
 
-  auto try_param_index = [&](uint32_t p_idx) -> bool {
+  auto try_param_index = [&](uint32_t p_idx, CapturedTextureInfo& out_tex) -> bool {
     const uint32_t entry = params_arr + p_idx * 12u;
     if (!IsGuestRangeReadable(entry, 12)) {
       return false;
@@ -300,7 +317,7 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
       if (cand.width >= 16 && cand.height >= 16 && !(cand.width == 64 && cand.height == 8)) {
         const uint32_t fmt = cand.fetch[1] & 63u;
         if (fmt != 54u && fmt != 55u) {
-          tex_out = cand;
+          out_tex = cand;
           return true;
         }
       }
@@ -310,18 +327,109 @@ bool CaptureEaShaderBlockTexture(const uint8_t* base, uint32_t mesh_section, uin
 
   // Primary diffuse texture parameter index from sub_82706130 / sub_827017A8: (flags >> 5) & 0x1F.
   const uint32_t diffuse_idx = (flags >> 5) & 0x1Fu;
-  if (diffuse_idx < 31u && try_param_index(diffuse_idx)) {
-    return true;
-  }
-  // Fallback: scan remaining texture parameters in the block.
   const uint32_t param_count = (flags >> 10) & 0x1Fu;
-  for (uint32_t i = 0; i < param_count; ++i) {
-    if (i == diffuse_idx) continue;
-    if (try_param_index(i)) {
-      return true;
+
+  bool found_albedo = false;
+  uint32_t albedo_param_idx = 0xFFFFFFFFu;
+  if (diffuse_idx < 31u && try_param_index(diffuse_idx, item.albedo_tex)) {
+    found_albedo = true;
+    albedo_param_idx = diffuse_idx;
+  } else {
+    for (uint32_t i = 0; i < param_count; ++i) {
+      if (i == diffuse_idx) continue;
+      if (try_param_index(i, item.albedo_tex)) {
+        found_albedo = true;
+        albedo_param_idx = i;
+        break;
+      }
     }
   }
-  return false;
+
+  // EA RW4.5 shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
+  // (applied in sub_82700B40). Transparent-pass glass shaders (e.g. Ye Olde Chocolate Shoppe)
+  // carry rs[6]==0, rs[9]==1, rs[10]==0 with a solid/XRGB glass reflection texture.
+  const uint32_t total_entries = LoadGuestU32(base, shader_blk + 4);
+  if (t_active_scope.force_transparent && total_entries > param_count && total_entries <= 32u) {
+    uint32_t rs6 = 0xFFFFFFFFu, rs9 = 0xFFFFFFFFu, rs10 = 0xFFFFFFFFu;
+    for (uint32_t k = param_count; k < total_entries; ++k) {
+      const uint32_t entry = params_arr + k * 12u;
+      if (!IsGuestRangeReadable(entry, 12)) continue;
+      const uint32_t w2 = LoadGuestU32(base, entry + 8);
+      if (!w2 || !IsGuestRangeReadable(w2, 8)) continue;
+      const uint32_t rs_id = LoadGuestU32(base, w2 + 0);
+      const uint32_t rs_val = LoadGuestU32(base, w2 + 4);
+      if (rs_id == 6u) rs6 = rs_val;
+      if (rs_id == 9u) rs9 = rs_val;
+      if (rs_id == 10u) rs10 = rs_val;
+    }
+    if (rs6 == 0u && rs9 == 1u && rs10 == 0u) {
+      item.base_color[3] = 0.16f;
+    }
+  }
+
+  // EA RW4.5 Detail / Multi-Texture Layer parameters:
+  //   0xC0852CFE: float4 [uv_scale_u, uv_scale_v, strength, blend_mode]
+  //   0x72EAB412: float4 [tint_r, tint_g, tint_b, coord_flag]
+  //   0x73EAB412: float4 [bias_r, bias_g, bias_b, 0]
+  //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
+  bool has_detail_params = false;
+  CapturedTextureInfo detail_slot23{};
+  CapturedTextureInfo detail_fallback{};
+  for (uint32_t i = 0; i < param_count && i < 24u; ++i) {
+    const uint32_t entry = params_arr + i * 12u;
+    if (!IsGuestRangeReadable(entry, 12)) continue;
+    const uint32_t w0 = LoadGuestU32(base, entry + 0);
+    const uint32_t w1 = LoadGuestU32(base, entry + 4);
+    const uint32_t w2 = LoadGuestU32(base, entry + 8);
+    const uint32_t ptype = w0 & 0xFFu;
+    const uint32_t pslot = (w0 >> 16) & 0x3Fu;
+    if (ptype == 1u && i != albedo_param_idx) {
+      CapturedTextureInfo cand{};
+      if (try_param_index(i, cand)) {
+        if (pslot == 23u) {
+          detail_slot23 = cand;
+        } else if (!detail_fallback.valid && pslot != 22u && (cand.width > 64 || cand.height > 64)) {
+          detail_fallback = cand;
+        }
+      }
+    } else if (ptype == 5u && w2 && IsGuestRangeReadable(w2, 16)) {
+      if (w1 == 0xC0852CFEu) {
+        const float f0 = LoadGuestFloat(base, w2 + 0);
+        const float f1 = LoadGuestFloat(base, w2 + 4);
+        const float f2 = LoadGuestFloat(base, w2 + 8);
+        const float f3 = LoadGuestFloat(base, w2 + 12);
+        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f2) && IsFinite(f3) &&
+            std::fabs(f0) > 1e-4f && std::fabs(f1) > 1e-4f && f2 > 1e-4f) {
+          item.detail_params[0] = f0;
+          item.detail_params[1] = f1;
+          item.detail_params[2] = f2;
+          item.detail_params[3] = f3;
+          has_detail_params = true;
+        }
+      } else if (w1 == 0x72EAB412u) {
+        for (int c = 0; c < 4; ++c) {
+          const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
+          if (IsFinite(v)) item.detail_tint[c] = v;
+        }
+      } else if (w1 == 0x73EAB412u) {
+        for (int c = 0; c < 4; ++c) {
+          const float v = LoadGuestFloat(base, w2 + uint32_t(c * 4));
+          if (IsFinite(v)) item.detail_bias[c] = v;
+        }
+      }
+    }
+  }
+  if (has_detail_params) {
+    if (detail_slot23.valid) {
+      item.detail_tex = detail_slot23;
+    } else if (detail_fallback.valid) {
+      item.detail_tex = detail_fallback;
+    } else {
+      item.detail_params[2] = 0.0f;
+    }
+  }
+
+  return found_albedo;
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -432,8 +540,10 @@ bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t a
                           bool skinned, bool force_transparent, ActiveMeshScope& prev_out) {
   prev_out = t_active_scope;
   t_active_scope = {};
-  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
-      !rex::graphics::IsNativeRenderActive()) {
+  // Recordings happen once at load, so capture them even while native is off;
+  // that way an F5 toggle later still has the replayed objects.
+  const bool active = rex::graphics::IsNativeRenderActive() || t_recording_cmdbuf != 0;
+  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() || !active) {
     return false;
   }
   if (!mesh_section || !atomic || !IsGuestRangeReadable(mesh_section, 44) ||
@@ -498,118 +608,6 @@ void EndActiveMeshScope(const ActiveMeshScope& prev) {
   t_active_scope = prev;
 }
 
-struct PendingFontOverlay {
-  bool valid = false;
-  float raster_w = 1280.0f;
-  float raster_h = 720.0f;
-  uint32_t fallback_raster = 0;
-  std::vector<CapturedOverlay2DVertex> vertices;
-};
-
-void CapturePendingFontOverlay(const uint8_t* base, uint32_t manager_addr,
-                               PendingFontOverlay& out) {
-  out.valid = false;
-  if (!g_capture_ready.load(std::memory_order_acquire) || !base || !manager_addr ||
-      ConsoleAccurateMode() || !rex::graphics::IsNativeRenderActive()) {
-    return;
-  }
-  if (!IsGuestRangeReadable(manager_addr, 80)) {
-    return;
-  }
-  const uint8_t* cnt_p = GuestToHost(base, manager_addr + 72);
-  const uint16_t vert_count = uint16_t((uint16_t(cnt_p[0]) << 8) | uint16_t(cnt_p[1]));
-  const uint32_t tri_verts = uint32_t(vert_count) - (uint32_t(vert_count) % 3u);
-  if (tri_verts < 3) {
-    return;
-  }
-  const uint32_t verts_addr = LoadGuestU32(base, manager_addr + 68);
-  if (!verts_addr || !IsGuestRangeReadable(verts_addr, tri_verts * 28u)) {
-    return;
-  }
-
-  out.raster_w = 1280.0f;
-  out.raster_h = 720.0f;
-  const uint32_t cam_addr = LoadGuestU32(base, manager_addr + 44);
-  if (cam_addr && IsGuestRangeReadable(cam_addr, kCameraRasterOffset + 4)) {
-    const uint32_t raster = LoadGuestU32(base, cam_addr + kCameraRasterOffset);
-    if (raster && IsGuestRangeReadable(raster, kRasterHeightOffset + 4)) {
-      const uint32_t rw = LoadGuestU32(base, raster + kRasterWidthOffset);
-      const uint32_t rh = LoadGuestU32(base, raster + kRasterHeightOffset);
-      if (rw >= 64 && rh >= 64 && rw <= 16384 && rh <= 16384) {
-        out.raster_w = float(rw);
-        out.raster_h = float(rh);
-      }
-    }
-  }
-
-  out.fallback_raster = 0;
-  const uint32_t font = LoadGuestU32(base, manager_addr + 28);
-  if (font && IsGuestRangeReadable(font + 1060, 4)) {
-    const uint32_t rw_tex = LoadGuestU32(base, font + 1060);
-    if (rw_tex && IsGuestRangeReadable(rw_tex, 4)) {
-      out.fallback_raster = LoadGuestU32(base, rw_tex);
-    }
-  }
-
-  out.vertices.resize(tri_verts);
-  for (uint32_t i = 0; i < tri_verts; ++i) {
-    const uint32_t va = verts_addr + i * 28u;
-    const float x = LoadGuestFloat(base, va + 0);
-    const float y = LoadGuestFloat(base, va + 4);
-    const uint32_t argb = LoadGuestU32(base, va + 16);
-    const float u = LoadGuestFloat(base, va + 20);
-    const float v = LoadGuestFloat(base, va + 24);
-    CapturedOverlay2DVertex& ov = out.vertices[i];
-    ov.x = IsFinite(x) ? x : 0.0f;
-    ov.y = IsFinite(y) ? y : 0.0f;
-    ov.u = IsFinite(u) ? u : 0.0f;
-    ov.v = IsFinite(v) ? v : 0.0f;
-    ov.a = float((argb >> 24) & 0xFF) / 255.0f;
-    ov.r = float((argb >> 16) & 0xFF) / 255.0f;
-    ov.g = float((argb >> 8) & 0xFF) / 255.0f;
-    ov.b = float((argb >> 0) & 0xFF) / 255.0f;
-  }
-  out.valid = true;
-}
-
-void CommitPendingFontOverlay(const uint8_t* base, const PendingFontOverlay& pending) {
-  if (!pending.valid || pending.vertices.empty()) {
-    return;
-  }
-  // Called AFTER __imp__sub_826BE8C0 so RwIm2DRenderPrimitive has already flushed
-  // the exact RwRaster / D3DBaseTexture for this batch into t_bound_textures[0] /
-  // t_rw_stage0_raster (handling multi-font switches like title vs body fonts).
-  CapturedTextureInfo tex_info{};
-  if (t_bound_textures[0].valid) {
-    tex_info = t_bound_textures[0];
-  } else {
-    const uint32_t rw_raster = t_rw_stage0_raster ? t_rw_stage0_raster : pending.fallback_raster;
-    if (rw_raster && IsGuestRangeReadable(rw_raster, 56)) {
-      const uint32_t d3d_tex = LoadGuestU32(base, rw_raster + 52);
-      if (d3d_tex) {
-        CaptureTextureFromD3DBase(base, d3d_tex, tex_info);
-      }
-    }
-  }
-
-  std::lock_guard<std::mutex> lock(g_scene_mutex);
-  if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
-      g_accumulating.overlay_vertices.size() + pending.vertices.size() >
-          kMaxOverlayVerticesPerFrame) {
-    return;
-  }
-  const uint32_t first_v = uint32_t(g_accumulating.overlay_vertices.size());
-  g_accumulating.overlay_vertices.insert(g_accumulating.overlay_vertices.end(),
-                                         pending.vertices.begin(), pending.vertices.end());
-  CapturedOverlay2DBatch batch{};
-  batch.tex = tex_info;
-  batch.raster_width = pending.raster_w;
-  batch.raster_height = pending.raster_h;
-  batch.first_vertex = first_v;
-  batch.vertex_count = uint32_t(pending.vertices.size());
-  g_accumulating.overlay_batches.push_back(batch);
-}
-
 }  // namespace
 
 void InitSceneCapture(rex::Runtime* runtime) {
@@ -617,6 +615,8 @@ void InitSceneCapture(rex::Runtime* runtime) {
   g_runtime = runtime;
   g_accumulating = {};
   g_published = {};
+  g_cmdbuf_draws.clear();
+  g_cmdbufs_replayed_this_frame.clear();
   g_sequence = 0;
   g_capture_ready.store(runtime != nullptr, std::memory_order_release);
 }
@@ -625,6 +625,8 @@ void ShutdownSceneCapture() {
   g_capture_ready.store(false, std::memory_order_release);
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   g_runtime = nullptr;
+  g_cmdbuf_draws.clear();
+  g_cmdbufs_replayed_this_frame.clear();
   g_accumulating.draws.clear();
   g_accumulating.bones.clear();
   g_accumulating.overlay_batches.clear();
@@ -684,6 +686,153 @@ void RecordBoundTexture(const uint8_t* base, uint32_t sampler, uint32_t d3d_tex_
   }
 }
 
+void RecordBeginVertices(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                         uint32_t prim_type, uint32_t vertex_count, uint32_t stride) {
+  (void)base;
+  (void)device_addr;
+  (void)caller_lr;
+  (void)prim_type;
+  (void)vertex_count;
+  (void)stride;
+}
+
+void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                          uint32_t prim_type, uint32_t start_vertex, uint32_t vertex_count) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts all submit 28-byte RwIm2DVertex
+  // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via sub_823F4B60 (lr=0x823F4C00).
+  if (caller_lr != 0x823F4C00u || vertex_count < 3u || vertex_count > 16384u) {
+    return;
+  }
+  if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
+    return;
+  }
+  // Skip stencil-mask-only draws where RB_COLOR_MASK (0x2104, device + 10460) disables RT0 writes.
+  if (IsGuestRangeReadable(device_addr + 10460u, 4)) {
+    const uint32_t color_mask = LoadGuestU32(base, device_addr + 10460u);
+    if ((color_mask & 0xFu) == 0u) {
+      return;
+    }
+  }
+  if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
+      !IsGuestRangeReadable(device_addr + 1912u, 8)) {
+    return;
+  }
+  const uint32_t stride_b = uint32_t(*GuestToHost(base, device_addr + 12520u)) * 4u;
+  if (stride_b != 28u) {
+    return;
+  }
+  const uint32_t vb_w0 = LoadGuestU32(base, device_addr + 1912u);
+  const uint32_t vb_phys = vb_w0 & 0x1FFFFFFCu;
+  const uint8_t* phys_base = GetPhysicalMemBase();
+  const uint64_t end_off = uint64_t(vb_phys) + uint64_t(start_vertex + vertex_count) * 28ull;
+  if (!phys_base || vb_phys == 0 || end_off > 0x20000000ull) {
+    return;
+  }
+
+  auto rd_be_f = [](const uint8_t* p) -> float {
+    uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto rd_be_u = [](const uint8_t* p) -> uint32_t {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+  };
+
+  std::vector<CapturedOverlay2DVertex> raw(vertex_count);
+  float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f, max_a = 0.0f;
+  bool any_nonzero_uv = false;
+  for (uint32_t i = 0; i < vertex_count; ++i) {
+    const uint8_t* vp = phys_base + vb_phys + uint64_t(start_vertex + i) * 28ull;
+    const float x = rd_be_f(vp + 0);
+    const float y = rd_be_f(vp + 4);
+    const uint32_t argb = rd_be_u(vp + 16);
+    const float u = rd_be_f(vp + 20);
+    const float v = rd_be_f(vp + 24);
+    if (!IsFinite(x) || !IsFinite(y) || !IsFinite(u) || !IsFinite(v) || std::fabs(x) > 8192.0f ||
+        std::fabs(y) > 8192.0f) {
+      return;
+    }
+    CapturedOverlay2DVertex& ov = raw[i];
+    ov.x = x;
+    ov.y = y;
+    ov.u = u;
+    ov.v = v;
+    ov.a = float((argb >> 24) & 0xFFu) / 255.0f;
+    ov.r = float((argb >> 16) & 0xFFu) / 255.0f;
+    ov.g = float((argb >> 8) & 0xFFu) / 255.0f;
+    ov.b = float((argb >> 0) & 0xFFu) / 255.0f;
+    min_x = std::min(min_x, x);
+    max_x = std::max(max_x, x);
+    min_y = std::min(min_y, y);
+    max_y = std::max(max_y, y);
+    max_a = std::max(max_a, ov.a);
+    if (std::fabs(u) > 1e-5f || std::fabs(v) > 1e-5f) {
+      any_nonzero_uv = true;
+    }
+  }
+  // Skip completely transparent or collapsed/zero-area hidden APT elements.
+  if (max_a < 0.004f || (max_x - min_x) < 0.5f || (max_y - min_y) < 0.5f) {
+    return;
+  }
+
+  // Expand strip / quadlist to triangle list vertices.
+  std::vector<CapturedOverlay2DVertex> tris;
+  if (prim_type == 4u) {
+    const uint32_t tri_v = vertex_count - (vertex_count % 3u);
+    if (tri_v < 3u) return;
+    tris.assign(raw.begin(), raw.begin() + tri_v);
+  } else if (prim_type == 5u || prim_type == 6u) {
+    tris.reserve((vertex_count - 2u) * 3u);
+    for (uint32_t i = 0; i + 2u < vertex_count; ++i) {
+      tris.push_back(raw[i]);
+      tris.push_back(raw[i + 1u]);
+      tris.push_back(raw[i + 2u]);
+    }
+  } else if (prim_type == 13u) {
+    const uint32_t quads = vertex_count / 4u;
+    tris.reserve(quads * 6u);
+    for (uint32_t q = 0; q < quads; ++q) {
+      tris.push_back(raw[q * 4u + 0u]);
+      tris.push_back(raw[q * 4u + 1u]);
+      tris.push_back(raw[q * 4u + 2u]);
+      tris.push_back(raw[q * 4u + 0u]);
+      tris.push_back(raw[q * 4u + 2u]);
+      tris.push_back(raw[q * 4u + 3u]);
+    }
+  }
+  if (tris.size() < 3u) {
+    return;
+  }
+
+  CapturedTextureInfo tex_info{};
+  if (any_nonzero_uv) {
+    CaptureTextureFromDeviceSlot(base, device_addr, 0, tex_info);
+  }
+
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
+      g_accumulating.overlay_vertices.size() + tris.size() > kMaxOverlayVerticesPerFrame) {
+    return;
+  }
+  const float rw = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_width) : 1280.0f;
+  const float rh = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_height) : 720.0f;
+  const uint32_t first_v = uint32_t(g_accumulating.overlay_vertices.size());
+  g_accumulating.overlay_vertices.insert(g_accumulating.overlay_vertices.end(), tris.begin(),
+                                         tris.end());
+  CapturedOverlay2DBatch batch{};
+  batch.tex = tex_info;
+  batch.raster_width = rw;
+  batch.raster_height = rh;
+  batch.first_vertex = first_v;
+  batch.vertex_count = uint32_t(tris.size());
+  g_accumulating.overlay_batches.push_back(batch);
+}
+
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
@@ -725,7 +874,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
   if (matched_sub_addr) {
-    CaptureEaShaderBlockTexture(base, t_active_scope.mesh_section, shader_index, item.albedo_tex);
+    CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.
@@ -748,14 +897,16 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   if (t_active_scope.force_transparent) {
     item.is_transparent = true;
     // If a submesh is submitted in the transparent pass (sub_82701220) with a texture format
-    // that carries no smooth alpha channel (e.g. DXT1/B5G6R5 shop glass) and RpMaterial alpha
-    // is 255, apply a subtle glass translucency so interiors (like SALE 50% OFF) remain visible.
+    // that carries no smooth alpha channel (e.g. DXT1/B5G6R5 or XRGB8 swizzle=kOne shop glass)
+    // and RpMaterial alpha is 255, apply a subtle glass translucency so interiors remain visible.
     if (item.base_color[3] <= 0.0f || item.base_color[3] >= 0.99f) {
       const uint32_t xfmt = item.albedo_tex.valid ? (item.albedo_tex.fetch[1] & 63u) : 0u;
+      const uint32_t alpha_swiz =
+          item.albedo_tex.valid ? ((item.albedo_tex.fetch[3] >> 10) & 7u) : 5u;
       const bool no_smooth_alpha = !item.albedo_tex.valid || xfmt == 4u || xfmt == 18u ||
-                                   xfmt == 51u;
+                                   xfmt == 51u || alpha_swiz == 5u;
       if (no_smooth_alpha) {
-        item.base_color[3] = 0.28f;
+        item.base_color[3] = 0.16f;
       }
     }
   }
@@ -786,6 +937,10 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
                                 t_active_scope.section_bone_count <= 256;
 
   std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (t_recording_cmdbuf) {
+    g_cmdbuf_draws[t_recording_cmdbuf].push_back(item);
+    return;
+  }
   if (!g_accumulating.camera.valid) {
     CaptureCameraLocked(base, g_accumulating.camera);
   }
@@ -932,6 +1087,38 @@ void PublishCapturedScene() {
   g_accumulating.overlay_vertices.clear();
   g_accumulating.camera = {};
   g_accumulating.lighting = {};
+  g_cmdbufs_replayed_this_frame.clear();
+}
+
+void BeginCommandBufferCapture(uint32_t cmdbuf) {
+  t_recording_cmdbuf = cmdbuf;
+  if (!cmdbuf) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_cmdbuf_draws[cmdbuf].clear();
+}
+
+void EndCommandBufferCapture() {
+  t_recording_cmdbuf = 0;
+}
+
+void ReplayCommandBufferCapture(uint32_t cmdbuf) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  const auto it = g_cmdbuf_draws.find(cmdbuf);
+  if (it == g_cmdbuf_draws.end() || !g_cmdbufs_replayed_this_frame.insert(cmdbuf).second) {
+    return;
+  }
+  for (const CapturedDrawItem& item : it->second) {
+    if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
+      return;
+    }
+    g_accumulating.draws.push_back(item);
+  }
 }
 
 bool ConsumeCapturedScene(NativeFrameScene& out) {
@@ -1003,12 +1190,39 @@ REX_FUNC(sub_82401AF0) {
 }
 
 REX_FUNC(sub_826BE8C0) {
-  simpsons::native::PendingFontOverlay pending;
-  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive()) {
-    simpsons::native::CapturePendingFontOverlay(base, ctx.r3.u32, pending);
-  }
+  // Font/prompt flushes go through RwIm2DRenderPrimitive -> sub_823F4B60 (lr=0x823F4C00),
+  // which RecordNonIndexedDraw captures in exact painter's order alongside APT/Flash 2D HUD.
   __imp__sub_826BE8C0(ctx, base);
-  if (pending.valid) {
-    simpsons::native::CommitPendingFontOverlay(base, pending);
+}
+
+// D3DDevice_Swap runs on the thread that issues the frame's draws, so publishing
+// here never splits a frame. The swap callback (sub_82453EB0) runs on another
+// thread and cut frames mid-recording.
+REX_FUNC(sub_824544F0) {
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::PublishCapturedScene();
   }
+  __imp__sub_824544F0(ctx, base);
+}
+
+// Begins recording a static command buffer for one RW atomic; returns its handle.
+REX_FUNC(sub_826F4D08) {
+  __imp__sub_826F4D08(ctx, base);
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::BeginCommandBufferCapture(ctx.r3.u32);
+  }
+}
+
+// Ends the recording started by sub_826F4D08.
+REX_FUNC(sub_826F4F58) {
+  simpsons::native::EndCommandBufferCapture();
+  __imp__sub_826F4F58(ctx, base);
+}
+
+// D3DDevice_RunCommandBuffer(device, cmdbuf, predication).
+REX_FUNC(sub_8245C7A0) {
+  if (!simpsons::ConsoleAccurateMode()) {
+    simpsons::native::ReplayCommandBufferCapture(ctx.r4.u32);
+  }
+  __imp__sub_8245C7A0(ctx, base);
 }

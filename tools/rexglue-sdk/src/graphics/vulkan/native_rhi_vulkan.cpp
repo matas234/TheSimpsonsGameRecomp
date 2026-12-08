@@ -270,18 +270,19 @@ struct FramebufferKey {
   uint32_t width = 0;
   uint32_t height = 0;
   uint32_t view_count = 0;
+  uint64_t image_version = 0;
   std::array<VkImageView, nrhi::kMaxRenderTargets + 1> views{};
 
   bool operator==(const FramebufferKey& o) const {
     return render_pass == o.render_pass && width == o.width && height == o.height &&
-           view_count == o.view_count && views == o.views;
+           view_count == o.view_count && image_version == o.image_version && views == o.views;
   }
 };
 
 struct FramebufferKeyHash {
   size_t operator()(const FramebufferKey& k) const {
     size_t h = std::hash<uint64_t>{}(uint64_t(uintptr_t(k.render_pass))) ^
-               (uint64_t(k.width) << 16) ^ k.height;
+               (uint64_t(k.width) << 16) ^ k.height ^ (k.image_version * 2654435761ull);
     for (uint32_t i = 0; i < k.view_count; ++i) {
       h = (h * 16777619u) ^ std::hash<uint64_t>{}(uint64_t(uintptr_t(k.views[i])));
     }
@@ -312,6 +313,7 @@ class VkTextureImpl final : public nrhi::Texture {
   uint32_t depth_or_layers = 1;
   uint32_t mip_levels = 1;
   uint32_t sample_count = 1;
+  uint64_t image_version = 0;
   nrhi::Format tex_format = nrhi::Format::kUnknown;
 
   uint32_t width() const override { return tex_width; }
@@ -360,7 +362,7 @@ struct DeferredDestroy {
 }  // namespace
 
 struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
-  static constexpr uint32_t kPoolRingSize = 6;
+  static constexpr uint32_t kPoolRingSize = 8;
 
   explicit Impl(VulkanCommandProcessor& cp) : cp_(cp) {}
 
@@ -487,12 +489,44 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     subpass.pColorAttachments = color_refs.empty() ? nullptr : color_refs.data();
     subpass.pDepthStencilAttachment = has_depth ? &depth_ref : nullptr;
 
+    VkPipelineStageFlags att_stages = 0;
+    VkAccessFlags att_read_write_access = 0;
+    if (key.color_count > 0) {
+      att_stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      att_read_write_access |=
+          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
+    if (has_depth) {
+      att_stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                    VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      att_read_write_access |=
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+
+    VkSubpassDependency deps[2]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = att_stages ? att_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    deps[0].dstStageMask = att_stages ? att_stages : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    deps[0].srcAccessMask = att_read_write_access;
+    deps[0].dstAccessMask = att_read_write_access;
+
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = att_stages ? att_stages : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    deps[1].dstStageMask = att_stages ? att_stages : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    deps[1].srcAccessMask = att_read_write_access;
+    deps[1].dstAccessMask = att_read_write_access;
+
     VkRenderPassCreateInfo rp_ci{};
     rp_ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
     rp_ci.attachmentCount = uint32_t(attachments.size());
     rp_ci.pAttachments = attachments.data();
     rp_ci.subpassCount = 1;
     rp_ci.pSubpasses = &subpass;
+    rp_ci.dependencyCount = 2;
+    rp_ci.pDependencies = deps;
 
     VkRenderPass rp = VK_NULL_HANDLE;
     if (dfn.vkCreateRenderPass(dev, &rp_ci, nullptr, &rp) != VK_SUCCESS) {
@@ -569,6 +603,9 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
       fb_w = bound_colors_[i]->tex_width;
       fb_h = bound_colors_[i]->tex_height;
       samples = bound_colors_[i]->sample_count;
+      if (bound_colors_[i] == &guest_output_wrapper_) {
+        fb_key.image_version = bound_colors_[i]->image_version;
+      }
     }
     if (bound_depth_) {
       rp_key.depth_format = uint32_t(bound_depth_->tex_format);
@@ -751,6 +788,15 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
                                                impl->memory_size, VK_WHOLE_SIZE);
     }
     vdev->functions().vkUnmapMemory(vdev->device(), impl->memory);
+  }
+
+  void FlushForWrite(nrhi::Buffer* buffer, uint64_t offset, uint64_t size) override {
+    if (!buffer) return;
+    auto* impl = static_cast<VkBufferImpl*>(buffer);
+    if (impl->heap != nrhi::HeapKind::kUpload) return;
+    auto* vdev = cp_.GetVulkanDevice();
+    ui::vulkan::util::FlushMappedMemoryRange(vdev, impl->memory, impl->memory_type, offset,
+                                             impl->memory_size, size ? size : VK_WHOLE_SIZE);
   }
 
   void InvalidateForRead(nrhi::Buffer* buffer, uint64_t offset, uint64_t size) override {
@@ -1281,17 +1327,21 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
   }
 
   // ---- Frame lifecycle ----
-  nrhi::Cmd* BeginFrame(VkImage guest_output_image, VkImageView guest_output_view, uint32_t width,
-                        uint32_t height, nrhi::Texture*& guest_output_out) {
+  nrhi::Cmd* BeginFrame(VkImage guest_output_image, VkImageView guest_output_view,
+                        uint64_t guest_output_version, uint32_t width, uint32_t height,
+                        nrhi::Texture*& guest_output_out) {
+    // Poll completed submission fences now so deferred frees and the transient
+    // descriptor pool ring always observe up-to-date GPU completion state even
+    // when IssueSwap runs inside an already-open frame submission.
+    const uint64_t completed = cp_.PollCompletedSubmission();
     CollectGarbage();
 
+    // Evict any cached guest-output framebuffer whose dimensions or version no longer match
+    // (or cap guest-output framebuffers cleanly to avoid unbounded growth across resizes).
     if (guest_output_wrapper_.tex_width != width || guest_output_wrapper_.tex_height != height) {
-      // Only invalidate cached guest-output framebuffers when dimensions actually change;
-      // VulkanPresenter rotates through 3 mailbox images so caching all 3 views avoids
-      // destroying/recreating framebuffers every single frame.
       for (auto it = framebuffers_.begin(); it != framebuffers_.end();) {
-        if (it->first.width == guest_output_wrapper_.tex_width &&
-            it->first.height == guest_output_wrapper_.tex_height && it->first.view_count == 1) {
+        if (it->first.image_version != 0 &&
+            (it->first.width != width || it->first.height != height)) {
           VkFramebuffer fb = it->second;
           auto* vdev = cp_.GetVulkanDevice();
           const auto& dfn = vdev->functions();
@@ -1305,30 +1355,41 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
     }
     guest_output_wrapper_.image = guest_output_image;
     guest_output_wrapper_.attachment_view = guest_output_view;
+    guest_output_wrapper_.image_version = guest_output_version ? guest_output_version : 1;
     guest_output_wrapper_.owned = false;
     guest_output_wrapper_.tex_width = width;
     guest_output_wrapper_.tex_height = height;
     guest_output_wrapper_.tex_format = nrhi::Format::kR10G10B10A2_UNORM;
     guest_output_out = &guest_output_wrapper_;
 
-    // Pick a transient descriptor pool whose last GPU submission has already completed,
-    // so we never reset a pool still referenced by an in-flight command buffer.
-    const uint64_t completed = GetCompletedSubmission();
-    uint32_t chosen = (pool_ring_index_ + 1) % kPoolRingSize;
+    // Pick a transient descriptor pool whose last GPU submission has already completed.
+    // If every slot is still in flight (e.g., burst multi-submission frames), wait for
+    // the oldest pool's submission before resetting so we never corrupt an active pool
+    // or exhaust descriptor sets.
+    uint32_t chosen = UINT32_MAX;
+    uint32_t oldest = (pool_ring_index_ + 1) % kPoolRingSize;
     for (uint32_t step = 1; step <= kPoolRingSize; ++step) {
       const uint32_t cand = (pool_ring_index_ + step) % kPoolRingSize;
       if (pool_ring_submissions_[cand] <= completed) {
         chosen = cand;
         break;
       }
+      if (pool_ring_submissions_[cand] < pool_ring_submissions_[oldest]) {
+        oldest = cand;
+      }
+    }
+    if (chosen == UINT32_MAX) {
+      chosen = oldest;
+      cp_.AwaitSubmission(pool_ring_submissions_[chosen]);
     }
     pool_ring_index_ = chosen;
     auto* vdev = cp_.GetVulkanDevice();
-    if (pool_ring_submissions_[pool_ring_index_] <= completed) {
-      vdev->functions().vkResetDescriptorPool(vdev->device(), transient_pools_[pool_ring_index_],
-                                              0);
-    }
+    vdev->functions().vkResetDescriptorPool(vdev->device(), transient_pools_[pool_ring_index_], 0);
     pool_ring_submissions_[pool_ring_index_] = GetCurrentSubmission();
+
+    // Ensure viewport, scissor, and external pipeline state are freshly emitted
+    // for native passes and cannot inherit stale values from emulated draws.
+    cp_.InvalidateExternalGraphicsState();
 
     in_render_pass_ = false;
     bound_color_count_ = 0;
@@ -1349,7 +1410,11 @@ struct VulkanNativeRhi::Impl final : public nrhi::Device, public nrhi::Cmd {
   // ---- nrhi::Cmd ----
   void Transition(nrhi::Texture* texture, nrhi::ResourceState before,
                   nrhi::ResourceState after) override {
-    if (!texture || before == after) return;
+    if (!texture) return;
+    if (before == after && before != nrhi::ResourceState::kDepthWrite &&
+        before != nrhi::ResourceState::kRenderTarget) {
+      return;
+    }
     CloseRenderPassIfOpen();
     auto* tex = static_cast<VkTextureImpl*>(texture);
     const bool is_depth = nrhi::IsDepthFormat(tex->tex_format);
@@ -1681,9 +1746,10 @@ nrhi::Device* VulkanNativeRhi::device() {
 }
 
 nrhi::Cmd* VulkanNativeRhi::BeginFrame(VkImage guest_output_image, VkImageView guest_output_view,
-                                       uint32_t width, uint32_t height,
-                                       nrhi::Texture*& guest_output_out) {
-  return impl_->BeginFrame(guest_output_image, guest_output_view, width, height, guest_output_out);
+                                       uint64_t guest_output_version, uint32_t width,
+                                       uint32_t height, nrhi::Texture*& guest_output_out) {
+  return impl_->BeginFrame(guest_output_image, guest_output_view, guest_output_version, width,
+                           height, guest_output_out);
 }
 
 void VulkanNativeRhi::EndFrame() {

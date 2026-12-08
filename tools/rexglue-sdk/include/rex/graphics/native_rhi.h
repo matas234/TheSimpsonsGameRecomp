@@ -415,6 +415,7 @@ class Device {
   virtual void DestroyBuffer(Buffer* buffer) = 0;
   virtual void* Map(Buffer* buffer) = 0;
   virtual void Unmap(Buffer* buffer) = 0;
+  virtual void FlushForWrite(Buffer* /*buffer*/, uint64_t /*offset*/, uint64_t /*size*/) {}
   virtual void InvalidateForRead(Buffer* buffer, uint64_t offset, uint64_t size) = 0;
 
   virtual Texture* CreateTexture(const TextureDesc& desc) = 0;

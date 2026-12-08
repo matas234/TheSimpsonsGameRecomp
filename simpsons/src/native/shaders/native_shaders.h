@@ -26,8 +26,11 @@ cbuffer FrameCB : register(b0) {
 cbuffer DrawCB : register(b1) {
   row_major float4x4 g_world;
   float4 g_base_color;
-  float4 g_object_meta;  // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
-  float4 g_skin_meta;    // x = bone_count (0=static, >0=skinned), yzw = reserved
+  float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
+  float4 g_skin_meta;     // x = bone_count (0=static, >0=skinned), y = detail_has_alpha
+  float4 g_detail_params; // xy = uv_scale, z = strength (>0 = active), w = mode
+  float4 g_detail_tint;   // rgb = tint, w = coord_mode
+  float4 g_detail_bias;   // rgb = neutral/bias, w = reserved
 };
 
 struct BoneMat {
@@ -40,6 +43,7 @@ struct BoneMat {
 Texture2D<float4> g_albedo : register(t0);
 StructuredBuffer<BoneMat> g_bones : register(t1);
 Texture2D<float> g_shadow_map : register(t2);
+Texture2D<float4> g_detail : register(t3);
 SamplerState g_albedo_sampler : register(s0);
 SamplerComparisonState g_shadow_sampler : register(s1);
 
@@ -50,6 +54,7 @@ struct VsInput {
   float4 weights : BLENDWEIGHT;
   uint4 indices : BLENDINDICES;
   float4 color : COLOR0;
+  float2 uv1 : TEXCOORD1;
 };
 
 struct VsOutput {
@@ -59,6 +64,7 @@ struct VsOutput {
   float2 uv : TEXCOORD2;
   float4 vtx_flags : TEXCOORD3;
   float4 shadow_clip : TEXCOORD4;
+  float2 uv1 : TEXCOORD5;
 };
 
 struct PsOutput {
@@ -117,6 +123,7 @@ VsOutput vs_main(VsInput input) {
   float len = length(wn);
   o.world_normal = len > 1e-5f ? (wn / len) : float3(0.0f, 1.0f, 0.0f);
   o.uv = input.uv;
+  o.uv1 = input.uv1;
   o.vtx_flags = input.color;
   // Normal-offset shadow coordinates to eliminate self-shadow acne.
   float4 swp = float4(wp.xyz + o.world_normal * 0.04f, 1.0f);
@@ -165,7 +172,24 @@ PsOutput ps_main(VsOutput input) {
   float rim = pow(saturate(1.0f - abs(dot(N, V))), 3.0f) * saturate(ndotl + 0.35f) *
               g_sky_color.w * (1.0f - eye_suppress) * shadow_vis;
 
-  float3 tex_linear = pow(max(texel.rgb, 0.0001f), 2.2f);
+  float3 base_srgb = texel.rgb;
+  if (g_detail_params.z > 0.001f) {
+    float2 det_uv;
+    if (g_detail_tint.w > 0.5f) {
+      float3 an = abs(N);
+      float2 world_uv = (an.y >= an.x && an.y >= an.z) ? input.world_pos.xz
+                      : (an.x >= an.z)                 ? input.world_pos.zy
+                                                       : input.world_pos.xy;
+      det_uv = world_uv * g_detail_params.xy;
+    } else {
+      det_uv = input.uv * g_detail_params.xy;
+    }
+    float4 det = g_detail.Sample(g_albedo_sampler, det_uv);
+    float strength = saturate(g_detail_params.z);
+    float3 mod_col = saturate(base_srgb * (det.rgb * 2.0f));
+    base_srgb = lerp(base_srgb, mod_col, strength);
+  }
+  float3 tex_linear = pow(max(base_srgb, 0.0001f), 2.2f);
   float3 albedo = tex_linear * g_base_color.rgb;
   float3 lit = albedo * (ambient * 0.28f + lerp(0.46f, 0.96f, cel) * float3(1.02f, 0.99f, 0.94f)) +
                rim * 0.50f * float3(1.0f, 0.97f, 0.88f);
@@ -195,6 +219,9 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_base_color;
   vec4 g_object_meta;
   vec4 g_skin_meta;
+  vec4 g_detail_params;
+  vec4 g_detail_tint;
+  vec4 g_detail_bias;
 };
 
 struct BoneMat {
@@ -214,6 +241,7 @@ layout(location = 2) in vec2 in_uv;
 layout(location = 3) in vec4 in_weights;
 layout(location = 4) in uvec4 in_indices;
 layout(location = 5) in vec4 in_color;
+layout(location = 6) in vec2 in_uv1;
 
 vec3 MulBonePos(BoneMat m, vec3 p) {
   return p.x * m.r0.xyz + p.y * m.r1.xyz + p.z * m.r2.xyz + m.r3.xyz;
@@ -259,6 +287,9 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_base_color;
   vec4 g_object_meta;
   vec4 g_skin_meta;
+  vec4 g_detail_params;
+  vec4 g_detail_tint;
+  vec4 g_detail_bias;
 };
 
 struct BoneMat {
@@ -278,12 +309,14 @@ layout(location = 2) in vec2 in_uv;
 layout(location = 3) in vec4 in_weights;
 layout(location = 4) in uvec4 in_indices;
 layout(location = 5) in vec4 in_color;
+layout(location = 6) in vec2 in_uv1;
 
 layout(location = 0) out vec3 out_world_pos;
 layout(location = 1) out vec3 out_world_normal;
 layout(location = 2) out vec2 out_uv;
 layout(location = 3) out vec4 out_vtx_flags;
 layout(location = 4) out vec4 out_shadow_clip;
+layout(location = 5) out vec2 out_uv1;
 
 vec3 MulBonePos(BoneMat m, vec3 p) {
   return p.x * m.r0.xyz + p.y * m.r1.xyz + p.z * m.r2.xyz + m.r3.xyz;
@@ -323,6 +356,7 @@ void main() {
   float len = length(wn);
   out_world_normal = len > 1e-5 ? (wn / len) : vec3(0.0, 1.0, 0.0);
   out_uv = in_uv;
+  out_uv1 = in_uv1;
   out_vtx_flags = in_color;
   vec4 swp = vec4(wp.xyz + out_world_normal * 0.04, 1.0);
   out_shadow_clip = g_light_view_proj * swp;
@@ -346,10 +380,14 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_base_color;
   vec4 g_object_meta;
   vec4 g_skin_meta;
+  vec4 g_detail_params;
+  vec4 g_detail_tint;
+  vec4 g_detail_bias;
 };
 
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
 layout(set = 0, binding = 18) uniform texture2D g_shadow_map;
+layout(set = 0, binding = 19) uniform texture2D g_detail;
 layout(set = 1, binding = 0) uniform sampler g_albedo_sampler;
 layout(set = 1, binding = 1) uniform samplerShadow g_shadow_sampler;
 
@@ -358,6 +396,7 @@ layout(location = 1) in vec3 in_world_normal;
 layout(location = 2) in vec2 in_uv;
 layout(location = 3) in vec4 in_vtx_flags;
 layout(location = 4) in vec4 in_shadow_clip;
+layout(location = 5) in vec2 in_uv1;
 
 layout(location = 0) out vec4 out_hdr_color;
 layout(location = 1) out vec4 out_edge_data;
@@ -402,7 +441,24 @@ void main() {
   float rim = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 3.0) *
               clamp(ndotl + 0.35, 0.0, 1.0) * g_sky_color.w * (1.0 - eye_suppress) * shadow_vis;
 
-  vec3 tex_linear = pow(max(texel.rgb, vec3(0.0001)), vec3(2.2));
+  vec3 base_srgb = texel.rgb;
+  if (g_detail_params.z > 0.001) {
+    vec2 det_uv;
+    if (g_detail_tint.w > 0.5) {
+      vec3 an = abs(N);
+      vec2 world_uv = (an.y >= an.x && an.y >= an.z) ? in_world_pos.xz
+                    : (an.x >= an.z)                 ? in_world_pos.zy
+                                                     : in_world_pos.xy;
+      det_uv = world_uv * g_detail_params.xy;
+    } else {
+      det_uv = in_uv * g_detail_params.xy;
+    }
+    vec4 det = texture(sampler2D(g_detail, g_albedo_sampler), det_uv);
+    float strength = clamp(g_detail_params.z, 0.0, 1.0);
+    vec3 mod_col = clamp(base_srgb * (det.rgb * 2.0), 0.0, 1.0);
+    base_srgb = mix(base_srgb, mod_col, strength);
+  }
+  vec3 tex_linear = pow(max(base_srgb, vec3(0.0001)), vec3(2.2));
   vec3 albedo = tex_linear * g_base_color.rgb;
   vec3 lit = albedo * (ambient * 0.28 + mix(0.46, 0.96, cel) * vec3(1.02, 0.99, 0.94)) +
              rim * 0.50 * vec3(1.0, 0.97, 0.88);
