@@ -497,6 +497,19 @@ void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
   item.toon_spec[2] = power[0];
 }
 
+// The character pixel shader darkens a rim band from per-draw constants; read
+// them for skinned draws the same way.
+void CaptureCharacterRimConstants(const uint8_t* base, uint32_t device,
+                                  CapturedDrawItem& item) {
+  if (!item.skinned) {
+    return;
+  }
+  item.character_rim = LoadPixelConstant(base, device, 32, item.toon_light) &&
+                       LoadPixelConstant(base, device, 33, item.toon_bands) &&
+                       LoadPixelConstant(base, device, 39, item.toon_params) &&
+                       LoadPixelConstant(base, device, 47, item.toon_spec);
+}
+
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
   if (!mat_ptr || !IsGuestRangeReadable(mat_ptr, 12)) {
     return;
@@ -972,6 +985,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
     CaptureDetailIntensity(base, device_addr, item);
     CaptureBumpToonConstants(base, device_addr, item);
+    CaptureCharacterRimConstants(base, device_addr, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.

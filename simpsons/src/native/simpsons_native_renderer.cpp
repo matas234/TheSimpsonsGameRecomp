@@ -141,7 +141,7 @@ struct alignas(16) DrawConstants {
   float toon_light[4];       // bump toon c44
   float toon_bands[4];       // bump toon c45
   float toon_params[4];      // bump toon c46
-  float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 when bump toon
+  float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -270,6 +270,14 @@ void FillBumpToonConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
   std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
   std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
   dcb.toon_spec[3] = 1.0f;
+}
+
+void FillCharacterRimConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.toon_light, item.toon_light, sizeof(dcb.toon_light));
+  std::memcpy(dcb.toon_bands, item.toon_bands, sizeof(dcb.toon_bands));
+  std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
+  std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
+  dcb.toon_spec[3] = 2.0f;
 }
 
 // Cel lighting as the game's composite applies it: x 0.75 (c27) in cast shadow,
@@ -1273,8 +1281,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         sky_clear[c] = std::clamp(scene.lighting.clear_color[c], 0.0f, 1.0f);
       }
     }
-    BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, has_game_scene ? 48.0f : 6.0f,
-                                 fcb.light_view_proj);
+    // The game's character shadow map looks straight down (world -y), so
+    // characters leave short blobs under their feet rather than sun streaks.
+    const float kStraightDown[3] = {0.0f, 1.0f, 0.0f};
+    BuildDirectionalShadowMatrix(fcb.camera_pos, kStraightDown,
+                                 has_game_scene ? 48.0f : 6.0f, fcb.light_view_proj);
     std::memcpy(cb_ptr + 0, &fcb, sizeof(fcb));
 
     // Pre-upload any newly encountered EA textures and meshes BEFORE opening any
@@ -1332,6 +1343,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
           if (item.bump_toon) FillBumpToonConstants(item, dcb);
         }
+        if (item.character_rim) FillCharacterRimConstants(item, dcb);
         if (apply_skin) ++skinned_draws;
         if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;
 

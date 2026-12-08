@@ -56,7 +56,7 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.843.
+  different camera. Current SSIM native vs emulated: about 0.844.
 - The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
   anything under `tools/rexglue-sdk`, copy
   `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
@@ -125,7 +125,15 @@ Shading pipeline (Land of Chocolate):
   N·L > 0, and only when `c47.z > 0.5`.
 - Light direction: pixel constant `c36`, world space, one value per level
   (`(0.663, 0.643, 0.383)` here). Native reads it from `sub_8245EC68` uploads.
-- Only characters cast shadows. Static world casts none.
+- Only characters cast shadows. Static world casts none. The character shadow
+  map (E170 VS `c26`-`c29`) is an orthographic view straight down world -y, so
+  shadows are blobs under the feet. Native now uses the same direction.
+- Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
+  color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
+  facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
+  (1 + c33.y)` squared is at most `c33.z`; off when `c39.w >= 0.5`, `c47.x <= 0`
+  or vertex red > 0.9. Native ports this (`CharacterRimFactor`); SSIM Bartman
+  Begins 0.77 to 0.85 (unverified whether both shots caught the same moment).
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor
@@ -200,10 +208,6 @@ Differences seen in several levels:
 - Extra ink between terrain pieces and on rugs (Treehugger, Neverquest, Big Super,
   the house): partly fixed by the vertex color flag; grass/path borders in
   Treehugger still get ink.
-- Character shadows: native draws long sun-direction streaks; the game shows short
-  soft blobs under the feet (Medal of Homer, Big Super, the house).
-- Characters look greyed by N·L (Homer's shirt in Bartman Begins and the house);
-  the character shader is not decoded yet.
 - No distance fog or haze in native (Mob Rules, Grand Theft Scratchy, Rhymes).
 - Static world shadows exist in some levels (building shadows on the Mob Rules
   sidewalk), so "only characters cast shadows" holds for Land of Chocolate only.
@@ -230,9 +234,8 @@ Differences seen in several levels:
 
 ## Open work (most useful first)
 
-1. Character shadows and self-shadowing: native's sun-direction streaks are too
-   long; the game shows short blobs. Read the two shadow matrices (E170 VS
-   `c22`-`c29`) and decode the character pixel shader.
+1. Check character shadow size and softness against emulated (the direction
+   now matches; the extent and PCF radius are guesses).
 2. Distance fog (missing in several levels; see the level sweep).
 3. Find which shaders write palette-mode G-buffer values (E170 and the bump toon
    shader write direct color) and port them.

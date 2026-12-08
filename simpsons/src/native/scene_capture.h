@@ -55,6 +55,10 @@ struct CapturedDrawItem {
   // Bump-mapped toon materials (the ground shader): pixel shader c44-c47 and the
   // specular power c50.x. detail_tex holds the normal map for these.
   bool bump_toon = false;
+  // Characters (4BF67242D1BAAD3B) reuse the toon arrays for their rim shading:
+  // toon_light = c32 (key light), toon_bands = c33, toon_params = c39,
+  // toon_spec = c47.
+  bool character_rim = false;
   float toon_light[4] = {};   // c44: xyz light vector, w > 0.5 = use the sun
   float toon_bands[4] = {};   // c45: xyz band thresholds, w = band step
   float toon_params[4] = {};  // c46: y = band scale, z = specular cut, w = spec scale
