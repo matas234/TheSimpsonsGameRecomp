@@ -217,6 +217,14 @@ Shading pipeline (Land of Chocolate):
   removed most of the "haze" difference: far geometry in the game has little or no
   ink. SSIM: Mob Rules 0.79 to 0.84, Neverquest 0.76 to 0.83, Big Super 0.76 to
   0.78, Treehugger 0.86 to 0.87.
+- Blended world shader `D8B18E4920409946` (VS `25B6C3F82DBEC496`, drawn from the
+  transparent scope `sub_82701220`, normal alpha blend): color = texture on `tf0`,
+  alpha = vertex alpha × `c40.w`. Where `|N·V| <= c49.x` it writes a grey rim
+  `saturate(c49.y (1 - |N·V|))` at alpha 1 instead. In Bargain Bin its EA block has
+  `5C56193F = (0, 0.75, 0, 0)` (so the rim never fires) and `8A5F5207 = 1`, and
+  the mesh is a black card with vertex alpha 0 to 191 that darkens the back wall.
+  Native multiplies blended draws' alpha by vertex alpha; before that the card
+  covered the wall in solid black. The rim is not ported.
 - Not fog: `6EE63F07B15045C3` is a full-screen pass that turns depth into
   view distance and outputs `c0.rgb` with alpha `c0.w saturate((z - c1.x) c1.y)`
   (`c0 = (0.6, 1, 0.8, 0.4)`, `c1.x = 50`, `c1.y = 1/110`, `c2` = near/far
@@ -237,7 +245,7 @@ enemy positions and HUD hints alone). CHEATER never showed a
 
 | Level | SSIM | Level | SSIM |
 |---|---|---|---|
-| BARTMAN_BEGINS | 0.79 | BARGAIN_BIN | 0.62 |
+| BARTMAN_BEGINS | 0.79 | BARGAIN_BIN | 0.86** |
 | TREEHUGGER | 0.87 | NEVERQUEST | 0.84 |
 | MOB_RULES | 0.85 | MEDAL_OF_HOMER | 0.62 |
 | SPRINGFIELD_STOOD_STILL | 0.36* | BIG_SUPER | 0.77-0.80 |
@@ -245,6 +253,12 @@ enemy positions and HUD hints alone). CHEATER never showed a
 
 \* A fight moved the camera between runs (0.57 in an earlier sweep); not a
 rendering change.
+
+\*\* After the vertex alpha change (was 0.62 against the same emulated shot).
+Runs of one build vary here too: 0.63 and 0.81 before the change.
+
+Medal of Homer (0.62, not yet investigated): native gives the characters long
+slanted shadows where the game shows small blobs, and Bart's cape is missing.
 
 Differences seen in several levels:
 
@@ -275,7 +289,13 @@ Differences seen in several levels:
   for chosen pixel or vertex shader hashes shows which pass draws a feature.
   Resolved render targets stay on the GPU, so guest memory dumps of shadow
   maps read as zeros.
-- Draw telemetry: `--draw_telemetry=true`.
+- Draw telemetry: `--draw_telemetry=true`. It does not count draws replayed from
+  static command buffers.
+- To find which native draw covers a pixel: a temporary block in the renderer's
+  draw loop that replaces each item's color with a hash of its index (white
+  texture) and writes the item list to a file; match the pixel's color direction
+  against the list (cel shading only scales it). `--native_render_debug_view=1`
+  shows whether geometry is there at all.
 - In bash heredocs on Windows, `"\n"` inside Python replacement strings can turn
   into real newlines in C++ sources; check the result before building.
 

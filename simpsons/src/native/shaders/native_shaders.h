@@ -335,7 +335,9 @@ PsOutput ps_main(VsOutput input) {
 
   PsOutput o;
   float ink_fade = saturate(g_shadow_params.y * depth);
-  o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? alpha : ink_fade);
+  // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
+  float blend_alpha = alpha * input.vtx_flags.a;
+  o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
   o.edge_data = float4(N * 0.5f + 0.5f, EdgeId(input.uv1, input.vtx_flags));
   return o;
 }
@@ -712,7 +714,9 @@ void main() {
   }
 
   float ink_fade = clamp(g_shadow_params.y * depth, 0.0, 1.0);
-  out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? alpha : ink_fade);
+  // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
+  float blend_alpha = alpha * in_vtx_flags.a;
+  out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
   out_edge_data = vec4(N * 0.5 + 0.5, EdgeId(in_uv1, in_vtx_flags));
 }
 )GLSL";
