@@ -100,9 +100,12 @@ std::atomic<uint32_t> g_host_window_height_{0};
 constexpr uint32_t kMaxDrawsPerFrameUpload = 4096;
 constexpr uint32_t kMaxBonesPerFrameUpload = 16384;
 constexpr uint32_t kMaxOverlayBatchesUpload = 512;
+constexpr uint32_t kMaxParticleVerticesUpload = 32768;
 constexpr uint32_t kMaxOverlayVerticesUpload = 32768;
 constexpr uint32_t kUploadRingFrames = 6;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
+// Constant buffer ring slot for the particle projection, after the overlay slots.
+constexpr uint32_t kParticleCbSlot = 2 + kMaxDrawsPerFrameUpload + kMaxOverlayBatchesUpload;
 constexpr uint32_t kShadowMapSize = 1024;  // The game's maps are 1024x1024.
 
 // EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
@@ -978,8 +981,14 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     overlay_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kOverlay2DHlsl,
                               sizeof(shaders::kOverlay2DHlsl) - 1, "ps_overlay2d",
                               shaders::kOverlay2DPsGlsl, sizeof(shaders::kOverlay2DPsGlsl) - 1);
+    particle_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kParticleHlsl,
+                               sizeof(shaders::kParticleHlsl) - 1, "vs_particle",
+                               shaders::kParticleVsGlsl, sizeof(shaders::kParticleVsGlsl) - 1);
+    particle_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kParticleHlsl,
+                               sizeof(shaders::kParticleHlsl) - 1, "ps_particle",
+                               shaders::kParticlePsGlsl, sizeof(shaders::kParticlePsGlsl) - 1);
     if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_ || !overlay_vs_ ||
-        !overlay_ps_) {
+        !overlay_ps_ || !particle_vs_ || !particle_ps_) {
       REXGPU_ERROR("SimpsonsNativeRenderer: shader creation failed");
       Shutdown();
       return false;
@@ -1077,7 +1086,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     // 5. Per-frame upload rings (CBs + GPU Bone Palettes + 2D Overlay Vertices)
     const uint64_t cb_ring_bytes =
-        uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + kMaxOverlayBatchesUpload);
+        uint64_t(kCbStride) * (kParticleCbSlot + 1);
     const uint64_t bone_ring_bytes = uint64_t(kMaxBonesPerFrameUpload) * 64ull;
     const uint64_t overlay_vb_bytes =
         uint64_t(kMaxOverlayVerticesUpload) * sizeof(CapturedOverlay2DVertex);
@@ -1088,13 +1097,17 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           {bone_ring_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kFull});
       overlay_vb_rings_[i] = device_->CreateBuffer(
           {overlay_vb_bytes, nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kVertexIndex});
-      if (!cb_rings_[i] || !bone_rings_[i] || !overlay_vb_rings_[i]) {
+      particle_vb_rings_[i] = device_->CreateBuffer(
+          {uint64_t(kMaxParticleVerticesUpload) * sizeof(CapturedParticleVertex),
+           nrhi::HeapKind::kUpload, nrhi::BufferBindClass::kVertexIndex});
+      if (!cb_rings_[i] || !bone_rings_[i] || !overlay_vb_rings_[i] || !particle_vb_rings_[i]) {
         Shutdown();
         return false;
       }
       cb_mapped_[i] = static_cast<uint8_t*>(device_->Map(cb_rings_[i]));
       bone_mapped_[i] = static_cast<uint8_t*>(device_->Map(bone_rings_[i]));
       overlay_vb_mapped_[i] = static_cast<uint8_t*>(device_->Map(overlay_vb_rings_[i]));
+      particle_vb_mapped_[i] = static_cast<uint8_t*>(device_->Map(particle_vb_rings_[i]));
       // Seed slot 0 with identity bone matrix.
       static constexpr float kIdentity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
       std::memcpy(bone_mapped_[i], kIdentity, sizeof(kIdentity));
@@ -1158,6 +1171,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         overlay_vb_rings_[i] = nullptr;
         overlay_vb_mapped_[i] = nullptr;
       }
+      if (particle_vb_rings_[i]) {
+        device_->Unmap(particle_vb_rings_[i]);
+        device_->DestroyBuffer(particle_vb_rings_[i]);
+        particle_vb_rings_[i] = nullptr;
+        particle_vb_mapped_[i] = nullptr;
+      }
     }
     for (auto& p : scene_pipelines_) {
       if (p) {
@@ -1166,6 +1185,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
     }
     for (auto& p : alpha_pipelines_) {
+      if (p) {
+        device_->DestroyGraphicsPipeline(p);
+        p = nullptr;
+      }
+    }
+    for (auto& p : particle_pipelines_) {
       if (p) {
         device_->DestroyGraphicsPipeline(p);
         p = nullptr;
@@ -1190,6 +1215,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     device_->DestroyShader(comp_ps_);
     device_->DestroyShader(overlay_vs_);
     device_->DestroyShader(overlay_ps_);
+    device_->DestroyShader(particle_vs_);
+    device_->DestroyShader(particle_ps_);
+    particle_vs_ = particle_ps_ = nullptr;
     device_->DestroyBindingLayout(scene_layout_);
     device_->DestroyBindingLayout(composite_layout_);
     device_->DestroyBindingLayout(overlay_layout_);
@@ -1225,8 +1253,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       return false;
     }
     nrhi::Pipeline* active_scene_pipe = GetOrCreateScenePipeline(active_msaa_, false);
-    nrhi::Pipeline* active_alpha_pipe = GetOrCreateScenePipeline(active_msaa_, true);
-    if (!active_scene_pipe || !active_alpha_pipe) {
+    nrhi::Pipeline* alpha_pipes[4] = {};
+    for (uint32_t variant = 0; variant < 4; ++variant) {
+      alpha_pipes[variant] =
+          GetOrCreateScenePipeline(active_msaa_, true, variant & 1u, variant & 2u);
+    }
+    if (!active_scene_pipe || !alpha_pipes[0] || !alpha_pipes[1] || !alpha_pipes[2] ||
+        !alpha_pipes[3]) {
       return false;
     }
 
@@ -1277,6 +1310,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     // Build FrameCB (reversed-Z projection + Springfield lighting).
     FrameConstants fcb{};
+    float particle_proj[4] = {};  // -sx, sy, depth scale, depth bias of the scene projection
     if (has_game_scene) {
       float view[16]{};
       float proj[16]{};
@@ -1290,6 +1324,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                          scene.camera.near_plane, scene.camera.far_plane, frame.aspect_ratio,
                          raster_aspect, proj);
       MulMat4(view, proj, fcb.view_proj);
+      particle_proj[0] = proj[0];
+      particle_proj[1] = proj[5];
+      particle_proj[2] = proj[10];
+      particle_proj[3] = proj[14];
       fcb.camera_pos[0] = cam_pos[0];
       fcb.camera_pos[1] = cam_pos[1];
       fcb.camera_pos[2] = cam_pos[2];
@@ -1350,6 +1388,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       bool transparent = false;
       bool casts_shadow = true;
       bool sun_caster = false;
+      bool cull_back = false;
+      bool depth_write = false;
     };
     std::vector<PreparedDraw> opaque_draws;
     std::vector<PreparedDraw> alpha_draws;
@@ -1379,7 +1419,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         std::memcpy(dcb.base_color, item.base_color, sizeof(dcb.base_color));
         dcb.object_meta[0] = float((item.object_id % 251) + 1) / 255.0f;
         dcb.object_meta[1] = item.alpha_cutout;
-        dcb.object_meta[2] = 0.0f;
+        dcb.object_meta[2] = item.glass ? 1.0f : 0.0f;
         const bool apply_skin =
             item.skinned && item.bone_count > 0 && gpu_mesh->has_skin_attrs &&
             (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
@@ -1417,7 +1457,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                         dx * dx + dy * dy + dz * dz,
                         item.is_transparent,
                         item.casts_shadow,
-                        sun_caster};
+                        sun_caster,
+                        item.cull_back,
+                        item.depth_write};
         if (item.shadow_only) {
           shadow_only_draws.push_back(pd);
         } else if (pd.transparent) {
@@ -1503,6 +1545,35 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         std::memcpy(cb_ptr + cb_off, &ocb, sizeof(ocb));
         prepared_overlays.push_back(
             {cb_slot, tv ? tv : texture_cache_.white_view(), b.first_vertex, b.vertex_count});
+      }
+    }
+
+    // Particles: vertices, textures and projection, uploaded before Pass 0 like overlays.
+    struct PreparedParticleBatch {
+      nrhi::TextureView* tex = nullptr;
+      bool additive = true;
+      bool behind = false;
+      uint32_t first_vertex = 0;
+      uint32_t vertex_count = 0;
+    };
+    std::vector<PreparedParticleBatch> prepared_particles;
+    uint32_t particle_vertex_total = 0;
+    if (has_game_scene && !scene.particle_batches.empty()) {
+      particle_vertex_total = uint32_t(
+          std::min<size_t>(scene.particle_vertices.size(), kMaxParticleVerticesUpload));
+      std::memcpy(particle_vb_mapped_[ring], scene.particle_vertices.data(),
+                  size_t(particle_vertex_total) * sizeof(CapturedParticleVertex));
+      device_->FlushForWrite(particle_vb_rings_[ring], 0,
+                             uint64_t(particle_vertex_total) * sizeof(CapturedParticleVertex));
+      std::memcpy(cb_ptr + uint64_t(kCbStride) * kParticleCbSlot, particle_proj,
+                  sizeof(particle_proj));
+      device_->FlushForWrite(cb_buf, uint64_t(kCbStride) * kParticleCbSlot,
+                             sizeof(particle_proj));
+      for (const auto& b : scene.particle_batches) {
+        if (b.first_vertex + b.vertex_count > particle_vertex_total) continue;
+        nrhi::TextureView* tv = texture_cache_.GetOrUpload(cmd, b.tex);
+        prepared_particles.push_back({tv ? tv : texture_cache_.white_view(), b.additive,
+                                      b.behind_geometry, b.first_vertex, b.vertex_count});
       }
     }
 
@@ -1594,6 +1665,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     auto emit_draws = [&](const std::vector<PreparedDraw>& list) {
       for (const auto& pd : list) {
+        if (pd.transparent) {
+          cmd->SetPipeline(alpha_pipes[(pd.cull_back ? 1 : 0) + (pd.depth_write ? 2 : 0)]);
+        }
         const uint64_t cb_off = uint64_t(kCbStride) * (2 + pd.cb_slot);
         cmd->SetConstantBuffer(1, cb_buf, cb_off, sizeof(DrawConstants));
         nrhi::TextureView* albedo[1] = {pd.tex};
@@ -1613,8 +1687,23 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       emit_draws(opaque_draws);
       // Pass 1B: Back-to-front sorted Alpha-Blended meshes (depth write OFF)
       if (!alpha_draws.empty()) {
-        cmd->SetPipeline(active_alpha_pipe);
         emit_draws(alpha_draws);
+      }
+      // Pass 1C: game particles (depth test, no depth write)
+      if (!prepared_particles.empty()) {
+        cmd->SetBindingLayout(overlay_layout_);
+        cmd->SetConstantBuffer(0, cb_buf, uint64_t(kCbStride) * kParticleCbSlot,
+                               sizeof(particle_proj));
+        cmd->SetVertexBuffer(0, particle_vb_rings_[ring], 0, sizeof(CapturedParticleVertex),
+                             uint64_t(particle_vertex_total) * sizeof(CapturedParticleVertex));
+        for (const auto& pb : prepared_particles) {
+          nrhi::Pipeline* pipe = GetOrCreateParticlePipeline(active_msaa_, pb.additive, pb.behind);
+          if (!pipe) continue;
+          cmd->SetPipeline(pipe);
+          nrhi::TextureView* tex[1] = {pb.tex};
+          cmd->SetTextureTable(1, tex, 1);
+          cmd->Draw(pb.vertex_count, pb.first_vertex);
+        }
       }
       if (!logged_first_game_frame_ && native_frames_rendered_ >= 5) {
         logged_first_game_frame_ = true;
@@ -1779,8 +1868,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     readback_in_flight_ = false;
   }
 
-  nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples, bool alpha_blend) {
-    const uint32_t slot = MsaaSlot(samples);
+  nrhi::Pipeline* GetOrCreateScenePipeline(uint32_t samples, bool alpha_blend,
+                                           bool cull_back = false,
+                                           bool blended_depth_write = false) {
+    const uint32_t slot =
+        MsaaSlot(samples) + (cull_back ? 4 : 0) + (blended_depth_write ? 8 : 0);
     nrhi::Pipeline*& slot_ref = alpha_blend ? alpha_pipelines_[slot] : scene_pipelines_[slot];
     if (slot_ref) return slot_ref;
 
@@ -1801,9 +1893,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     pd.vertex_attr_count = 7;
     pd.vertex_strides[0] = sizeof(NativeVertex);
     pd.vertex_stride_count = 1;
-    pd.cull_mode = nrhi::CullMode::kNone;
+    // The game's front faces are counter-clockwise on screen.
+    pd.cull_mode = cull_back ? nrhi::CullMode::kBack : nrhi::CullMode::kNone;
+    pd.front_ccw = true;
     pd.depth_stencil.depth_test = true;
-    pd.depth_stencil.depth_write = !alpha_blend;
+    pd.depth_stencil.depth_write = !alpha_blend || blended_depth_write;
     pd.depth_stencil.depth_func = nrhi::CompareFunc::kGreaterEqual;  // Reversed-Z!
     pd.color_formats[0] = nrhi::Format::kR16G16B16A16_FLOAT;
     pd.color_formats[1] = nrhi::Format::kR8G8B8A8_UNORM;
@@ -1822,6 +1916,50 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       pd.blend[1].enabled = false;
       pd.blend[1].write_mask = 0x0;
     }
+    pd.depth_format = nrhi::Format::kD32_FLOAT;
+    pd.sample_count = samples;
+    slot_ref = device_->CreateGraphicsPipeline(pd);
+    return slot_ref;
+  }
+
+  nrhi::Pipeline* GetOrCreateParticlePipeline(uint32_t samples, bool additive, bool behind) {
+    nrhi::Pipeline*& slot_ref =
+        particle_pipelines_[(behind ? 8 : 0) + (additive ? 4 : 0) + MsaaSlot(samples)];
+    if (slot_ref) return slot_ref;
+    const nrhi::VertexAttr attrs[3] = {
+        {"POSITION", 0, 0, nrhi::Format::kR32G32B32_FLOAT, 0, 0},
+        {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 0, 12},
+        {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 20},
+    };
+    nrhi::GraphicsPipelineDesc pd{};
+    pd.layout = overlay_layout_;
+    pd.vertex_shader = particle_vs_;
+    pd.pixel_shader = particle_ps_;
+    pd.vertex_attrs = attrs;
+    pd.vertex_attr_count = 3;
+    pd.vertex_strides[0] = sizeof(CapturedParticleVertex);
+    pd.vertex_stride_count = 1;
+    pd.cull_mode = nrhi::CullMode::kNone;
+    pd.depth_stencil.depth_test = true;
+    pd.depth_stencil.depth_write = false;
+    // Reversed-Z: greater is nearer, so "less" keeps only the hidden part.
+    pd.depth_stencil.depth_func =
+        behind ? nrhi::CompareFunc::kLess : nrhi::CompareFunc::kGreaterEqual;
+    pd.color_formats[0] = nrhi::Format::kR16G16B16A16_FLOAT;
+    pd.color_formats[1] = nrhi::Format::kR8G8B8A8_UNORM;
+    pd.color_format_count = 2;
+    pd.blend[0].enabled = true;
+    pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
+    pd.blend[0].dst_color = additive ? nrhi::BlendFactor::kOne : nrhi::BlendFactor::kInvSrcAlpha;
+    pd.blend[0].color_op = nrhi::BlendOp::kAdd;
+    // HDR alpha is the composite's ink fade. The game draws ink before particles,
+    // so alpha-blended particles cover it; additive glow leaves it.
+    pd.blend[0].src_alpha = nrhi::BlendFactor::kZero;
+    pd.blend[0].dst_alpha = additive ? nrhi::BlendFactor::kOne : nrhi::BlendFactor::kInvSrcAlpha;
+    pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
+    pd.blend[0].write_mask = 0xF;
+    pd.blend[1].enabled = false;
+    pd.blend[1].write_mask = 0x0;
     pd.depth_format = nrhi::Format::kD32_FLOAT;
     pd.sample_count = samples;
     slot_ref = device_->CreateGraphicsPipeline(pd);
@@ -2074,8 +2212,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Shader* overlay_vs_ = nullptr;
   nrhi::Shader* overlay_ps_ = nullptr;
   nrhi::Pipeline* shadow_pipeline_ = nullptr;
-  nrhi::Pipeline* scene_pipelines_[4]{};  // Opaque: 1x, 2x, 4x, 8x
-  nrhi::Pipeline* alpha_pipelines_[4]{};  // Alpha-blended: 1x, 2x, 4x, 8x
+  // Indexed by MSAA slot (1x, 2x, 4x, 8x), +4 culled, +8 blended with depth write.
+  nrhi::Pipeline* scene_pipelines_[16]{};
+  nrhi::Pipeline* alpha_pipelines_[16]{};
+  nrhi::Shader* particle_vs_ = nullptr;
+  nrhi::Shader* particle_ps_ = nullptr;
+  nrhi::Pipeline* particle_pipelines_[16]{};  // [behind * 8 + additive * 4 + MSAA slot]
   nrhi::Pipeline* composite_pipeline_ = nullptr;
   nrhi::Pipeline* overlay_pipeline_ = nullptr;
 
@@ -2102,6 +2244,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   uint8_t* bone_mapped_[kUploadRingFrames]{};
   nrhi::Buffer* overlay_vb_rings_[kUploadRingFrames]{};
   uint8_t* overlay_vb_mapped_[kUploadRingFrames]{};
+  nrhi::Buffer* particle_vb_rings_[kUploadRingFrames]{};
+  uint8_t* particle_vb_mapped_[kUploadRingFrames]{};
   std::vector<nrhi::Buffer*> transient_uploads_;
   std::unordered_map<MeshKey, CachedGpuMesh, MeshKeyHash> mesh_cache_;
 

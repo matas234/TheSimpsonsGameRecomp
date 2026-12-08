@@ -25,6 +25,7 @@
 
 #include "../console_mode.h"
 #include "../guest_memory.h"
+#include "particle_shader.h"
 
 // RenderWare 4.5 Xbox 360 mesh draw & skinning palette entry points:
 //  - sub_82701220: primary static/material/alpha mesh draw
@@ -94,6 +95,10 @@ constexpr size_t kMaxCapturedBonesPerFrame = 16384;
 constexpr size_t kMaxOverlayVerticesPerFrame = 32768;
 constexpr size_t kMaxOverlayBatchesPerFrame = 512;
 constexpr uint32_t kMaxSamplers = 16;
+// sub_82772CA8 draws particles from here, before it fills their records.
+constexpr uint32_t kParticleDrawCaller = 0x82773394;
+constexpr size_t kMaxParticleVerticesPerFrame = 32768;
+constexpr uint32_t kParticleRecordBytes = 64;
 
 struct LastSkinPalette {
   uint32_t atomic = 0;
@@ -137,6 +142,16 @@ uint32_t g_empty_publish_streak = 0;
 // Last valid light direction. The game uploads it only when it changes.
 bool g_has_light_dir = false;
 std::array<float, 3> g_light_dir{};
+
+struct PendingParticleDraw {
+  uint32_t records_phys = 0;
+  uint32_t particle_count = 0;
+  ParticleShaderConstants constants;
+  CapturedTextureInfo tex;
+  bool additive = true;
+};
+// Particle draws of the frame being built; their records are read at publish.
+std::vector<PendingParticleDraw> g_pending_particles;
 // Draws recorded into static command buffers at load time, keyed by buffer handle.
 // The game replays these every frame (sky, distant scenery) without re-drawing.
 std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
@@ -356,7 +371,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
 
   // EA RW4.5 shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
   // (applied in sub_82700B40). Transparent-pass glass shaders (e.g. Ye Olde Chocolate Shoppe)
-  // carry rs[6]==0, rs[9]==1, rs[10]==0 with a solid/XRGB glass reflection texture.
+  // carry rs[6]==0, rs[9]==1, rs[10]==0.
   const uint32_t total_entries = LoadGuestU32(base, shader_blk + 4);
   if (t_active_scope.force_transparent && total_entries > param_count && total_entries <= 32u) {
     uint32_t rs6 = 0xFFFFFFFFu, rs9 = 0xFFFFFFFFu, rs10 = 0xFFFFFFFFu;
@@ -371,9 +386,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       if (rs_id == 9u) rs9 = rs_val;
       if (rs_id == 10u) rs10 = rs_val;
     }
-    if (rs6 == 0u && rs9 == 1u && rs10 == 0u) {
-      item.base_color[3] = 0.16f;
-    }
+    item.glass = rs6 == 0u && rs9 == 1u && rs10 == 0u;
   }
 
   // EA RW4.5 detail layer parameters, verified against the GPU constants of the
@@ -479,6 +492,30 @@ bool LoadPixelConstant(const uint8_t* base, uint32_t device, uint32_t reg,
     if (!IsFinite(out[c])) return false;
   }
   return true;
+}
+
+// The glass pixel shader's opacity is c40.w * texture alpha * vertex alpha.
+void CaptureGlassOpacity(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  constexpr uint32_t kGlassOpacityConstant = 40;
+  float opacity[4] = {};
+  if (!item.glass || !LoadPixelConstant(base, device, kGlassOpacityConstant, opacity)) {
+    return;
+  }
+  if (IsFinite(opacity[3]) && opacity[3] > 0.0f) {
+    item.base_color[3] = std::min(opacity[3], 1.0f);
+  }
+}
+
+// Raster state from the device's register shadow: PA_SU_SC_MODE_CNTL (0x2205)
+// bit 1 culls back faces (CCW is front); RB_DEPTHCONTROL (0x2200) bit 2 writes z.
+void CaptureRasterState(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  constexpr uint32_t kDepthControlOffset = 10548;
+  constexpr uint32_t kSuScModeControlOffset = 10568;
+  if (!IsGuestRangeReadable(device + kDepthControlOffset, 24)) {
+    return;
+  }
+  item.cull_back = (LoadGuestU32(base, device + kSuScModeControlOffset) & 2u) != 0;
+  item.depth_write = (LoadGuestU32(base, device + kDepthControlOffset) & 4u) != 0;
 }
 
 // The bump toon shader's constants are uploaded per draw, so read them from the
@@ -811,10 +848,156 @@ void RecordBeginVertices(const uint8_t* base, uint32_t device_addr, uint32_t cal
   (void)stride;
 }
 
+namespace {
+
+bool LoadParticleConstants(const uint8_t* base, uint32_t device,
+                           ParticleShaderConstants& out) {
+  constexpr uint32_t kVertexConstantShadowOffset = 0x780;
+  const uint32_t addr = device + kVertexConstantShadowOffset;
+  if (!IsGuestRangeReadable(addr, uint32_t(out.c.size()) * 16u)) {
+    return false;
+  }
+  for (uint32_t reg = 0; reg < out.c.size(); ++reg) {
+    for (uint32_t i = 0; i < 4; ++i) {
+      out.c[reg][i] = LoadGuestFloat(base, addr + reg * 16u + i * 4u);
+      if (!IsFinite(out.c[reg][i])) return false;
+    }
+  }
+  return ParticleConstantsSupported(out);
+}
+
+// RB_BLENDCONTROL0 colour factors: source alpha onto either one (additive
+// glow) or inverse source alpha. Other modes are not drawn.
+bool ReadParticleBlend(const uint8_t* base, uint32_t device, bool& additive) {
+  constexpr uint32_t kBlendControlOffset = 10552;
+  constexpr uint32_t kSrcAlpha = 6, kOne = 1, kInvSrcAlpha = 7;
+  const uint32_t blend = LoadGuestU32(base, device + kBlendControlOffset);
+  const uint32_t src = blend & 0x1Fu;
+  const uint32_t dst = (blend >> 8) & 0x1Fu;
+  additive = dst == kOne;
+  return src == kSrcAlpha && (dst == kOne || dst == kInvSrcAlpha);
+}
+
+void RecordParticleDraw(const uint8_t* base, uint32_t device, uint32_t prim_type,
+                        uint32_t start_vertex, uint32_t vertex_count) {
+  constexpr uint32_t kQuadList = 13;
+  if (prim_type != kQuadList || vertex_count < 4u || t_recording_cmdbuf ||
+      !IsGuestRangeReadable(device + 1912u, 8) ||
+      uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kParticleRecordBytes) {
+    return;
+  }
+  PendingParticleDraw draw;
+  if (!LoadParticleConstants(base, device, draw.constants) ||
+      !ReadParticleBlend(base, device, draw.additive)) {
+    return;
+  }
+  const uint32_t fetch = LoadGuestU32(base, device + 1912u);
+  draw.records_phys = (fetch & 0x1FFFFFFCu) + (start_vertex / 4u) * kParticleRecordBytes;
+  draw.particle_count = vertex_count / 4u;
+  CaptureTextureFromDeviceSlot(base, device, 0, draw.tex);
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_pending_particles.push_back(draw);
+}
+
+std::array<uint32_t, 16> LoadParticleRecord(const uint8_t* record) {
+  std::array<uint32_t, 16> words{};
+  for (uint32_t i = 0; i < words.size(); ++i) {
+    const uint8_t* q = record + i * 4u;
+    words[i] = (uint32_t(q[0]) << 24) | (uint32_t(q[1]) << 16) | (uint32_t(q[2]) << 8) | q[3];
+  }
+  return words;
+}
+
+CapturedParticleVertex ToParticleVertex(const ParticleCorner& corner, float u_shift,
+                                        float v_shift) {
+  CapturedParticleVertex out;
+  std::copy(corner.view, corner.view + 3, out.view);
+  out.u = corner.uv[0] + u_shift;
+  out.v = corner.uv[1] + v_shift;
+  out.r = corner.color[0];
+  out.g = corner.color[1];
+  out.b = corner.color[2];
+  out.a = corner.color[3];
+  return out;
+}
+
+// Appends one particle as two triangles. The game samples with wrap, and
+// mirrored quads run u or v from -1 to 0; shifting by one keeps them in 0..1.
+void AppendParticleQuad(const PendingParticleDraw& draw, const std::array<uint32_t, 16>& record,
+                        std::vector<CapturedParticleVertex>& out) {
+  std::array<ParticleCorner, 4> corners;
+  float min_u = 0.0f, min_v = 0.0f, max_a = 0.0f;
+  for (uint32_t i = 0; i < 4; ++i) {
+    corners[i] = EvaluateParticleCorner(draw.constants, record, i);
+    min_u = std::min(min_u, corners[i].uv[0]);
+    min_v = std::min(min_v, corners[i].uv[1]);
+    max_a = std::max(max_a, corners[i].color[3]);
+  }
+  if (max_a <= 0.0f) {
+    return;
+  }
+  const float u_shift = min_u < -0.5f ? 1.0f : 0.0f;
+  const float v_shift = min_v < -0.5f ? 1.0f : 0.0f;
+  for (uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u}) {
+    out.push_back(ToParticleVertex(corners[i], u_shift, v_shift));
+  }
+}
+
+// Soft-occlusion emitters stay visible behind geometry with dimmed colour (alpha
+// unchanged), so they get a second batch drawn only where they are hidden.
+void AppendOccludedParticleBatch(const PendingParticleDraw& draw,
+                                 const CapturedParticleBatch& visible, NativeFrameScene& scene) {
+  const float scale = ParticleOccludedColorScale(draw.constants);
+  if (scale < 0.0f || visible.vertex_count == 0 ||
+      scene.particle_vertices.size() + visible.vertex_count > kMaxParticleVerticesPerFrame) {
+    return;
+  }
+  CapturedParticleBatch hidden = visible;
+  hidden.behind_geometry = true;
+  hidden.first_vertex = uint32_t(scene.particle_vertices.size());
+  for (uint32_t i = 0; i < visible.vertex_count; ++i) {
+    CapturedParticleVertex v = scene.particle_vertices[visible.first_vertex + i];
+    v.r *= scale;
+    v.g *= scale;
+    v.b *= scale;
+    scene.particle_vertices.push_back(v);
+  }
+  scene.particle_batches.push_back(hidden);
+}
+
+// Called under g_scene_mutex at publish, after the game has filled the records.
+void BuildParticleBatches(NativeFrameScene& scene) {
+  const uint8_t* phys = GetPhysicalMemBase();
+  for (const PendingParticleDraw& draw : g_pending_particles) {
+    const uint64_t end = uint64_t(draw.records_phys) +
+                         uint64_t(draw.particle_count) * kParticleRecordBytes;
+    if (!phys || draw.records_phys == 0 || end > 0x20000000ull) continue;
+    CapturedParticleBatch batch;
+    batch.tex = draw.tex;
+    batch.additive = draw.additive;
+    batch.first_vertex = uint32_t(scene.particle_vertices.size());
+    for (uint32_t p = 0; p < draw.particle_count; ++p) {
+      if (scene.particle_vertices.size() + 6u > kMaxParticleVerticesPerFrame) break;
+      const uint8_t* record = phys + draw.records_phys + p * kParticleRecordBytes;
+      AppendParticleQuad(draw, LoadParticleRecord(record), scene.particle_vertices);
+    }
+    batch.vertex_count = uint32_t(scene.particle_vertices.size()) - batch.first_vertex;
+    AppendOccludedParticleBatch(draw, batch, scene);
+    if (batch.vertex_count > 0) scene.particle_batches.push_back(batch);
+  }
+  g_pending_particles.clear();
+}
+
+}  // namespace
+
 void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                           uint32_t prim_type, uint32_t start_vertex, uint32_t vertex_count) {
   if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
       !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (caller_lr == kParticleDrawCaller) {
+    RecordParticleDraw(base, device_addr, prim_type, start_vertex, vertex_count);
     return;
   }
   // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts all submit 28-byte RwIm2DVertex
@@ -1059,6 +1242,8 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   if (matched_sub_addr) {
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
     CaptureDetailIntensity(base, device_addr, item);
+    CaptureGlassOpacity(base, device_addr, item);
+    CaptureRasterState(base, device_addr, item);
     CaptureBumpToonConstants(base, device_addr, item);
     CaptureCharacterRimConstants(base, device_addr, item);
   }
@@ -1085,7 +1270,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
     // If a submesh is submitted in the transparent pass (sub_82701220) with a texture format
     // that carries no smooth alpha channel (e.g. DXT1/B5G6R5 or XRGB8 swizzle=kOne shop glass)
     // and RpMaterial alpha is 255, apply a subtle glass translucency so interiors remain visible.
-    if (item.base_color[3] <= 0.0f || item.base_color[3] >= 0.99f) {
+    if (!item.glass && (item.base_color[3] <= 0.0f || item.base_color[3] >= 0.99f)) {
       const uint32_t xfmt = item.albedo_tex.valid ? (item.albedo_tex.fetch[1] & 63u) : 0u;
       const uint32_t alpha_swiz =
           item.albedo_tex.valid ? ((item.albedo_tex.fetch[3] >> 10) & 7u) : 5u;
@@ -1248,6 +1433,7 @@ void PublishCapturedScene() {
   const bool paused_menu = base && IsGuestRangeReadable(kClockPausedAddr, 4) &&
                            LoadGuestU32(base, kClockPausedAddr) == 1u;
   std::lock_guard<std::mutex> lock(g_scene_mutex);
+  BuildParticleBatches(g_accumulating);
   if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
     g_empty_publish_streak = 0;
     g_published.sequence = ++g_sequence;
@@ -1259,6 +1445,8 @@ void PublishCapturedScene() {
     g_published.bones.swap(g_accumulating.bones);
     g_published.overlay_batches.swap(g_accumulating.overlay_batches);
     g_published.overlay_vertices.swap(g_accumulating.overlay_vertices);
+    g_published.particle_batches.swap(g_accumulating.particle_batches);
+    g_published.particle_vertices.swap(g_accumulating.particle_vertices);
   } else if (paused_menu || ++g_empty_publish_streak >= 3) {
     // Pause menu is open or 3+ consecutive frames had no 3D gameplay meshes (FMV/2D menu):
     // clear published scene so the native renderer yields cleanly to emulated UI without
@@ -1269,11 +1457,15 @@ void PublishCapturedScene() {
     g_published.bones.clear();
     g_published.overlay_batches.clear();
     g_published.overlay_vertices.clear();
+    g_published.particle_batches.clear();
+    g_published.particle_vertices.clear();
   }
   g_accumulating.draws.clear();
   g_accumulating.bones.clear();
   g_accumulating.overlay_batches.clear();
   g_accumulating.overlay_vertices.clear();
+  g_accumulating.particle_batches.clear();
+  g_accumulating.particle_vertices.clear();
   g_accumulating.camera = {};
   g_accumulating.lighting = {};
   g_cmdbufs_replayed_this_frame.clear();

@@ -70,6 +70,7 @@ set(SIMPSONS_SOURCES
     src/host_memory.cpp
     src/ink_outlines.cpp
     src/iso_installer.cpp
+    src/native/particle_shader.cpp
     src/native/scene_capture.cpp
     src/native/simpsons_native_renderer.cpp
     src/native/texture_cache.cpp

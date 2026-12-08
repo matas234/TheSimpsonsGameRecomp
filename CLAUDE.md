@@ -225,6 +225,19 @@ Shading pipeline (Land of Chocolate):
   the mesh is a black card with vertex alpha 0 to 191 that darkens the back wall.
   Native multiplies blended draws' alpha by vertex alpha; before that the card
   covered the wall in solid black. The rim is not ported.
+- Shop glass `1A994434D48A5E92` (VS `93C5368C1250A317`, transparent scope) does
+  the same with texture alpha: color = `tf0`, alpha = `c40.w` × texture alpha ×
+  vertex alpha, no lighting. Native finds it by the EA block's render states
+  (`rs6 = 0`, `rs9 = 1`, `rs10 = 0`), reads `c40.w` from the pixel constant
+  shadow and draws it unlit (`CapturedDrawItem::glass`). It used a fixed 0.16
+  opacity before, which hid the glass. The game culls the glass's back faces
+  (`PA_SU_SC_MODE_CNTL` bit 1, front = CCW); native reads that register from the
+  device shadow at `device+10568` (depth control at `+10548`, blend at `+10552`)
+  and culls blended draws the same way. The glass also writes depth
+  (`RB_DEPTHCONTROL` bit 2), so a pane behind an earlier one fails the depth
+  test; native honours that bit for blended draws (`CapturedDrawItem::depth_write`).
+  Without it, two panes stacked their tint where you look through the front
+  window at the shop's side.
 - Not fog: `6EE63F07B15045C3` is a full-screen pass that turns depth into
   view distance and outputs `c0.rgb` with alpha `c0.w saturate((z - c1.x) c1.y)`
   (`c0 = (0.6, 1, 0.8, 0.4)`, `c1.x = 50`, `c1.y = 1/110`, `c2` = near/far
@@ -304,15 +317,14 @@ Differences seen in several levels:
 1. Remaining paleness of far geometry (see "Not fog" above).
 2. Check the other palette-mode writers (`A0A8…`, `E902…`, `D477…`, `FB2D…`,
    `6EB5…`) against native's material textures.
-3. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
-4. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
+3. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-5. 3D particles, billboards, water, far backdrops. Leads (not ported):
-   `sub_82772CA8` draws quad lists with 64-byte vertices (call site `82773394`;
-   skipping it removes the glow behind the checklist icon). `sub_82751E38` is
+4. 3D particles, billboards, water, far backdrops. Particles from
+   `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
+   `docs/native-particles.md`. `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-6. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
+5. Depth-prepass draws reach the world scope (`cmask=0`), so native draws those
    meshes twice; harmless today but wasteful.
