@@ -56,7 +56,14 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.83.
+  different camera. Current SSIM native vs emulated: about 0.834.
+- The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
+  anything under `tools/rexglue-sdk`, copy
+  `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
+  game runs the old runtime.
+- `run_emulated_xenos_3d_case` stops as soon as its `*_shot_0.ppm` exists; delete
+  old shots before rerunning into the same folder. Its log paths are relative to
+  the repo root (the game's working directory), so pass absolute paths.
 - Harness runs are unfocused. Focus-dependent bugs need the game window forced to
   the foreground (`SetForegroundWindow` after an Alt key press).
 - Vulkan sync validation: Vulkan SDK at `C:\VulkanSDK\1.4.363.0`; set
@@ -118,11 +125,31 @@ Shading pipeline (Land of Chocolate):
   when VS `c46.w > 0.5`. The EA block parameters `0xC0852CFE`, `0x72EAB412`,
   `0x73EAB412` equal `c47`, `c46`, `c45`; `c49.w` comes from the pixel constant
   shadow at draw time.
-- Ground (`E1C255A88844EA9B`): tangent-space normal map on `tf3`, its own light
-  vector `c44` (`(5, -300, -250)` for the plaza), banded N·L
-  (`c46.y * (c45.w + c45.w * facing)`), toon specular `pow(R·V, c50.x)` masked by
-  base alpha × `c47.x`, cut below `c46.z`, scaled by `c46.w`. Its output goes
-  through the composite's lookup texture, so a direct port does not match yet.
+- Bump toon (`E1C255A88844EA9B`, the cobbles): tangent-space normal map on `tf3`
+  (`n = normalize(n.x T + n.y cross(N, T) + c46.x n.z N)`, vertex tangent T), its
+  own light vector `c44` (`(5, -300, -250)` for the plaza; the sun `c36` when
+  `c44.w > 0.5` and `c44` is zero). With `d = saturate(n · c44)` unnormalized,
+  `band = c45.w * (1 + [d > c45.x] + [d > c45.y] + [d > c45.z]) * c46.y`. Specular
+  `|R·V|^c50.x * base.a * c47.x`, zeroed below `c46.z`, times `c46.w`, with
+  `R = 2|n·L| n - L`. Color `saturate(band * base + spec)`, written directly (not
+  through the palette): R and G packed as 5-bit fields, see the composite notes.
+  It samples the shadow map only when `c47.y > 0.5`. Native ports this
+  (`ShadeBumpToon`), finds it by the EA parameter `0xF98BC5D7` (`c44`) on a
+  static mesh with a slot-23 texture, reads `c44`-`c47` and `c50` from the pixel
+  constant shadow, and rebuilds T from screen-space derivatives.
+- Composite `346B23B40037EB24` inputs: `tf3` G-buffer (2_10_10_10), `tf1` depth
+  (24_8 float), `tf2` a 64×64 RGBA8 palette (lookups use texels 0-31
+  in x and y), `tf0`/`tf4` ink buffers.
+  Constants: `c25 = 0.55`, `c26 = 0.1`, `c27 = 0.75`, `c20 = 140`, `c21 = 160`,
+  `c22 = 0.1`, `c251 = (0.0225, 0.21, 1/64, 0)`, `c252 = (0, 0.95, 1/16, 0.5)`,
+  `c253 = (-0.5, 0.25, 0.085, 0.05)`, `c254 = (32, 5, 1/32, 1)`,
+  `c255 = (0.46, 0.9, 0.6, 0.125)`. G-buffer `.w` picks the mode:
+  - `w >= 0.6`: direct color. `.y = (32 g5 + r5) / 1023`, read back as
+    `G = g5/32 + 1/64`, `R = frac(32 y)` (1 when >= 0.95); `B = 5 * z'`, where `z'`
+    is `.z` minus the 0.5 flag. `w >= 0.9` means shadowed (× 0.75).
+  - `w < 0.6`: palette. Row `floor(32 y)`, column `floor(32 frac(32 y))`.
+    `.z` holds flags weighted 0.5, 0.25, 0.125 (× 0.55) and 0.0625 (+0.1 added).
+    Which world shaders use this mode is not decoded yet (E170 is not).
 - Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`; `.z` and
   `.w` hold flags at 0.46 and 0.6, `.x` an id, `.y` a depth-like value) at eight
   ±0.5 px offsets (`c20`-`c27` × `c50.x`). With point sampling the −0.5 offsets
@@ -149,8 +176,8 @@ Shading pipeline (Land of Chocolate):
 
 ## Open work (most useful first)
 
-1. Decode composite `346B23B40037EB24` and its `tf2` lookup texture; needed for the
-   bump-mapped ground and probably other materials.
+1. Decode which materials write palette-mode G-buffer values (E170's output
+   encoding) and check native's cel approximation against the composite notes.
 2. Ink at material boundaries inside a mesh (see the ink notes above).
 3. Character self-shadowing and ground blob shadow.
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).

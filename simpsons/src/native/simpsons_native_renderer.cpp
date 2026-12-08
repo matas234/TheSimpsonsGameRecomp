@@ -138,6 +138,10 @@ struct alignas(16) DrawConstants {
   float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
   float detail_contrast[4];  // rgb=contrast, w=world projection flag
   float detail_bias[4];      // rgb=bias
+  float toon_light[4];       // bump toon c44
+  float toon_bands[4];       // bump toon c45
+  float toon_params[4];      // bump toon c46
+  float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 when bump toon
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -258,6 +262,14 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   proj_out[10] = a;
   proj_out[11] = 1.0f;
   proj_out[14] = b;
+}
+
+void FillBumpToonConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.toon_light, item.toon_light, sizeof(dcb.toon_light));
+  std::memcpy(dcb.toon_bands, item.toon_bands, sizeof(dcb.toon_bands));
+  std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
+  std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
+  dcb.toon_spec[3] = 1.0f;
 }
 
 // Cel lighting as the game's world pixel shaders do it: lit when N.L passes
@@ -1289,7 +1301,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         const auto& item = scene.draws[i];
         CachedGpuMesh* gpu_mesh = GetOrUploadMesh(cmd, item);
         nrhi::TextureView* tex_view = texture_cache_.GetOrUpload(cmd, item.albedo_tex);
-        const bool has_detail = item.detail_tex.valid && item.detail_params[2] > 0.001f;
+        const bool has_detail =
+            item.detail_tex.valid && (item.detail_params[2] > 0.001f || item.bump_toon);
         nrhi::TextureView* detail_view =
             has_detail ? texture_cache_.GetOrUpload(cmd, item.detail_tex)
                        : texture_cache_.white_view();
@@ -1316,6 +1329,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           std::memcpy(dcb.detail_contrast, item.detail_contrast,
                       sizeof(dcb.detail_contrast));
           std::memcpy(dcb.detail_bias, item.detail_bias, sizeof(dcb.detail_bias));
+          if (item.bump_toon) FillBumpToonConstants(item, dcb);
         }
         if (apply_skin) ++skinned_draws;
         if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;

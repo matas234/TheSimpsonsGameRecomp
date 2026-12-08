@@ -52,6 +52,13 @@ struct CapturedDrawItem {
   float detail_params[4] = {0.0f, 0.0f, 0.0f, 0.0f};    // xy=uv scale, z=intensity
   float detail_contrast[4] = {2.0f, 2.0f, 2.0f, 0.0f};  // rgb=contrast, w=projection
   float detail_bias[4] = {0.5f, 0.5f, 0.5f, 0.0f};      // rgb=bias
+  // Bump-mapped toon materials (the ground shader): pixel shader c44-c47 and the
+  // specular power c50.x. detail_tex holds the normal map for these.
+  bool bump_toon = false;
+  float toon_light[4] = {};   // c44: xyz light vector, w > 0.5 = use the sun
+  float toon_bands[4] = {};   // c45: xyz band thresholds, w = band step
+  float toon_params[4] = {};  // c46: y = band scale, z = specular cut, w = spec scale
+  float toon_spec[4] = {};    // c47.x = specular mask, c47.y = shadowed, z = c50.x
   std::array<float, 16> world{};  // Row-major 4x4 affine world matrix
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float alpha_cutout = 0.0f;

@@ -84,6 +84,8 @@ constexpr uint32_t kMaterialTextureOffset = 0;
 constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
 // Clock/pause menu active flag (1 while pause/frontend menu is open over gameplay).
 constexpr uint32_t kClockPausedAddr = 0x82D572DC;
+// EA shader parameter holding the bump toon light vector (pixel shader c44).
+constexpr uint32_t kToonLightParam = 0xF98BC5D7;
 
 constexpr size_t kMaxCapturedDrawsPerFrame = 4096;
 constexpr size_t kMaxCapturedBonesPerFrame = 16384;
@@ -378,6 +380,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
   //   0x73EAB412 = c45: [bias_r, bias_g, bias_b, 0]
   //   Texture at slot 23 (paired with toon ramp LUT at slot 22 and base albedo at slot 21).
   bool has_detail_params = false;
+  bool has_toon_light = false;
   CapturedTextureInfo detail_slot23{};
   CapturedTextureInfo detail_fallback{};
   for (uint32_t i = 0; i < param_count && i < 24u; ++i) {
@@ -397,6 +400,8 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
           detail_fallback = cand;
         }
       }
+    } else if (ptype == 5u && w1 == kToonLightParam) {
+      has_toon_light = true;
     } else if (ptype == 5u && w2 && IsGuestRangeReadable(w2, 16)) {
       if (w1 == 0xC0852CFEu) {
         const float f0 = LoadGuestFloat(base, w2 + 0);
@@ -432,6 +437,9 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     } else {
       item.detail_params[2] = 0.0f;
     }
+  } else if (has_toon_light && detail_slot23.valid && !item.skinned) {
+    item.bump_toon = true;
+    item.detail_tex = detail_slot23;
   }
 
   return found_albedo;
@@ -454,6 +462,39 @@ void CaptureDetailIntensity(const uint8_t* base, uint32_t device,
   }
   const float intensity = LoadGuestFloat(base, addr + 12);
   item.detail_params[2] = IsFinite(intensity) && intensity > 0.0f ? intensity : 0.0f;
+}
+
+bool LoadPixelConstant(const uint8_t* base, uint32_t device, uint32_t reg,
+                       float out[4]) {
+  constexpr uint32_t kPixelConstantShadowOffset = 0x1780;
+  const uint32_t addr = device + kPixelConstantShadowOffset + reg * 16;
+  if (!IsGuestRangeReadable(addr, 16)) {
+    return false;
+  }
+  for (uint32_t c = 0; c < 4; ++c) {
+    out[c] = LoadGuestFloat(base, addr + c * 4);
+    if (!IsFinite(out[c])) return false;
+  }
+  return true;
+}
+
+// The bump toon shader's constants are uploaded per draw, so read them from the
+// pixel constant shadow like the detail intensity.
+void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
+                              CapturedDrawItem& item) {
+  if (!item.bump_toon) {
+    return;
+  }
+  float spec[4] = {};
+  float power[4] = {};
+  item.bump_toon = LoadPixelConstant(base, device, 44, item.toon_light) &&
+                   LoadPixelConstant(base, device, 45, item.toon_bands) &&
+                   LoadPixelConstant(base, device, 46, item.toon_params) &&
+                   LoadPixelConstant(base, device, 47, spec) &&
+                   LoadPixelConstant(base, device, 50, power);
+  item.toon_spec[0] = spec[0];
+  item.toon_spec[1] = spec[1];
+  item.toon_spec[2] = power[0];
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -930,6 +971,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   if (matched_sub_addr) {
     CaptureEaShaderBlockMaterial(base, t_active_scope.mesh_section, shader_index, item);
     CaptureDetailIntensity(base, device_addr, item);
+    CaptureBumpToonConstants(base, device_addr, item);
   }
   // 2. Fallback: RpMaterial -> RwTexture -> RwRaster (for legacy/water materials),
   //    or live D3DDevice sampler 0 when not a screen/LUT target.

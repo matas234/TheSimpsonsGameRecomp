@@ -31,6 +31,10 @@ cbuffer DrawCB : register(b1) {
   float4 g_detail_params;   // xy = uv scale (c47), z = intensity (c49.w, >0 = active)
   float4 g_detail_contrast; // rgb = contrast (c46), w = world projection flag
   float4 g_detail_bias;     // rgb = bias (c45)
+  float4 g_toon_light;      // bump toon c44
+  float4 g_toon_bands;      // bump toon c45
+  float4 g_toon_params;     // bump toon c46
+  float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = enabled
 };
 
 struct BoneMat {
@@ -172,6 +176,52 @@ float SampleShadowPcf(float4 shadow_clip) {
   return lerp(1.0f, vis * 0.25f, saturate(g_sun_dir.w));
 }
 
+// Direction of increasing u on the surface, from screen-space derivatives.
+float3 SurfaceTangent(float3 N, float3 world_pos, float2 uv) {
+  float3 dp1 = ddx(world_pos);
+  float3 dp2 = ddy(world_pos);
+  float2 duv1 = ddx(uv);
+  float2 duv2 = ddy(uv);
+  float3 t = cross(dp2, N) * duv1.x + cross(N, dp1) * duv2.x;
+  t *= sign(dot(N, cross(dp1, dp2)));
+  t -= N * dot(N, t);
+  float len = length(t);
+  return len > 1e-8f ? t / len : float3(1.0f, 0.0f, 0.0f);
+}
+
+// The composite reads red and green back from 5-bit fields packed in one
+// 10-bit channel; this reproduces what it gets.
+float3 QuantizeBumpToon(float3 color) {
+  float2 q = floor(min(color.rg, 0.96f) * 32.0f);
+  float red = (32.0f * q.x + q.y) / 1023.0f;
+  color.r = red >= 0.95f ? 1.0f : red;
+  color.g = q.y / 32.0f + 1.0f / 64.0f;
+  return color;
+}
+
+// The game's bump toon shader (E1C255A88844EA9B): banded N.L against its own
+// light vector plus a cut-off toon specular, written as a direct color.
+float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
+  float3 N = normalize(input.world_normal);
+  float3 light = g_toon_light.w > 0.5f ? g_sun_dir.xyz : -N;
+  light = length(g_toon_light.xyz) > 0.1f ? g_toon_light.xyz : light;
+  float3 T = SurfaceTangent(N, input.world_pos, input.uv);
+  float3 tn = g_detail.Sample(g_albedo_sampler, input.uv).rgb * 2.0f - 1.0f;
+  float3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_toon_params.x * tn.z * N);
+  float facing = saturate(dot(n, light));
+  float3 above = float3(facing > g_toon_bands.x, facing > g_toon_bands.y,
+                        facing > g_toon_bands.z);
+  float band = g_toon_bands.w * (1.0f + above.x + above.y + above.z) * g_toon_params.y;
+  float3 l = normalize(light);
+  float3 r = normalize(2.0f * abs(dot(n, l)) * n - l);
+  float3 v = normalize(g_camera_pos.xyz - input.world_pos);
+  float spec = pow(abs(dot(r, v)), g_toon_spec.z) * base_alpha * g_toon_spec.x;
+  spec = spec < g_toon_params.z ? 0.0f : spec;
+  float3 color = QuantizeBumpToon(saturate(band * base_rgb + spec * g_toon_params.w));
+  bool shadowed = g_toon_spec.y > 0.5f && SampleShadowPcf(input.shadow_clip) < 0.5f;
+  return shadowed ? color * 0.75f : color;
+}
+
 PsOutput ps_main(VsOutput input) {
   float4 texel = g_albedo.Sample(g_albedo_sampler, input.uv);
   float alpha = texel.a * g_base_color.a;
@@ -195,6 +245,9 @@ PsOutput ps_main(VsOutput input) {
   float3 albedo = base_srgb * g_base_color.rgb;
   float3 shaded = albedo * lerp(g_cel_params.y, 1.0f, lit);
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
+  if (g_toon_spec.w > 0.5f) {
+    final_rgb = ShadeBumpToon(input, texel.rgb, texel.a);
+  }
 
   PsOutput o;
   o.hdr_color = float4(final_rgb, alpha);
@@ -384,6 +437,10 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_detail_params;
   vec4 g_detail_contrast;
   vec4 g_detail_bias;
+  vec4 g_toon_light;
+  vec4 g_toon_bands;
+  vec4 g_toon_params;
+  vec4 g_toon_spec;
 };
 
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
@@ -439,6 +496,47 @@ float SampleShadowPcf(vec4 shadow_clip) {
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
 }
 
+vec3 SurfaceTangent(vec3 N, vec3 world_pos, vec2 uv) {
+  vec3 dp1 = dFdx(world_pos);
+  vec3 dp2 = dFdy(world_pos);
+  vec2 duv1 = dFdx(uv);
+  vec2 duv2 = dFdy(uv);
+  vec3 t = cross(dp2, N) * duv1.x + cross(N, dp1) * duv2.x;
+  t *= sign(dot(N, cross(dp1, dp2)));
+  t -= N * dot(N, t);
+  float len = length(t);
+  return len > 1e-8 ? t / len : vec3(1.0, 0.0, 0.0);
+}
+
+vec3 QuantizeBumpToon(vec3 color) {
+  vec2 q = floor(min(color.rg, vec2(0.96)) * 32.0);
+  float red = (32.0 * q.x + q.y) / 1023.0;
+  color.r = red >= 0.95 ? 1.0 : red;
+  color.g = q.y / 32.0 + 1.0 / 64.0;
+  return color;
+}
+
+vec3 ShadeBumpToon(vec3 base_rgb, float base_alpha) {
+  vec3 N = normalize(in_world_normal);
+  vec3 light = g_toon_light.w > 0.5 ? g_sun_dir.xyz : -N;
+  light = length(g_toon_light.xyz) > 0.1 ? g_toon_light.xyz : light;
+  vec3 T = SurfaceTangent(N, in_world_pos, in_uv);
+  vec3 tn = texture(sampler2D(g_detail, g_albedo_sampler), in_uv).rgb * 2.0 - 1.0;
+  vec3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_toon_params.x * tn.z * N);
+  float facing = clamp(dot(n, light), 0.0, 1.0);
+  vec3 above = vec3(greaterThan(vec3(facing), g_toon_bands.xyz));
+  float band = g_toon_bands.w * (1.0 + above.x + above.y + above.z) * g_toon_params.y;
+  vec3 l = normalize(light);
+  vec3 r = normalize(2.0 * abs(dot(n, l)) * n - l);
+  vec3 v = normalize(g_camera_pos.xyz - in_world_pos);
+  float spec = pow(abs(dot(r, v)), g_toon_spec.z) * base_alpha * g_toon_spec.x;
+  spec = spec < g_toon_params.z ? 0.0 : spec;
+  vec3 lit_rgb = clamp(band * base_rgb + spec * g_toon_params.w, 0.0, 1.0);
+  vec3 color = QuantizeBumpToon(lit_rgb);
+  bool shadowed = g_toon_spec.y > 0.5 && SampleShadowPcf(in_shadow_clip) < 0.5;
+  return shadowed ? color * 0.75 : color;
+}
+
 void main() {
   vec4 texel = texture(sampler2D(g_albedo, g_albedo_sampler), in_uv);
   float alpha = texel.a * g_base_color.a;
@@ -459,6 +557,9 @@ void main() {
   vec3 albedo = base_srgb * g_base_color.rgb;
   vec3 shaded = albedo * mix(g_cel_params.y, 1.0, lit);
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
+  if (g_toon_spec.w > 0.5) {
+    final_rgb = ShadeBumpToon(texel.rgb, texel.a);
+  }
 
   out_hdr_color = vec4(final_rgb, alpha);
   out_edge_data = vec4(N * 0.5 + 0.5, g_object_meta.x);
