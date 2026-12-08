@@ -20,14 +20,14 @@ cbuffer FrameCB : register(b0) {
   float4 g_camera_pos;
   float4 g_sun_dir;       // xyz = direction to the light, w = shadow_strength (0=off)
   float4 g_cel_params;    // x = N.L threshold, y = shadowed, z = facing away
-  float4 g_shadow_params; // w = shadow_texel_size (1/shadow_dim)
+  float4 g_shadow_params; // x = shadow fade, y = ink fade, w = 1/shadow_dim
 };
 
 cbuffer DrawCB : register(b1) {
   row_major float4x4 g_world;
   float4 g_base_color;
   float4 g_object_meta;   // x = object_id (0..1), y = alpha_cutout, z = unlit, w = bone_offset
-  float4 g_skin_meta;     // x = bone_count (0=static, >0=skinned), y = detail_has_alpha
+  float4 g_skin_meta;     // x = bone_count, y = detail_has_alpha, z = alpha blended
   float4 g_detail_params;   // xy = uv scale (c47), z = intensity (c49.w, >0 = active)
   float4 g_detail_contrast; // rgb = contrast (c46), w = world projection flag
   float4 g_detail_bias;     // rgb = bias (c45)
@@ -242,13 +242,14 @@ float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
   return (in_rim && keyed) ? g_cel_params.z : 1.0f;
 }
 
-float CelFactor(float3 N, float3 L, float4 shadow_clip) {
+float CelFactor(float3 N, float3 L, float4 shadow_clip, float depth) {
   if (g_skin_meta.x > 0.5f) {
     return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRimFactor).
   }
   // The top-down character shadow map only lands on upward-facing surfaces.
   float in_light = N.y > 0.0f ? SampleShadowPcf(shadow_clip) : 1.0f;
-  float factor = lerp(g_cel_params.y, 1.0f, in_light);
+  float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth);
+  float factor = lerp(1.0f, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
@@ -292,7 +293,8 @@ PsOutput ps_main(VsOutput input) {
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
-  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip) *
+  float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
+  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip, depth) *
                   CharacterRimFactor(N, input.world_pos, input.vtx_flags);
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
   if (g_toon_spec.w > 0.5f && g_toon_spec.w < 1.5f) {
@@ -300,7 +302,8 @@ PsOutput ps_main(VsOutput input) {
   }
 
   PsOutput o;
-  o.hdr_color = float4(final_rgb, alpha);
+  float ink_fade = saturate(g_shadow_params.y * depth);
+  o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? alpha : ink_fade);
   o.edge_data = float4(N * 0.5f + 0.5f, EdgeId(input.uv1, input.vtx_flags));
   return o;
 }
@@ -573,12 +576,13 @@ float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
   return (in_rim && keyed) ? g_cel_params.z : 1.0;
 }
 
-float CelFactor(vec3 N, vec3 L, vec4 shadow_clip) {
+float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, float depth) {
   if (g_skin_meta.x > 0.5) {
     return 1.0;
   }
   float in_light = N.y > 0.0 ? SampleShadowPcf(shadow_clip) : 1.0;
-  float factor = mix(g_cel_params.y, 1.0, in_light);
+  float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0);
+  float factor = mix(1.0, g_cel_params.y, shadow);
   bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
@@ -644,14 +648,16 @@ void main() {
     base_srgb = ApplyDetail(base_srgb, detail);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
-  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip) *
+  float depth = gl_FragCoord.z;
+  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, depth) *
                 CharacterRimFactor(N, in_world_pos, in_vtx_flags);
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
   if (g_toon_spec.w > 0.5 && g_toon_spec.w < 1.5) {
     final_rgb = ShadeBumpToon(texel.rgb, texel.a);
   }
 
-  out_hdr_color = vec4(final_rgb, alpha);
+  float ink_fade = clamp(g_shadow_params.y * depth, 0.0, 1.0);
+  out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? alpha : ink_fade);
   out_edge_data = vec4(N * 0.5 + 0.5, EdgeId(in_uv1, in_vtx_flags));
 }
 )GLSL";
@@ -688,10 +694,22 @@ float IdDiff(float a, float b) {
   return (a < 0.002f || b < 0.002f) ? 0.0f : abs(a - b);
 }
 
+// Scene alpha holds saturate(140 depth). The game takes the nearest depth over
+// a 1 px cross and drops ink where that is at most 0.1 (c22).
+float InkFade(float center, float2 uv, float2 t) {
+  float fade = center;
+  fade = max(fade, g_hdr.Sample(g_linear_clamp, uv + float2(t.x, 0.0f)).a);
+  fade = max(fade, g_hdr.Sample(g_linear_clamp, uv - float2(t.x, 0.0f)).a);
+  fade = max(fade, g_hdr.Sample(g_linear_clamp, uv + float2(0.0f, t.y)).a);
+  fade = max(fade, g_hdr.Sample(g_linear_clamp, uv - float2(0.0f, t.y)).a);
+  return fade > 0.1f ? fade : 0.0f;
+}
+
 float4 ps_composite(VsOut input) : SV_Target0 {
   float2 uv = input.uv;
   float2 t = g_texel_size.xy;
-  float3 hdr = g_hdr.Sample(g_linear_clamp, uv).rgb;
+  float4 hdr_px = g_hdr.Sample(g_linear_clamp, uv);
+  float3 hdr = hdr_px.rgb;
   float4 c = g_edge.Sample(g_linear_clamp, uv);
 
   if (g_texel_size.w > 0.5f && g_texel_size.w < 1.5f) {
@@ -711,6 +729,7 @@ float4 ps_composite(VsOut input) : SV_Target0 {
   float id_edge = smoothstep(0.002f, 0.006f, id_diff);
   float n_edge = smoothstep(0.28f, 0.55f, n_diff);
   float ink = saturate(max(id_edge, n_edge * 0.7f)) * g_texel_size.z;
+  ink *= InkFade(hdr_px.a, uv, t);
 
   if (g_texel_size.w >= 1.5f) {
     return float4(ink.xxx, 1.0f);
@@ -751,10 +770,24 @@ float IdDiff(float a, float b) {
   return (a < 0.002 || b < 0.002) ? 0.0 : abs(a - b);
 }
 
+float HdrAlpha(vec2 uv) {
+  return texture(sampler2D(g_tex[0], g_linear_clamp), uv).a;
+}
+
+float InkFade(float center, vec2 uv, vec2 t) {
+  float fade = center;
+  fade = max(fade, HdrAlpha(uv + vec2(t.x, 0.0)));
+  fade = max(fade, HdrAlpha(uv - vec2(t.x, 0.0)));
+  fade = max(fade, HdrAlpha(uv + vec2(0.0, t.y)));
+  fade = max(fade, HdrAlpha(uv - vec2(0.0, t.y)));
+  return fade > 0.1 ? fade : 0.0;
+}
+
 void main() {
   vec2 uv = in_uv;
   vec2 t = g_texel_size.xy;
-  vec3 hdr = texture(sampler2D(g_tex[0], g_linear_clamp), uv).rgb;
+  vec4 hdr_px = texture(sampler2D(g_tex[0], g_linear_clamp), uv);
+  vec3 hdr = hdr_px.rgb;
   vec4 c = texture(sampler2D(g_tex[1], g_linear_clamp), uv);
 
   if (g_texel_size.w > 0.5 && g_texel_size.w < 1.5) {
@@ -773,6 +806,7 @@ void main() {
   float id_edge = smoothstep(0.002, 0.006, id_diff);
   float n_edge = smoothstep(0.28, 0.55, n_diff);
   float ink = clamp(max(id_edge, n_edge * 0.7), 0.0, 1.0) * g_texel_size.z;
+  ink *= InkFade(hdr_px.a, uv, t);
 
   if (g_texel_size.w >= 1.5) {
     out_color = vec4(vec3(ink), 1.0);

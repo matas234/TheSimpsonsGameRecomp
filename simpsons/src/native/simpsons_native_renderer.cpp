@@ -127,14 +127,15 @@ struct alignas(16) FrameConstants {
   float camera_pos[4];
   float sun_dir[4];        // xyz=direction to the light, w=shadow_strength
   float cel_params[4];     // x=N.L threshold, y=shadowed, z=facing away
-  float shadow_params[4];  // w=1/shadow_map_size
+  float shadow_params[4];  // x=shadow fade, y=ink fade (x depth), w=1/shadow_map_size
 };
 
 struct alignas(16) DrawConstants {
   float world[16];
   float base_color[4];
   float object_meta[4];   // x=object_id, y=alpha_cutout, z=unlit, w=bone_offset
-  float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1)
+  float skin_meta[4];     // x=bone_count, y=detail_has_alpha (1=ARGB8/DXT5, 0=DXT1),
+                          // z=1 for alpha-blended draws
   float detail_params[4];    // xy=uv scale, z=intensity (>0 active)
   float detail_contrast[4];  // rgb=contrast, w=world projection flag
   float detail_bias[4];      // rgb=bias
@@ -297,6 +298,10 @@ void FillLightingConstants(const CapturedLighting& lighting, bool shadows_enable
   fcb.cel_params[1] = kShadowedBrightness;
   fcb.cel_params[2] = kFacingAwayBrightness;
   fcb.cel_params[3] = 0.0f;
+  // The game's composite fades cast shadow by saturate(160 depth) (c21) and ink
+  // by saturate(140 depth) (c20), so both disappear with distance.
+  fcb.shadow_params[0] = 160.0f;
+  fcb.shadow_params[1] = 140.0f;
   fcb.shadow_params[3] = 1.0f / float(kShadowMapSize);
 }
 
@@ -1344,6 +1349,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           if (item.bump_toon) FillBumpToonConstants(item, dcb);
         }
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
+        dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;
         if (tex_view && tex_view != texture_cache_.white_view()) ++textured_draws;
 
@@ -1760,7 +1766,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
       pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
       pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
-      pd.blend[0].write_mask = 0xF;
+      // Alpha keeps the opaque pixel's ink fade for the composite.
+      pd.blend[0].write_mask = 0x7;
       // Preserve opaque object-ID/normal ink edges behind transparent geometry.
       pd.blend[1].enabled = false;
       pd.blend[1].write_mask = 0x0;

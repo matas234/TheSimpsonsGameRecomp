@@ -132,8 +132,9 @@ Shading pipeline (Land of Chocolate):
   color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
   facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
   (1 + c33.y)` squared is at most `c33.z`; off when `c39.w >= 0.5`, `c47.x <= 0`
-  or vertex red > 0.9. Native ports this (`CharacterRimFactor`); SSIM Bartman
-  Begins 0.77 to 0.85 (unverified whether both shots caught the same moment).
+  or vertex red > 0.9. Native ports this (`CharacterRimFactor`). Its effect on
+  SSIM is small; an earlier 0.77 to 0.85 jump in Bartman Begins came from the
+  two runs catching different moments.
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor
@@ -182,10 +183,25 @@ Shading pipeline (Land of Chocolate):
   lowered SSIM. With point sampling the −0.5 offsets
   land on the pixel itself, so only the right, lower and lower-right neighbours
   count and the line sits on one side of a boundary. Native compares the same
-  three neighbours. The composite then dilates `tf1` over a 1 px cross, scales by
-  `c20.x` (140), thresholds at `c22.x` (0.1) and darkens the color by
-  `1 - 0.75 * tf0` (`c50.x * c253.x`); that part is not ported (unverified
-  reading of the disassembly).
+  three neighbours.
+- Distance fades in the composite. `tf1` is the reversed-Z depth
+  (`n(f - z) / (z(f - n))`, near 0.1, far 2048). Ink strength is
+  `saturate(140 d)` (`c20`) with `d` the nearest depth over a 1 px cross, and
+  ink is dropped where that is at most 0.1 (`c22`). The cast-shadow factor is
+  `1 - 0.25 saturate(160 d)` (`c21`); the 0.55 N·L factor does not fade. Native
+  draws with the same projection, so its depth matches: the scene shader fades
+  shadow from `SV_Position.z` and writes the ink fade to scene alpha (alpha-blended
+  draws do not write alpha), and the composite takes the cross maximum. This
+  removed most of the "haze" difference: far geometry in the game has little or no
+  ink. SSIM: Mob Rules 0.79 to 0.84, Neverquest 0.76 to 0.83, Big Super 0.76 to
+  0.78, Treehugger 0.86 to 0.87.
+- Not fog: `6EE63F07B15045C3` is a full-screen pass that turns depth into
+  view distance and outputs `c0.rgb` with alpha `c0.w saturate((z - c1.x) c1.y)`
+  (`c0 = (0.6, 1, 0.8, 0.4)`, `c1.x = 50`, `c1.y = 1/110`, `c2` = near/far
+  terms). Skipping it, `7DB98E37533CE904` (same constants, drawn with it by
+  `sub_8276A820`) or every pass after the composite left the emulated Mob Rules
+  frame unchanged, so neither of them draws the remaining paleness of far
+  buildings.
 
 ## Other levels (sweep of 2026-12-08)
 
@@ -208,7 +224,8 @@ Differences seen in several levels:
 - Extra ink between terrain pieces and on rugs (Treehugger, Neverquest, Big Super,
   the house): partly fixed by the vertex color flag; grass/path borders in
   Treehugger still get ink.
-- No distance fog or haze in native (Mob Rules, Grand Theft Scratchy, Rhymes).
+- Far buildings are still slightly paler in emulated (Mob Rules) after the ink
+  fade; source not found (see "Not fog" above).
 - Static world shadows exist in some levels (building shadows on the Mob Rules
   sidewalk), so "only characters cast shadows" holds for Land of Chocolate only.
 - Missing effects: particles, torch fire, light cones (Bartman Begins), the water
@@ -236,7 +253,7 @@ Differences seen in several levels:
 
 1. Check character shadow size and softness against emulated (the direction
    now matches; the extent and PCF radius are guesses).
-2. Distance fog (missing in several levels; see the level sweep).
+2. Remaining paleness of far geometry (see "Not fog" above).
 3. Find which shaders write palette-mode G-buffer values (E170 and the bump toon
    shader write direct color) and port them.
 4. Shop glass translucency (an EA shader constant, not `RpMaterial` alpha).
