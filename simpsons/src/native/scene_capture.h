@@ -70,6 +70,9 @@ struct CapturedDrawItem {
 struct CapturedLighting {
   bool has_clear_color = false;
   float clear_color[4] = {0.36f, 0.69f, 0.96f, 1.0f};
+  // World-space direction to the light, from the world pixel shaders' c36.
+  bool has_light_dir = false;
+  float light_dir[3] = {0.0f, 1.0f, 0.0f};
 };
 
 struct CapturedOverlay2DVertex {
@@ -117,6 +120,10 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
 void RecordBeginVertices(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                          uint32_t prim_type, uint32_t vertex_count, uint32_t stride);
 void RecordClearColor(const uint8_t* base, uint32_t rect_count, uint32_t color_ptr);
+// Reads the light direction from a pixel shader constant upload (sub_8245EC68
+// arguments: dirty group mask, first register, constant shadow address).
+void RecordPixelShaderConstants(const uint8_t* base, uint64_t dirty_groups,
+                                uint32_t first_register, uint32_t shadow);
 
 // Publishes the completed scene at D3DDevice_Swap, on the thread that records
 // the frame's draws, so the GPU thread never reads a partial frame.

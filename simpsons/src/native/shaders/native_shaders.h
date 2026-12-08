@@ -18,9 +18,9 @@ cbuffer FrameCB : register(b0) {
   row_major float4x4 g_view_proj;
   row_major float4x4 g_light_view_proj;
   float4 g_camera_pos;
-  float4 g_sun_dir;      // xyz = sun direction, w = shadow_strength (0=off, >0=on)
-  float4 g_sky_color;    // rgb = sky ambient, w = rim_strength
-  float4 g_ground_color; // rgb = ground ambient, w = shadow_texel_size (1/shadow_dim)
+  float4 g_sun_dir;       // xyz = direction to the light, w = shadow_strength (0=off)
+  float4 g_cel_params;    // x = lit N.L threshold, y = shadowed brightness
+  float4 g_shadow_params; // w = shadow_texel_size (1/shadow_dim)
 };
 
 cbuffer DrawCB : register(b1) {
@@ -141,7 +141,7 @@ float SampleShadowPcf(float4 shadow_clip) {
       ndc.z <= 0.001f || ndc.z >= 0.999f) {
     return 1.0f;
   }
-  float t = g_ground_color.w;
+  float t = g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004f;  // Reversed-Z: closer to light = larger Z
   float vis = 0.0f;
   vis += g_shadow_map.SampleCmpLevelZero(g_shadow_sampler, suv + float2(-t, -t), cmp_z);
@@ -160,17 +160,9 @@ PsOutput ps_main(VsOutput input) {
 
   float3 N = normalize(input.world_normal);
   float3 L = normalize(g_sun_dir.xyz);
-  float3 V = normalize(g_camera_pos.xyz - input.world_pos);
-
-  float ndotl = dot(N, L);
-  float shadow_vis = SampleShadowPcf(input.shadow_clip);
-  float cel = smoothstep(0.02f, 0.14f, ndotl) * shadow_vis;
-  float hemi = 0.5f * N.y + 0.5f;
-  float3 ambient = lerp(g_ground_color.rgb, g_sky_color.rgb, hemi);
-  // Clean eye shading: EA marks eye vertices with vertex color red >= 0.9 to suppress rim shading.
-  float eye_suppress = step(0.9f, input.vtx_flags.r);
-  float rim = pow(saturate(1.0f - abs(dot(N, V))), 3.0f) * saturate(ndotl + 0.35f) *
-              g_sky_color.w * (1.0f - eye_suppress) * shadow_vis;
+  // The game's world shaders light a pixel when N.L passes a threshold and it is
+  // outside cast shadow; everything else is darkened by one constant factor.
+  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(input.shadow_clip);
 
   float3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001f) {
@@ -189,11 +181,10 @@ PsOutput ps_main(VsOutput input) {
     float3 mod_col = saturate(base_srgb * (det.rgb * 2.0f));
     base_srgb = lerp(base_srgb, mod_col, strength);
   }
-  float3 tex_linear = pow(max(base_srgb, 0.0001f), 2.2f);
-  float3 albedo = tex_linear * g_base_color.rgb;
-  float3 lit = albedo * (ambient * 0.28f + lerp(0.46f, 0.96f, cel) * float3(1.02f, 0.99f, 0.94f)) +
-               rim * 0.50f * float3(1.0f, 0.97f, 0.88f);
-  float3 final_rgb = lerp(lit, albedo, saturate(g_object_meta.z));
+  // Shaded in gamma space, as the game does.
+  float3 albedo = base_srgb * g_base_color.rgb;
+  float3 shaded = albedo * lerp(g_cel_params.y, 1.0f, lit);
+  float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
 
   PsOutput o;
   o.hdr_color = float4(final_rgb, alpha);
@@ -210,8 +201,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -278,8 +269,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -371,8 +362,8 @@ layout(set = 0, binding = 0, std140) uniform FrameCB {
   mat4 g_light_view_proj;
   vec4 g_camera_pos;
   vec4 g_sun_dir;
-  vec4 g_sky_color;
-  vec4 g_ground_color;
+  vec4 g_cel_params;
+  vec4 g_shadow_params;
 };
 
 layout(set = 0, binding = 1, std140) uniform DrawCB {
@@ -411,7 +402,7 @@ float SampleShadowPcf(vec4 shadow_clip) {
       ndc.z <= 0.001 || ndc.z >= 0.999) {
     return 1.0;
   }
-  float t = g_ground_color.w;
+  float t = g_shadow_params.w;
   float cmp_z = ndc.z + 0.0004;
   float vis = 0.0;
   vis += texture(sampler2DShadow(g_shadow_map, g_shadow_sampler), vec3(suv + vec2(-t, -t), cmp_z));
@@ -430,16 +421,7 @@ void main() {
 
   vec3 N = normalize(in_world_normal);
   vec3 L = normalize(g_sun_dir.xyz);
-  vec3 V = normalize(g_camera_pos.xyz - in_world_pos);
-
-  float ndotl = dot(N, L);
-  float shadow_vis = SampleShadowPcf(in_shadow_clip);
-  float cel = smoothstep(0.02, 0.14, ndotl) * shadow_vis;
-  float hemi = 0.5 * N.y + 0.5;
-  vec3 ambient = mix(g_ground_color.rgb, g_sky_color.rgb, hemi);
-  float eye_suppress = step(0.9, in_vtx_flags.r);
-  float rim = pow(clamp(1.0 - abs(dot(N, V)), 0.0, 1.0), 3.0) *
-              clamp(ndotl + 0.35, 0.0, 1.0) * g_sky_color.w * (1.0 - eye_suppress) * shadow_vis;
+  float lit = step(g_cel_params.x, dot(N, L)) * SampleShadowPcf(in_shadow_clip);
 
   vec3 base_srgb = texel.rgb;
   if (g_detail_params.z > 0.001) {
@@ -458,11 +440,9 @@ void main() {
     vec3 mod_col = clamp(base_srgb * (det.rgb * 2.0), 0.0, 1.0);
     base_srgb = mix(base_srgb, mod_col, strength);
   }
-  vec3 tex_linear = pow(max(base_srgb, vec3(0.0001)), vec3(2.2));
-  vec3 albedo = tex_linear * g_base_color.rgb;
-  vec3 lit = albedo * (ambient * 0.28 + mix(0.46, 0.96, cel) * vec3(1.02, 0.99, 0.94)) +
-             rim * 0.50 * vec3(1.0, 0.97, 0.88);
-  vec3 final_rgb = mix(lit, albedo, clamp(g_object_meta.z, 0.0, 1.0));
+  vec3 albedo = base_srgb * g_base_color.rgb;
+  vec3 shaded = albedo * mix(g_cel_params.y, 1.0, lit);
+  vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
 
   out_hdr_color = vec4(final_rgb, alpha);
   out_edge_data = vec4(N * 0.5 + 0.5, g_object_meta.x);
@@ -470,13 +450,13 @@ void main() {
 )GLSL";
 
 // ============================================================================
-// Ink-Outline & ACES Tone-Map Composite Pass -> Guest Output (R10G10B10A2)
+// Ink-Outline Composite Pass -> Guest Output (R10G10B10A2)
 // ============================================================================
 
 inline constexpr char kCompositeHlsl[] = R"HLSL(
 cbuffer CompositeCB : register(b0) {
   float4 g_texel_size;  // xy = 1/width, 1/height; z = ink_strength; w = debug_view
-  float4 g_ink_color;   // rgb = ink color, a = exposure
+  float4 g_ink_color;   // rgb = ink color
 };
 
 Texture2D<float4> g_hdr : register(t0);
@@ -494,15 +474,6 @@ VsOut vs_fullscreen(uint id : SV_VertexID) {
   o.uv = uv;
   o.pos = float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
   return o;
-}
-
-float3 AcesFilm(float3 x) {
-  const float a = 2.51f;
-  const float b = 0.03f;
-  const float c = 2.43f;
-  const float d = 0.59f;
-  const float e = 0.14f;
-  return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
 
 float4 ps_composite(VsOut input) : SV_Target0 {
@@ -533,9 +504,7 @@ float4 ps_composite(VsOut input) : SV_Target0 {
     return float4(ink.xxx, 1.0f);
   }
 
-  float3 mapped = AcesFilm(hdr * g_ink_color.a);
-  float3 srgb = pow(saturate(mapped), 1.0f / 2.2f);
-  float3 out_rgb = lerp(srgb, g_ink_color.rgb, ink);
+  float3 out_rgb = lerp(saturate(hdr), g_ink_color.rgb, ink);
   return float4(out_rgb, 1.0f);
 }
 )HLSL";
@@ -565,15 +534,6 @@ layout(set = 1, binding = 0) uniform sampler g_linear_clamp;
 
 layout(location = 0) in vec2 in_uv;
 layout(location = 0) out vec4 out_color;
-
-vec3 AcesFilm(vec3 x) {
-  const float a = 2.51;
-  const float b = 0.03;
-  const float c = 2.43;
-  const float d = 0.59;
-  const float e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
 
 void main() {
   vec2 uv = in_uv;
@@ -605,9 +565,7 @@ void main() {
     return;
   }
 
-  vec3 mapped = AcesFilm(hdr * g_ink_color.a);
-  vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
-  vec3 out_rgb = mix(srgb, g_ink_color.rgb, ink);
+  vec3 out_rgb = mix(clamp(hdr, 0.0, 1.0), g_ink_color.rgb, ink);
   out_color = vec4(out_rgb, 1.0);
 }
 )GLSL";

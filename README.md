@@ -74,12 +74,13 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 
 2. **Why Native Still Looks Different from Non-Native (Not a Settings Issue):**
 
-   Even when stationary/unfocused (without flickering), the Native Renderer currently achieves `~0.64` SSIM against the Emulated Xenos renderer in *Land of Chocolate* because **4 core RenderWare 4.5 / EA visual passes have not been implemented yet**:
+   Even when stationary/unfocused (without flickering), the Native Renderer currently achieves `~0.78` SSIM against the Emulated Xenos renderer in *Land of Chocolate* because **4 core RenderWare 4.5 / EA visual passes have not been implemented yet**:
 
    1. **Multi-texture / detail layers** — the graham-cracker panels, wall sprinkles, and chocolate plaza tiles use a secondary texture/UV channel in EA's RW4.5 shader blocks that the native pass doesn't sample yet.
-   2. **Sky & static scenery (now captured)** — the sky and other static objects are recorded once at load into D3D command buffers (`sub_826F4D08` → `sub_82701448` → `sub_826F4F58`) and replayed every frame with `D3DDevice_RunCommandBuffer` (`sub_8245C7A0`). Native now stores each buffer's draws and appends them on replay. The sky shows pink but lighter than Emulated (`(233,187,205)` vs `(249,152,175)`) because it goes through the same lit, tone-mapped shader as the world.
+   2. **Sky & static scenery (now captured)** — the sky and other static objects are recorded once at load into D3D command buffers (`sub_826F4D08` → `sub_82701448` → `sub_826F4F58`) and replayed every frame with `D3DDevice_RunCommandBuffer` (`sub_8245C7A0`). Native now stores each buffer's draws and appends them on replay. The sky matches Emulated within a few levels (`(249,146,170)` vs `(249,152,175)`).
    3. **Shoppe glass opacity** — Ye Olde Chocolate Shoppe's glass stores its translucency in an EA shader float constant rather than `RpMaterial` alpha, so it currently draws opaque cyan over the chocolates inside.
    4. **APT/Flash 2D HUD** — `[RMB]` renders via RW4.5 font canvas, while Homer's head / green burp cloud / meter bar come from the separate APT/Flash 2D pass (`823F4C00`).
+   5. **Shading (now matched)** — the game's world pixel shaders write a G-buffer and a full-screen composite (`346B23B40037EB24`) applies it: a pixel is lit when `N·L > 0.125` (`c253.w`) and outside cast shadow, and is otherwise scaled by `0.7` (`c252.x`), all in gamma space with no tone mapping. Native now does the same instead of hemisphere ambient + rim + ACES. The light direction is the world shaders' `c36`, read live from the pixel constant upload (`sub_8245EC68`); in *Land of Chocolate* it is `(0.663, 0.643, 0.383)`. Only characters cast shadows. The threshold and `0.7` are fixed values taken from this level's constants. Homer's self-shadowing, his ground blob shadow, ink line weight and the light plaza cobblestones still differ.
 
 3. **Truncated 2D Objective Prompts in Native Mode:**
    - Multi-flush RW4.5 font strings containing inline button icons (e.g., `"press [View] to bring up your To Do List."`) currently drop text emitted after the inline icon in `sub_826BE8C0`.
@@ -102,14 +103,15 @@ This fork aims to elevate the project into a **zero-dependency, modern native PC
 - [x] **Root-cause and eliminate Native Renderer focused-window flickering:** scene publish moved onto the draw-recording thread (`D3DDevice_Swap`).
 - [ ] **Keep `--original_console_mode=true` strictly isolated:** Verify every new pass and option remains a 100% no-op in console-accurate mode.
 
-### P1 — Native Renderer Visual Parity (`~0.64` → `0.90+` SSIM vs Emulated Xenos & Xenia Canary)
+### P1 — Native Renderer Visual Parity (`~0.78` → `0.90+` SSIM vs Emulated Xenos & Xenia Canary)
 - [ ] **Multi-texture / detail layers:** Inspect EA RW4.5 shader blocks (`CaptureEaShaderBlockTexture`) and secondary vertex UVs (`TEXCOORD1` / blend weights) so building sprinkles, graham-cracker panels, and plaza chocolate tiles render accurately.
 - [x] **Sky & static scenery:** capture draws recorded into static command buffers and append them when the game replays them.
-- [ ] **Shading & tone match:** Native lighting and tone mapping differ from Emulated across the scene (the sky is lighter and less saturated, characters and buildings brighter); match the original EA shaders.
+- [x] **Shading & tone match:** flat gamma-space cel shading with the game's `N·L` threshold and `0.7` shadow factor; ACES, ambient and rim removed; only characters cast shadows.
+- [ ] **Character shadows:** match Homer's self-shadowing and ground blob shadow, and ink line weight.
 - [ ] **EA shader constant alpha / glass translucency:** Parse shader float opacity parameters from EA shader blocks so Shoppe windows (`SALE 50% OFF`) and other translucent materials blend properly in Pass 1B.
 - [ ] **APT/Flash 2D HUD pass & 2D text fix:** Capture the APT/Flash 2D pass (`823F4C00` via `8244CF78`) for Homer's burp meter, health donut, objective cloud backing, and checklist icons, and fix multi-flush font capture in `sub_826BE8C0` so inline-icon objective strings aren't truncated.
 - [ ] **3D particles & billboards:** Capture and render `sub_82751E38` / `82751E7C` particle/billboard draws in Pass 1B.
-- [ ] **Live `RpLight` lighting:** Read per-episode directional sun direction/color and ambient light from RenderWare's live `RpWorld` lights instead of fixed Springfield defaults.
+- [ ] **Per-level light constants:** the light direction is live (`c36`); confirm whether the `0.125` threshold and `0.7` shadow factor change in other levels and read them live if they do.
 - [ ] **Native VP6 movie pass:** Route fullscreen FMV cutscenes cleanly through the native RHI presentation path.
 - [ ] **Optional modern post-FX (strictly off in `original_console_mode`):** Optional SSAO, subtle bloom, and extended draw distance.
 
