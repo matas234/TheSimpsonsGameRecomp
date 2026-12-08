@@ -24,9 +24,9 @@ You need your own legally obtained Xbox 360 copy of the game (USA, Title ID
 
 Native renderer:
 
-- Ink outlines mostly match. Homer's hair lines read slightly heavier, the
-  *Land of Chocolate* shop sign gets a doubled outline, and the far backdrop
-  (overworld mountains, cooling towers, Uranus globe) gets none.
+- Ink outlines match the emulator pixel for pixel on Direct3D 12. Two
+  exceptions: Homer's hair lines read slightly heavier, and the far backdrop
+  (overworld mountains, cooling towers, Uranus globe) gets no outlines.
 - The far backdrop is static: the text on the Uranus ring doesn't spin.
 - Some effects are missing: several particle systems, torch fire, light cones,
   water, and the crack lines on cave and cliff walls.
