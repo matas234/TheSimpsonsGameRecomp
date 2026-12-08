@@ -36,7 +36,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_bands;      // bump toon c45
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
-  float4 g_albedo_params;   // x = 1: palette texture, read texels unfiltered
+  float4 g_albedo_params;   // x = 1: palette texture, y = receives shadow, z = N.L band
 };
 
 struct BoneMat {
@@ -244,8 +244,8 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
 // flags a rim band for x 0.55: facing its key light c32 but turned away from
 // the viewer, unless c39.w turns it off or vertex red is above 0.9.
 float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
-  if (g_toon_spec.w < 1.5f || g_toon_params.w >= 0.5f || g_toon_spec.x <= 0.0f ||
-      vtx_flags.r > 0.9f) {
+  if (abs(g_toon_spec.w - 2.0f) > 0.5f || g_toon_params.w >= 0.5f ||
+      g_toon_spec.x <= 0.0f || vtx_flags.r > 0.9f) {
     return 1.0f;
   }
   float3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -272,13 +272,25 @@ float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float 
   // The G-buffer stores cast shadow as an on/off flag, so the game thresholds
   // the filtered visibility.
   float in_light = step(0.5f, ShadowVisibility(N, L, shadow_clip, world_pos));
-  float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth);
+  float shadow = (1.0f - in_light) * saturate(g_shadow_params.x * depth) *
+                 g_albedo_params.y;
   float factor = lerp(1.0f, g_cel_params.y, shadow);
-  bool uses_facing = g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
+  // The band switch comes from the draw's constants when its shader is known.
+  bool uses_facing = g_albedo_params.z > 0.5f
+                         ? g_albedo_params.z > 1.5f
+                         : g_detail_params.z <= 0.001f || g_detail_params.w > 0.5f;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
   }
   return factor;
+}
+
+// D477's highlight: V offset by c40.z along world x, reflected about N, against V.
+float Gloss(float3 N, float3 world_pos) {
+  float3 v = normalize(g_camera_pos.xyz - world_pos);
+  float3 l = normalize(v + float3(g_toon_light.x, 0.0f, 0.0f));
+  float3 r = normalize(2.0f * dot(N, l) * N - l);
+  return g_toon_spec.x * pow(max(dot(r, v), 0.0f), g_toon_spec.z);
 }
 
 // Palette cell of a UV pair, as the game's shaders pack it.
@@ -321,6 +333,9 @@ PsOutput ps_main(VsOutput input) {
     float2 det_uv = DetailUv(input.world_normal, input.world_pos, input.uv);
     float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
+  }
+  if (g_toon_spec.w > 2.5f) {
+    base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
@@ -593,6 +608,13 @@ float SampleShadowPcf(vec4 shadow_clip, float half_index) {
   return mix(1.0, vis * 0.25, clamp(g_sun_dir.w, 0.0, 1.0));
 }
 
+float Gloss(vec3 N, vec3 world_pos) {
+  vec3 v = normalize(g_camera_pos.xyz - world_pos);
+  vec3 l = normalize(v + vec3(g_toon_light.x, 0.0, 0.0));
+  vec3 r = normalize(2.0 * dot(N, l) * N - l);
+  return g_toon_spec.x * pow(max(dot(r, v), 0.0), g_toon_spec.z);
+}
+
 float PaletteCell(vec2 uv) {
   return floor(32.0 * fract(2.0 * uv.y)) * 32.0 + floor(64.0 * fract(uv.x));
 }
@@ -606,8 +628,8 @@ vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
 }
 
 float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
-  if (g_toon_spec.w < 1.5 || g_toon_params.w >= 0.5 || g_toon_spec.x <= 0.0 ||
-      vtx_flags.r > 0.9) {
+  if (abs(g_toon_spec.w - 2.0) > 0.5 || g_toon_params.w >= 0.5 ||
+      g_toon_spec.x <= 0.0 || vtx_flags.r > 0.9) {
     return 1.0;
   }
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -630,9 +652,12 @@ float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos, float depth) {
     return 1.0;
   }
   float in_light = step(0.5, ShadowVisibility(N, L, shadow_clip, world_pos));
-  float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0);
+  float shadow = (1.0 - in_light) * clamp(g_shadow_params.x * depth, 0.0, 1.0) *
+                 g_albedo_params.y;
   float factor = mix(1.0, g_cel_params.y, shadow);
-  bool uses_facing = g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
+  bool uses_facing = g_albedo_params.z > 0.5
+                         ? g_albedo_params.z > 1.5
+                         : g_detail_params.z <= 0.001 || g_detail_params.w > 0.5;
   if (uses_facing && dot(N, L) <= g_cel_params.x) {
     factor *= g_cel_params.z;
   }
@@ -700,6 +725,9 @@ void main() {
     vec2 det_uv = DetailUv(in_world_normal, in_world_pos, in_uv);
     vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
+  }
+  if (g_toon_spec.w > 2.5) {
+    base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;

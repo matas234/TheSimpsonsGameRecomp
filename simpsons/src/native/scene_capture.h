@@ -84,6 +84,10 @@ struct CapturedDrawItem {
   bool casts_shadow = true;
   // Drawn only into the sun shadow map (the game's sub_82706378 caster pass).
   bool shadow_only = false;
+  uint64_t pixel_shader = 0;  // XXH3 of the game's pixel shader microcode
+  bool receives_shadow = true;
+  int32_t facing_band = -1;  // The N.L band: 1 on, 0 off, -1 unknown
+  float gloss[4] = {};  // D477 specular: x = scale c47.x, y = power c50.x, z = c40.z
 };
 
 struct CapturedLighting {

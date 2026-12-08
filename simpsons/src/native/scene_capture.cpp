@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <rex/graphics/native_guest_renderer.h>
+#include <rex/hash.h>
 #include <rex/logging.h>
 #include <rex/ppc.h>
 #include <rex/runtime.h>
@@ -529,6 +530,70 @@ void CaptureInkId(const uint8_t* base, uint32_t device, CapturedDrawItem& item) 
   const float id = group[2] != 0.0f ? group[2] : object[0];
   InkIdFromConstant(id, item.object_id);
   item.ink_id_at_replay = t_recording_cmdbuf != 0 && id == 0.0f;
+}
+
+// XXH3 of the bound pixel shader's microcode, the hash the runtime names shaders
+// by. The shader object (device + 12684) holds its data blob at +24 and the
+// 0x102A1100 container header at +40; the header's program descriptor (offset at
+// header + 24) gives the code's offset in the blob and its size.
+uint64_t PixelShaderHash(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kPixelShaderOffset = 12684;
+  constexpr uint32_t kMaxCodeBytes = 0x10000;
+  const uint32_t shader = LoadGuestU32(base, device + kPixelShaderOffset);
+  if (!shader || !IsGuestRangeReadable(shader, 48)) {
+    return 0;
+  }
+  thread_local std::unordered_map<uint32_t, std::pair<uint32_t, uint64_t>> cache;
+  const uint32_t blob = LoadGuestU32(base, shader + 24);
+  const auto cached = cache.find(shader);
+  if (cached != cache.end() && cached->second.first == blob) {
+    return cached->second.second;
+  }
+  const uint32_t header = shader + 40;
+  const uint32_t program = LoadGuestU32(base, header + 24);
+  if (program < 36 || program > 4096 || !IsGuestRangeReadable(header + program, 8)) {
+    return 0;
+  }
+  const uint32_t code_offset = LoadGuestU32(base, header + program);
+  const uint32_t code_size = LoadGuestU32(base, header + program + 4);
+  if (!code_size || code_size > kMaxCodeBytes ||
+      !IsGuestRangeReadable(blob + code_offset, code_size)) {
+    return 0;
+  }
+  const uint64_t hash = XXH3_64bits(GuestToHost(base, blob + code_offset), code_size);
+  cache[shader] = {blob, hash};
+  return hash;
+}
+
+// The world shaders switch cast shadow and the N.L band per draw from their
+// constants; D477 also adds a specular highlight (see CLAUDE.md).
+void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
+                           CapturedDrawItem& item) {
+  constexpr uint64_t kPaletteWorld = 0x4694B841BD086307ull;
+  constexpr uint64_t kCandyWall = 0xE902670C54F23E05ull;
+  constexpr uint64_t kChocolate = 0xD47763174A0A2B92ull;
+  constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
+  item.pixel_shader = PixelShaderHash(base, device);
+  float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
+  if (!LoadPixelConstant(base, device, 40, c40) ||
+      !LoadPixelConstant(base, device, 45, c45) ||
+      !LoadPixelConstant(base, device, 46, c46) ||
+      !LoadPixelConstant(base, device, 47, c47) ||
+      !LoadPixelConstant(base, device, 50, c50)) {
+    return;
+  }
+  if (item.pixel_shader == kPaletteWorld || item.pixel_shader == kCandyWall) {
+    item.receives_shadow = c47[0] != 0.0f;
+    item.facing_band = c46[0] != 0.0f ? 1 : 0;
+  } else if (item.pixel_shader == kChocolate) {
+    item.receives_shadow = c46[0] != 0.0f;
+    item.facing_band = c45[0] != 0.0f ? 1 : 0;
+    item.gloss[0] = c47[0];
+    item.gloss[1] = c50[0];
+    item.gloss[2] = c40[2];
+  } else if (item.pixel_shader == kDetailWorld) {
+    item.receives_shadow = c47[2] > 0.5f;
+  }
 }
 
 // RB_COLOR_MASK (0x2104, device + 10460) with no RT0 channel enabled.
@@ -1271,6 +1336,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   item.prim_count = prim_count;
   item.skinned = t_active_scope.skinned;
   CaptureInkId(base, device_addr, item);
+  CaptureShaderSwitches(base, device_addr, item);
 
   // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).

@@ -148,7 +148,7 @@ struct alignas(16) DrawConstants {
   float toon_bands[4];       // bump toon c45
   float toon_params[4];      // bump toon c46
   float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
-  float albedo_params[4];    // x=1: point-sample the albedo (palette texture)
+  float albedo_params[4];    // x=1: palette texture, y=receives shadow, z=N.L band
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -285,6 +285,14 @@ void FillCharacterRimConstants(const CapturedDrawItem& item, DrawConstants& dcb)
   std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
   std::memcpy(dcb.toon_spec, item.toon_spec, sizeof(dcb.toon_spec));
   dcb.toon_spec[3] = 2.0f;
+}
+
+// D477's specular highlight: scale c47.x, power c50.x and the c40.z light offset.
+void FillGlossConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  dcb.toon_spec[0] = item.gloss[0];
+  dcb.toon_spec[2] = item.gloss[1];
+  dcb.toon_spec[3] = 3.0f;
+  dcb.toon_light[0] = item.gloss[2];
 }
 
 void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
@@ -1439,6 +1447,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
         dcb.albedo_params[0] = IsPaletteTexture(item.albedo_tex) ? 1.0f : 0.0f;
+        dcb.albedo_params[1] = item.receives_shadow ? 1.0f : 0.0f;
+        dcb.albedo_params[2] = float(item.facing_band + 1);
+        if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
+          FillGlossConstants(item, dcb);
+        }
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;

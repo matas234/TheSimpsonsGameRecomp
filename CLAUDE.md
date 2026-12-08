@@ -191,6 +191,19 @@ Shading pipeline (Land of Chocolate):
     unfiltered at mip 0, as the composite's lookup does; filtering blended
     neighbouring cells (Mob Rules lane markings came out yellow instead of
     orange). SSIM: Big Super 0.78 to 0.79-0.80, Mob Rules about +0.004.
+- Pixel shader identity: the bound shader object (`device + 12684`) holds its
+  data blob at +24 and the `0x102A1100` container header at +40; the header's
+  program descriptor (offset at header + 24) gives the code offset in the blob
+  and its size. XXH3 of that code is the runtime's shader hash
+  (`PixelShaderHash`). Literal constants (`c251`-`c255`) live in the blob, not
+  in the device's constant shadow.
+- Per-draw switches in the world shaders, read from the constant shadow
+  (`CaptureShaderSwitches`): `4694`/`E902` receive cast shadow when
+  `c47.x != 0` and use the N·L band when `c46.x != 0`; `D477` (pretzel
+  chocolate) shadow `c46.x`, band `c45.x`, and adds `c47.x max(R·V, 0)^c50.x
+  * tex.a` with R the reflection of `normalize(V + (c40.z, 0, 0))`; `E170` shadow
+  when `c47.z > c255.y` (band `c47.w >= c255.y`, literal unknown, so native keeps
+  its heuristic there).
 - Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the
   composite's `tf3`) at four ±0.5 px offsets (`c20`-`c23` × `c50.x`, loop count 4).
   With point sampling the −0.5 taps land on the pixel itself, so only the right
@@ -346,10 +359,5 @@ Differences seen in several levels:
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-5. Pretzels and the chocolate backdrop (Land of Chocolate): `E902670C54F23E05`
-   (dough, backdrop) and `D47763174A0A2B92` (chocolate) write direct color from
-   a 32x32 DXT1 `tf2`. D477 adds `c47.x * max(R.L, 0)^c50.x * tex.a` (0.23,
-   38.96, light `c36`). Each world shader has its own cast-shadow switch (E902
-   and 4694 `c47.x != 0`, D477 `c46.x != 0`, E170 `c47.z > c255.y`), off on
-   these draws, but native shadows every world draw. Native does not know a
-   draw's pixel shader yet.
+5. Pretzel dough reads about 0.55x its texture in native and 0.58x in emulated
+   (Land of Chocolate); source not found.
