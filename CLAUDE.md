@@ -181,7 +181,11 @@ Shading pipeline (Land of Chocolate):
     writes this mode with no base texture: `.y` = `(32 floor(32 frac(2 v)) +
     floor(64 frac(u))) / 1023`, so `uv0` addresses the level palette directly;
     `.w` = 0.4 in cast shadow, 0.01 lit. Native draws these meshes with their
-    material texture, which looks right; not compared texel by texel.
+    material texture, a 64×64 8:8:8:8 palette per object set (not the
+    composite's `tf2` itself, but the colors match). It reads those textures
+    unfiltered at mip 0, as the composite's lookup does; filtering blended
+    neighbouring cells (Mob Rules lane markings came out yellow instead of
+    orange). SSIM: Big Super 0.78 to 0.79-0.80, Mob Rules about +0.004.
 - Ink outlines: edge search `6116B6CC7219148B` reads the G-buffer (`tf0`, the same
   buffer as the composite's `tf3`) at eight ±0.5 px offsets (`c20`-`c27` ×
   `c50.x`). For direct-color pixels it inks where `.x` ids differ, unless either
@@ -221,7 +225,9 @@ Shading pipeline (Land of Chocolate):
 Captured with `--quick_launch_level=<id>` (ids in `simpsons/src/debug_menu.cpp`),
 native at `frame_delay=900` against emulated at about 32 s. Timed or busy levels
 (EIGHTY_BITES, COLOSSAL_DONUT, GRAND_THEFT_SCRATCHY, RHYMES_WITH_COMPLAINING) reach
-different moments in the two runs, so their SSIM says little. CHEATER never showed a
+different moments in the two runs, so their SSIM says little. Fights make
+TREEHUGGER and MOB_RULES vary too (0.80 to 0.88 between runs of one build, from
+enemy positions and HUD hints alone). CHEATER never showed a
 3D scene within 70 s and DOLPHINS never reached frame 900; both need a longer run.
 
 | Level | SSIM | Level | SSIM |
@@ -244,7 +250,7 @@ Differences seen in several levels:
 - Missing far backdrops (tree line in Neverquest, church spire in Springfield Stood
   Still, smokestacks in Grand Theft Scratchy) and the dark crack-line layer on cave
   and cliff walls (Bartman Begins, Big Super).
-- Lane markings: yellow in native, orange in emulated (Mob Rules).
+- Lane markings get ink outlines in native but not in emulated (Mob Rules).
 - Native runs sometimes show a "Connect Controller" message that emulated runs do
   not; not investigated.
 

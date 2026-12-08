@@ -145,6 +145,7 @@ struct alignas(16) DrawConstants {
   float toon_bands[4];       // bump toon c45
   float toon_params[4];      // bump toon c46
   float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
+  float albedo_params[4];    // x=1: point-sample the albedo (palette texture)
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -312,6 +313,13 @@ void BuildShadowMatrices(const CapturedLighting* lighting, FrameConstants& fcb) 
   } else {
     BuildDirectionalShadowMatrix(fcb.camera_pos, fcb.sun_dir, 20.0f, fcb.sun_view_proj);
   }
+}
+
+// Palette-mode materials carry a 64x64 8:8:8:8 palette; their UVs pick cells.
+bool IsPaletteTexture(const CapturedTextureInfo& tex) {
+  constexpr uint32_t kFormat8888 = 6;
+  return tex.valid && tex.width == 64 && tex.height == 64 &&
+         (tex.fetch[1] & 63u) == kFormat8888;
 }
 
 // The game puts only characters (48-byte skinned vertices) in its top-down
@@ -1389,6 +1397,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         }
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
+        dcb.albedo_params[0] = IsPaletteTexture(item.albedo_tex) ? 1.0f : 0.0f;
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;

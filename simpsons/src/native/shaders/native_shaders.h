@@ -36,6 +36,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_bands;      // bump toon c45
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
+  float4 g_albedo_params;   // x = 1: palette texture, read texels unfiltered
 };
 
 struct BoneMat {
@@ -296,6 +297,14 @@ float EdgeId(float2 uv1, float4 vtx_flags) {
 
 PsOutput ps_main(VsOutput input) {
   float4 texel = g_albedo.Sample(g_albedo_sampler, input.uv);
+  // The game reads its palette unfiltered (the composite's point lookup), so
+  // blending neighbouring cells would mix unrelated colors.
+  if (g_albedo_params.x > 0.5f) {
+    uint tw, th;
+    g_albedo.GetDimensions(tw, th);
+    int2 texel_pos = int2(frac(input.uv) * float2(tw, th));
+    texel = g_albedo.Load(int3(texel_pos, 0));
+  }
   float alpha = texel.a * g_base_color.a;
   if (g_object_meta.y > 0.001f && alpha < g_object_meta.y) {
     discard;
@@ -516,6 +525,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_toon_bands;
   vec4 g_toon_params;
   vec4 g_toon_spec;
+  vec4 g_albedo_params;
 };
 
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
@@ -667,6 +677,11 @@ vec3 ShadeBumpToon(vec3 base_rgb, float base_alpha) {
 
 void main() {
   vec4 texel = texture(sampler2D(g_albedo, g_albedo_sampler), in_uv);
+  if (g_albedo_params.x > 0.5) {
+    ivec2 size = textureSize(sampler2D(g_albedo, g_albedo_sampler), 0);
+    ivec2 texel_pos = ivec2(fract(in_uv) * vec2(size));
+    texel = texelFetch(sampler2D(g_albedo, g_albedo_sampler), texel_pos, 0);
+  }
   float alpha = texel.a * g_base_color.a;
   if (g_object_meta.y > 0.001 && alpha < g_object_meta.y) {
     discard;
