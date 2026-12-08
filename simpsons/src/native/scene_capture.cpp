@@ -506,6 +506,38 @@ void CaptureGlassOpacity(const uint8_t* base, uint32_t device, CapturedDrawItem&
   }
 }
 
+// c49.z can be a half (22.5), so the id is stored doubled.
+bool InkIdFromConstant(float id, uint32_t& out) {
+  if (!(id >= 0.0f && id < 65536.0f)) {
+    return false;
+  }
+  out = uint32_t(id * 2.0f + 0.5f);
+  return true;
+}
+
+// The game's G-buffer id, which its edge search compares: c49.z when set, else
+// c40.x. Many meshes share one id, so the game draws no ink between them.
+// Static command buffers do not record c40: the game sets it before each run,
+// so a recorded draw without an id takes it at replay (ink_id_at_replay).
+void CaptureInkId(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float object[4] = {};
+  float group[4] = {};
+  if (!LoadPixelConstant(base, device, 40, object) ||
+      !LoadPixelConstant(base, device, 49, group)) {
+    return;
+  }
+  const float id = group[2] != 0.0f ? group[2] : object[0];
+  InkIdFromConstant(id, item.object_id);
+  item.ink_id_at_replay = t_recording_cmdbuf != 0 && id == 0.0f;
+}
+
+// RB_COLOR_MASK (0x2104, device + 10460) with no RT0 channel enabled.
+bool ColorWritesOff(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kColorMaskOffset = 10460;
+  return IsGuestRangeReadable(device + kColorMaskOffset, 4) &&
+         (LoadGuestU32(base, device + kColorMaskOffset) & 0xFu) == 0u;
+}
+
 // Raster state from the device's register shadow: PA_SU_SC_MODE_CNTL (0x2205)
 // bit 1 culls back faces (CCW is front); RB_DEPTHCONTROL (0x2200) bit 2 writes z.
 void CaptureRasterState(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
@@ -1008,12 +1040,9 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
     return;
   }
-  // Skip stencil-mask-only draws where RB_COLOR_MASK (0x2104, device + 10460) disables RT0 writes.
-  if (IsGuestRangeReadable(device_addr + 10460u, 4)) {
-    const uint32_t color_mask = LoadGuestU32(base, device_addr + 10460u);
-    if ((color_mask & 0xFu) == 0u) {
-      return;
-    }
+  // Skip stencil-mask-only draws.
+  if (ColorWritesOff(base, device_addr)) {
+    return;
   }
   if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
       !IsGuestRangeReadable(device_addr + 1912u, 8)) {
@@ -1206,6 +1235,11 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
                            prim_count);
     return;
   }
+  // The game's depth pre-pass (return address 0x826FF588) draws the world with color
+  // writes off; drawn in color, it z-fights the real draw with a stale ink id.
+  if (ColorWritesOff(base, device_addr)) {
+    return;
+  }
 
   // Locate matching submesh descriptor in the active EA mesh section.
   uint32_t mat_index = 0;
@@ -1236,6 +1270,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
   item.start_index = start_index;
   item.prim_count = prim_count;
   item.skinned = t_active_scope.skinned;
+  CaptureInkId(base, device_addr, item);
 
   // 1. Primary clean-room lookup: read this submesh's exact diffuse albedo
   //    texture directly from its EA shader parameter block (sub_82831C18 / sub_82831A38).
@@ -1484,7 +1519,7 @@ void EndCommandBufferCapture() {
   t_recording_cmdbuf = 0;
 }
 
-void ReplayCommandBufferCapture(uint32_t cmdbuf) {
+void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t cmdbuf) {
   if (!g_capture_ready.load(std::memory_order_acquire) || ConsoleAccurateMode() ||
       !rex::graphics::IsNativeRenderActive()) {
     return;
@@ -1494,11 +1529,18 @@ void ReplayCommandBufferCapture(uint32_t cmdbuf) {
   if (it == g_cmdbuf_draws.end() || !g_cmdbufs_replayed_this_frame.insert(cmdbuf).second) {
     return;
   }
+  float object[4] = {};
+  uint32_t ink_id = 0;
+  const bool has_ink_id = LoadPixelConstant(base, device, 40, object) &&
+                          InkIdFromConstant(object[0], ink_id);
   for (const CapturedDrawItem& item : it->second) {
     if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
       return;
     }
     g_accumulating.draws.push_back(item);
+    if (item.ink_id_at_replay && has_ink_id) {
+      g_accumulating.draws.back().object_id = ink_id;
+    }
   }
 }
 
@@ -1614,7 +1656,7 @@ REX_FUNC(sub_826F4F58) {
 // D3DDevice_RunCommandBuffer(device, cmdbuf, predication).
 REX_FUNC(sub_8245C7A0) {
   if (!simpsons::ConsoleAccurateMode()) {
-    simpsons::native::ReplayCommandBufferCapture(ctx.r4.u32);
+    simpsons::native::ReplayCommandBufferCapture(base, ctx.r3.u32, ctx.r4.u32);
   }
   __imp__sub_8245C7A0(ctx, base);
 }

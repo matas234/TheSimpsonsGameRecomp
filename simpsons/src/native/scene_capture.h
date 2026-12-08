@@ -66,7 +66,7 @@ struct CapturedDrawItem {
   std::array<float, 16> world{};  // Row-major 4x4 affine world matrix
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float alpha_cutout = 0.0f;
-  uint32_t object_id = 0;
+  uint32_t object_id = 0;  // Ink id: the game's c40.x or c49.z, doubled
   uint32_t prim_type = 4;  // 4 = triangle list, 5/6 = triangle strip
   int32_t base_vertex = 0;
   uint32_t start_index = 0;
@@ -80,6 +80,7 @@ struct CapturedDrawItem {
   bool glass = false;
   bool cull_back = false;  // The game's back-face culling for this draw
   bool depth_write = false;  // RB_DEPTHCONTROL z write, honoured for blended draws
+  bool ink_id_at_replay = false;  // Recorded draw whose c40 id is set before replay
   bool casts_shadow = true;
   // Drawn only into the sun shadow map (the game's sub_82706378 caster pass).
   bool shadow_only = false;
@@ -181,7 +182,7 @@ void PublishCapturedScene();
 // and are appended to the frame each time the game replays that buffer.
 void BeginCommandBufferCapture(uint32_t cmdbuf);
 void EndCommandBufferCapture();
-void ReplayCommandBufferCapture(uint32_t cmdbuf);
+void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t cmdbuf);
 
 // Copies the most recently published complete scene into `out`. Returns true if
 // a non-empty valid scene is available.
