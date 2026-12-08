@@ -36,7 +36,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_bands;      // bump toon c45
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
-  float4 g_albedo_params;   // x = 1: palette texture, y = receives shadow, z = N.L band
+  float4 g_albedo_params;   // x = PaletteMode, y = receives shadow, z = N.L band
 };
 
 struct BoneMat {
@@ -129,6 +129,11 @@ VsOutput vs_main(VsInput input) {
   float4 wp = mul(float4(local_pos, 1.0f), g_world);
   o.world_pos = wp.xyz;
   o.clip_pos = mul(wp, g_view_proj);
+  // The sky (49EB, VS FC18) sits on the far plane, so it fills only what nothing
+  // else drew: the far backdrop behind it stays visible.
+  if (g_albedo_params.w > 1.5f) {
+    o.clip_pos.z = 0.0f;
+  }
   float3 wn = mul(float4(local_nrm, 0.0f), g_world).xyz;
   float len = length(wn);
   o.world_normal = len > 1e-5f ? (wn / len) : float3(0.0f, 1.0f, 0.0f);
@@ -294,6 +299,7 @@ float3 AddClouds(float3 sky, float2 uv) {
   return lerp(sky, far_layer.rgb, far_layer.a);
 }
 
+
 // D477's highlight: V offset by c40.z along world x, reflected about N, against V.
 float Gloss(float3 N, float3 world_pos) {
   float3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -309,11 +315,13 @@ float PaletteCell(float2 uv) {
 
 // The G-buffer fields the game's edge search reads: r = no-ink flag (vertex
 // color blue >= 0.9), g = palette mode, b = palette cell (from uv0), a = id
-// (c40.x, or c49.z when set). Direct-color shaders add the cell of the second
-// UV set to the id; it reads as zero on meshes without one.
+// (c40.x, or c49.z when set). Direct-color shaders write (id + cell of the second
+// UV set) / 2046 to a 10-bit channel, so they match a palette mesh of the same
+// id when that cell is near the id. The cell reads as zero on meshes without one.
 float4 EdgeData(float2 uv0, float2 uv1, float4 vtx_flags) {
-  bool palette = g_albedo_params.x > 0.5f;
-  float key = g_object_meta.x * 2.0f + (palette ? 1.0f : PaletteCell(uv1) * 194.0f);
+  bool palette = g_albedo_params.x > 0.5f && g_albedo_params.x < 1.5f;
+  float id = 0.5f * g_object_meta.x;  // object_meta.x is the id in 1/2046 steps
+  float key = floor((palette ? id : 0.5f * (id + PaletteCell(uv1))) + 0.5f);
   float cell = palette ? (fmod(PaletteCell(uv0), 251.0f) + 1.0f) / 255.0f : 0.0f;
   return float4(vtx_flags.b >= 0.9f ? 1.0f : 0.0f, palette ? 1.0f : 0.0f, cell,
                 (fmod(key, 251.0f) + 1.0f) / 255.0f);
@@ -346,7 +354,7 @@ PsOutput ps_main(VsOutput input) {
   if (g_toon_spec.w > 2.5f) {
     base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
   }
-  if (g_albedo_params.w > 0.5f) {
+  if (fmod(g_albedo_params.w, 2.0f) > 0.5f) {
     base_srgb = AddClouds(base_srgb, input.uv);
   }
   // Shaded in gamma space, as the game does.
@@ -459,6 +467,11 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_detail_params;
   vec4 g_detail_contrast;
   vec4 g_detail_bias;
+  vec4 g_toon_light;
+  vec4 g_toon_bands;
+  vec4 g_toon_params;
+  vec4 g_toon_spec;
+  vec4 g_albedo_params;
 };
 
 struct BoneMat {
@@ -521,6 +534,9 @@ void main() {
   vec4 wp = g_world * vec4(local_pos, 1.0);
   out_world_pos = wp.xyz;
   gl_Position = g_view_proj * wp;
+  if (g_albedo_params.w > 1.5) {
+    gl_Position.z = 0.0;
+  }
   vec3 wn = (g_world * vec4(local_nrm, 0.0)).xyz;
   float len = length(wn);
   out_world_normal = len > 1e-5 ? (wn / len) : vec3(0.0, 1.0, 0.0);
@@ -630,6 +646,7 @@ vec3 AddClouds(vec3 sky, vec2 uv) {
   return mix(sky, far_layer.rgb, far_layer.a);
 }
 
+
 float Gloss(vec3 N, vec3 world_pos) {
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
   vec3 l = normalize(v + vec3(g_toon_light.x, 0.0, 0.0));
@@ -642,8 +659,9 @@ float PaletteCell(vec2 uv) {
 }
 
 vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
-  bool palette = g_albedo_params.x > 0.5;
-  float key = g_object_meta.x * 2.0 + (palette ? 1.0 : PaletteCell(uv1) * 194.0);
+  bool palette = g_albedo_params.x > 0.5 && g_albedo_params.x < 1.5;
+  float id = 0.5 * g_object_meta.x;
+  float key = floor((palette ? id : 0.5 * (id + PaletteCell(uv1))) + 0.5);
   float cell = palette ? (mod(PaletteCell(uv0), 251.0) + 1.0) / 255.0 : 0.0;
   return vec4(vtx_flags.b >= 0.9 ? 1.0 : 0.0, palette ? 1.0 : 0.0, cell,
               (mod(key, 251.0) + 1.0) / 255.0);
@@ -751,7 +769,7 @@ void main() {
   if (g_toon_spec.w > 2.5) {
     base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
   }
-  if (g_albedo_params.w > 0.5) {
+  if (mod(g_albedo_params.w, 2.0) > 0.5) {
     base_srgb = AddClouds(base_srgb, in_uv);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
@@ -798,19 +816,21 @@ VsOut vs_fullscreen(uint id : SV_VertexID) {
   return o;
 }
 
+// The fields are 8-bit: one step (1/255) apart already counts as different.
 float Differs(float a, float b) {
-  return smoothstep(0.002f, 0.006f, abs(a - b));
+  return smoothstep(0.001f, 0.003f, abs(a - b));
 }
 
 // Edge search 6116B6CC7219148B for one neighbour. Two palette pixels with the
 // same id ink where their palette cell differs; otherwise ink needs different
 // ids. The no-ink flag on either pixel blocks it, unless this pixel is palette.
-// Id 0 is the cleared background.
+// Id 0 is the cleared background. A flag sample anywhere in the pixel counts:
+// the resolve averages it, and thin flagged lines (Homer's hair) cover part.
 float PairInk(float4 c, float4 n) {
   if (c.a < 0.002f || n.a < 0.002f) {
     return 0.0f;
   }
-  float no_flag = (1.0f - step(0.5f, c.r)) * (1.0f - step(0.5f, n.r));
+  float no_flag = (1.0f - step(0.1f, c.r)) * (1.0f - step(0.1f, n.r));
   bool c_palette = c.g > 0.5f;
   float id_diff = Differs(c.a, n.a);
   if (c_palette && n.g > 0.5f && id_diff < 0.5f) {
@@ -897,6 +917,38 @@ float InkAmount(float2 uv, float2 t, float fade) {
   return 0.075f * fade * spread;
 }
 
+// The neighbour in the 1 px cross with the least flag coverage.
+float2 LeastFlaggedNeighbour(float2 uv, float2 t) {
+  float2 offsets[4] = {float2(t.x, 0.0f), float2(-t.x, 0.0f), float2(0.0f, t.y),
+                       float2(0.0f, -t.y)};
+  float2 best = uv;
+  float best_flag = 2.0f;
+  [unroll] for (int i = 0; i < 4; ++i) {
+    float flag = g_edge.Sample(g_linear_clamp, uv + offsets[i]).r;
+    if (flag < best_flag) {
+      best_flag = flag;
+      best = uv + offsets[i];
+    }
+  }
+  return best;
+}
+
+// The game's G-buffer has one sample, so a thin flagged line (Homer's hair) is
+// there or not; the resolve mixes it with what lies behind. Unmix it against an
+// unflagged neighbour; one covered sample keeps the line, as it stays thin.
+float3 UnmixFlagged(float2 uv, float2 t, float3 color) {
+  float flag = g_edge.Sample(g_linear_clamp, uv).r;
+  if (flag < 0.1f || flag > 0.9f) {
+    return color;
+  }
+  float2 under_uv = LeastFlaggedNeighbour(uv, t);
+  if (g_edge.Sample(g_linear_clamp, under_uv).r >= 0.1f) {
+    return color;
+  }
+  float3 under = g_hdr.Sample(g_linear_clamp, under_uv).rgb;
+  return flag < 0.2f ? under : (color - (1.0f - flag) * under) / flag;
+}
+
 float4 ps_composite(VsOut input) : SV_Target0 {
   float2 uv = input.uv;
   float2 t = g_texel_size.xy;
@@ -908,7 +960,8 @@ float4 ps_composite(VsOut input) : SV_Target0 {
   if (g_texel_size.w >= 1.5f) {
     return float4(ink.xxx, 1.0f);
   }
-  return float4(lerp(saturate(hdr_px.rgb), g_ink_color.rgb, ink), 1.0f);
+  float3 color = saturate(UnmixFlagged(uv, t, hdr_px.rgb));
+  return float4(lerp(color, g_ink_color.rgb, ink), 1.0f);
 }
 )HLSL";
 
@@ -947,14 +1000,14 @@ vec4 EdgeTexel(vec2 uv) {
 }
 
 float Differs(float a, float b) {
-  return smoothstep(0.002, 0.006, abs(a - b));
+  return smoothstep(0.001, 0.003, abs(a - b));
 }
 
 float PairInk(vec4 c, vec4 n) {
   if (c.a < 0.002 || n.a < 0.002) {
     return 0.0;
   }
-  float no_flag = (1.0 - step(0.5, c.r)) * (1.0 - step(0.5, n.r));
+  float no_flag = (1.0 - step(0.1, c.r)) * (1.0 - step(0.1, n.r));
   bool c_palette = c.g > 0.5;
   float id_diff = Differs(c.a, n.a);
   if (c_palette && n.g > 0.5 && id_diff < 0.5) {
@@ -1028,6 +1081,38 @@ float InkAmount(vec2 uv, vec2 t, float fade) {
   return 0.075 * fade * spread;
 }
 
+float EdgeFlag(vec2 uv) {
+  return texture(sampler2D(g_tex[1], g_linear_clamp), uv).r;
+}
+
+vec2 LeastFlaggedNeighbour(vec2 uv, vec2 t) {
+  vec2 offsets[4] = vec2[4](vec2(t.x, 0.0), vec2(-t.x, 0.0), vec2(0.0, t.y),
+                            vec2(0.0, -t.y));
+  vec2 best = uv;
+  float best_flag = 2.0;
+  for (int i = 0; i < 4; ++i) {
+    float flag = EdgeFlag(uv + offsets[i]);
+    if (flag < best_flag) {
+      best_flag = flag;
+      best = uv + offsets[i];
+    }
+  }
+  return best;
+}
+
+vec3 UnmixFlagged(vec2 uv, vec2 t, vec3 color) {
+  float flag = EdgeFlag(uv);
+  if (flag < 0.1 || flag > 0.9) {
+    return color;
+  }
+  vec2 under_uv = LeastFlaggedNeighbour(uv, t);
+  if (EdgeFlag(under_uv) >= 0.1) {
+    return color;
+  }
+  vec3 under = texture(sampler2D(g_tex[0], g_linear_clamp), under_uv).rgb;
+  return flag < 0.2 ? under : (color - (1.0 - flag) * under) / flag;
+}
+
 void main() {
   vec2 uv = in_uv;
   vec2 t = g_texel_size.xy;
@@ -1042,7 +1127,8 @@ void main() {
     out_color = vec4(vec3(ink), 1.0);
     return;
   }
-  out_color = vec4(mix(clamp(hdr_px.rgb, 0.0, 1.0), g_ink_color.rgb, ink), 1.0);
+  vec3 color = clamp(UnmixFlagged(uv, t, hdr_px.rgb), 0.0, 1.0);
+  out_color = vec4(mix(color, g_ink_color.rgb, ink), 1.0);
 }
 )GLSL";
 

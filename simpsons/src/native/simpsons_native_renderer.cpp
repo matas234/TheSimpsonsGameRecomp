@@ -148,8 +148,9 @@ struct alignas(16) DrawConstants {
   float toon_bands[4];       // bump toon c45
   float toon_params[4];      // bump toon c46
   float toon_spec[4];        // x=c47.x, y=c47.y, z=c50.x, w=1 bump toon, 2 character
-  float albedo_params[4];    // x=1: palette texture, y=receives shadow, z=N.L band,
-                             // w=1: sky cloud layers (UV offsets in toon_light)
+  float albedo_params[4];    // x=PaletteMode, y=receives shadow, z=N.L band,
+                             // w: +1 sky cloud layers (UV offsets in toon_light),
+                             // +2 sky, drawn on the far plane
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -332,6 +333,19 @@ bool IsPaletteTexture(const CapturedTextureInfo& tex) {
   constexpr uint32_t kFormat8888 = 6;
   return tex.valid && tex.width == 64 && tex.height == 64 &&
          (tex.fetch[1] & 63u) == kFormat8888;
+}
+
+// albedo_params.x: 1 for a palette texture in a palette-mode shader, 2 when a
+// direct-color shader (E170, E902: G-buffer .w >= 0.6) samples one.
+float PaletteMode(const CapturedDrawItem& item) {
+  constexpr uint64_t kMainWorld = 0xE170B95B0BC27F3Cull;
+  constexpr uint64_t kShadowedWorld = 0xE902670C54F23E05ull;
+  if (!IsPaletteTexture(item.albedo_tex)) {
+    return 0.0f;
+  }
+  const bool direct =
+      item.pixel_shader == kMainWorld || item.pixel_shader == kShadowedWorld;
+  return direct ? 2.0f : 1.0f;
 }
 
 // The game puts only characters (48-byte skinned vertices) in its top-down
@@ -1450,7 +1464,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         }
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
-        dcb.albedo_params[0] = IsPaletteTexture(item.albedo_tex) ? 1.0f : 0.0f;
+        dcb.albedo_params[0] = PaletteMode(item);
         dcb.albedo_params[1] = item.receives_shadow ? 1.0f : 0.0f;
         dcb.albedo_params[2] = float(item.facing_band + 1);
         if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
@@ -1464,6 +1478,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           dcb.albedo_params[3] = cloud_views[0] && cloud_views[1] ? 1.0f : 0.0f;
           std::memcpy(dcb.toon_light, item.cloud_uv, sizeof(dcb.toon_light));
         }
+        if (item.sky_clouds) dcb.albedo_params[3] += 2.0f;
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;
