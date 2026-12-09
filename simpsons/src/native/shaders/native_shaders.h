@@ -381,7 +381,9 @@ PsOutput ps_main(VsOutput input) {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * input.vtx_flags.a;
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
-  o.edge_data = EdgeData(input.uv, input.uv1, input.vtx_flags);
+  // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
+  o.edge_data = g_albedo_params.w > 1.5f ? 0.0f : EdgeData(input.uv, input.uv1,
+                                                          input.vtx_flags);
   return o;
 }
 )HLSL";
@@ -799,7 +801,9 @@ void main() {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * in_vtx_flags.a;
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
-  out_edge_data = EdgeData(in_uv, in_uv1, in_vtx_flags);
+  // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
+  out_edge_data = g_albedo_params.w > 1.5 ? vec4(0.0)
+                                          : EdgeData(in_uv, in_uv1, in_vtx_flags);
 }
 )GLSL";
 
@@ -839,16 +843,18 @@ float Differs(float a, float b) {
 // Edge search 6116B6CC7219148B for one neighbour. Two palette pixels with the
 // same id ink where their palette cell differs; otherwise ink needs different
 // ids. The no-ink flag on either pixel blocks it, unless this pixel is palette.
-// Id 0 is the cleared background. A flag sample anywhere in the pixel counts:
-// the resolve averages it, and thin flagged lines (Homer's hair) cover part.
+// Id 0 is the cleared background, which the game clears to palette mode. A flag
+// sample anywhere in the pixel counts: the resolve averages it, and thin flagged
+// lines (Homer's hair) cover part.
+bool IsPalette(float4 e) {
+  return e.g > 0.5f || e.a < 0.002f;
+}
+
 float PairInk(float4 c, float4 n) {
-  if (c.a < 0.002f || n.a < 0.002f) {
-    return 0.0f;
-  }
   float no_flag = (1.0f - step(0.1f, c.r)) * (1.0f - step(0.1f, n.r));
-  bool c_palette = c.g > 0.5f;
+  bool c_palette = IsPalette(c);
   float id_diff = Differs(c.a, n.a);
-  if (c_palette && n.g > 0.5f && id_diff < 0.5f) {
+  if (c_palette && IsPalette(n) && id_diff < 0.5f) {
     return no_flag * Differs(c.b, n.b);
   }
   return id_diff * (c_palette ? 1.0f : no_flag);
@@ -915,6 +921,16 @@ float InkAmount(float2 uv, float2 t, float fade) {
   return 0.075f * fade * spread;
 }
 
+// The game draws its sky after the composite and skips the edge search's pixels
+// (49EB reads that buffer on tf3), so on the background a line is solid black at
+// any distance and has no shoulder.
+float SceneInk(float2 uv, float2 t, float center_fade) {
+  if (EdgeTexel(uv).a < 0.002f) {
+    return step(0.5f, EdgeAt(uv, t));
+  }
+  return InkAmount(uv, t, InkFade(center_fade, uv, t));
+}
+
 // The neighbour in the 1 px cross with the least flag coverage.
 float2 LeastFlaggedNeighbour(float2 uv, float2 t) {
   float2 offsets[4] = {float2(t.x, 0.0f), float2(-t.x, 0.0f), float2(0.0f, t.y),
@@ -954,7 +970,7 @@ float4 ps_composite(VsOut input) : SV_Target0 {
   if (g_texel_size.w > 0.5f && g_texel_size.w < 1.5f) {
     return float4(g_edge.Sample(g_linear_clamp, uv).rgb, 1.0f);
   }
-  float ink = saturate(InkAmount(uv, t, InkFade(hdr_px.a, uv, t)) * g_texel_size.z);
+  float ink = saturate(SceneInk(uv, t, hdr_px.a) * g_texel_size.z);
   if (g_texel_size.w >= 1.5f) {
     return float4(ink.xxx, 1.0f);
   }
@@ -1003,14 +1019,15 @@ float Differs(float a, float b) {
   return smoothstep(0.001, 0.003, abs(a - b));
 }
 
+bool IsPalette(vec4 e) {
+  return e.g > 0.5 || e.a < 0.002;
+}
+
 float PairInk(vec4 c, vec4 n) {
-  if (c.a < 0.002 || n.a < 0.002) {
-    return 0.0;
-  }
   float no_flag = (1.0 - step(0.1, c.r)) * (1.0 - step(0.1, n.r));
-  bool c_palette = c.g > 0.5;
+  bool c_palette = IsPalette(c);
   float id_diff = Differs(c.a, n.a);
-  if (c_palette && n.g > 0.5 && id_diff < 0.5) {
+  if (c_palette && IsPalette(n) && id_diff < 0.5) {
     return no_flag * Differs(c.b, n.b);
   }
   return id_diff * (c_palette ? 1.0 : no_flag);
@@ -1063,6 +1080,13 @@ float InkAmount(vec2 uv, vec2 t, float fade) {
   return 0.075 * fade * spread;
 }
 
+float SceneInk(vec2 uv, vec2 t, float center_fade) {
+  if (EdgeTexel(uv).a < 0.002) {
+    return step(0.5, EdgeAt(uv, t));
+  }
+  return InkAmount(uv, t, InkFade(center_fade, uv, t));
+}
+
 float EdgeFlag(vec2 uv) {
   return texture(sampler2D(g_tex[1], g_linear_clamp), uv).r;
 }
@@ -1103,8 +1127,7 @@ void main() {
     out_color = vec4(texture(sampler2D(g_tex[1], g_linear_clamp), uv).rgb, 1.0);
     return;
   }
-  float fade = InkFade(hdr_px.a, uv, t);
-  float ink = clamp(InkAmount(uv, t, fade) * g_texel_size.z, 0.0, 1.0);
+  float ink = clamp(SceneInk(uv, t, hdr_px.a) * g_texel_size.z, 0.0, 1.0);
   if (g_texel_size.w >= 1.5) {
     out_color = vec4(vec3(ink), 1.0);
     return;
