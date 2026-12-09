@@ -56,7 +56,7 @@ python tools/bench/native_parity_bench.py \
 - Visual checks: `native_parity_bench.run_live_3d_case(..., frame_delay=900)` and
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
-  different camera. Current SSIM native vs emulated: about 0.910.
+  different camera. Current SSIM native vs emulated: about 0.964.
 - The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
   anything under `tools/rexglue-sdk`, copy
   `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
@@ -204,17 +204,22 @@ Shading pipeline (Land of Chocolate):
   a static command buffer, so native refreshes the scroll from the live `c22.x` on
   each replay. Native binds the layers at `t4`/`t5` (Vulkan binding 20).
 - Sky and far backdrop: `FC18` writes `z = w`, so the sky lies on the far plane.
-  `49EB` also discards where `tf3` is set, read at the screen position mapped
-  through `c23`. At draw time `c23 = (0, 0, 1, 1)`, so `tf3` is a screen-space mask
-  of the far backdrop (overworld mountains, cooling towers, the Uranus globe),
-  not a panorama; material slot 27 holds only a placeholder, and binding it cut a
-  fixed shape out of the sky. Native gets the same result by drawing the sky with
-  clip `z = 0` (reversed-Z far plane, `albedo_params.w` +2), so the sky fills only
-  pixels nothing else covered. Before this the sky dome hid the backdrop
-  (`docs/images/overworld-backdrop-native.png` shows it drawn). Two differences
-  remain: the backdrop gets no ink in native but has outlines in emulated, and
-  the text on the Uranus ring spins in emulated, so the backdrop is animated
-  (UV scroll or a moving mesh, not found yet); native draws it still.
+  Native draws the sky with clip `z = 0` (reversed-Z far plane,
+  `albedo_params.w` +2), so it fills only pixels nothing else covered; before
+  that the sky dome hid the far backdrop (overworld mountains, cooling towers,
+  the Uranus globe; `docs/images/overworld-backdrop-native.png`).
+- Sky and ink (verified with a per-draw log of Treehugger): the game draws `49EB`
+  after the edge search, its blur and the composite. Its `tf3` (screen position
+  through `c23 = (0, 0, 1, 1)`) is the edge search's resolved output, so the sky
+  skips the edge pixels. Earlier notes called `tf3` a backdrop mask; material
+  slot 27 is only a placeholder. The cleared G-buffer composites to pure black
+  and counts as palette mode with id 0, so it inks against any object whatever
+  its flags. Silhouettes against the sky (roofs, trees, mountains) therefore get
+  a solid black 1 px line on the background side at any distance, with no
+  shoulder. Native writes the cleared edge value for the sky, treats id 0 as
+  palette in the edge rule, and inks background pixels solid (`SceneInk`).
+  Still open: the text on the Uranus ring spins in emulated, so the backdrop
+  is animated (UV scroll or a moving mesh, not found yet); native draws it still.
 - Per-draw switches in the world shaders, read from the constant shadow
   (`CaptureShaderSwitches`): `4694`/`E902` receive cast shadow when
   `c47.x != 0` and use the N·L band when `c46.x != 0`; `D477` (pretzel
@@ -415,7 +420,7 @@ Differences seen in several levels:
    keeps sample 0 off-centre.
 4. APT/Flash 2D HUD pieces (checklist icon, glow) and truncated objective text
    after inline button icons (`sub_826BE8C0`).
-5. Far backdrop: ink outlines and the spinning Uranus ring text (see the sky
+5. Far backdrop: the spinning Uranus ring text (see the sky
    notes).
 6. 3D particles, billboards, water. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
