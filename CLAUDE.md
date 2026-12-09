@@ -357,6 +357,18 @@ Shading pipeline (Land of Chocolate):
   `sub_8276A820`) or every pass after the composite left the emulated Mob Rules
   frame unchanged, so neither of them draws the remaining paleness of far
   buildings.
+- Water (Big Super): pixel shader `D7A9826BB002FEE6`, VS `622AD09352ED2366`,
+  normal alpha blend, found by skipping shaders in emulated. Two layers, `tf0`
+  at `uv * c46.xy + off.xy` and `tf1` at `uv * c46.zw + off.zw` (VS constants),
+  with `off = c47 t + c45 (sin, cos, sin, cos)(2 pi c43 t)` and `t = c22.x`.
+  PS `c42.x` picks the mix (`a0 = tf0.a c42.y`, `a1 = tf1.a c42.z`): below 0.5
+  `a0 t0 + (1 - a0) a1 t1`, below 1.5 `a0 t0 + a1 t1`, below 2.5 (foam)
+  `a0 t0 tf0(uv1) + max(c42.z (tf1.a(2 uv0) + tf1.a(2 uv1)) - 1, 0)`, else `t0`.
+  Color `saturate(mix * c42.w)`, alpha = vertex alpha. Big Super's meshes use
+  `c42.x` 0, 1.8 and 2. The VS also pushes vertices along the normal by
+  `c44.x sin(2 pi t c44.y x) + c44.z cos(2 pi t c44.w z)` (object space, at
+  most about 0.05); native ports the rest (`WaterColor`, layers on `t4`/`t5`)
+  but not this wave.
 
 ## Other levels (sweep of 2026-12-08, after the palette change)
 
@@ -392,8 +404,7 @@ Differences seen in several levels:
   Treehugger still get ink.
 - Far buildings are still slightly paler in emulated (Mob Rules) after the ink
   fade; source not found (see "Not fog" above).
-- Missing effects: particles, torch fire, light cones (Bartman Begins), the water
-  shader (Big Super), dust.
+- Missing effects: particles, torch fire, light cones (Bartman Begins), dust.
 - Far backdrops were hidden by the sky dome; the overworld's now draw (see the
   sky notes). Not rechecked: the tree line in Neverquest, the church spire in
   Springfield Stood Still and the smokestacks in Grand Theft Scratchy. The dark
@@ -444,7 +455,7 @@ Differences seen in several levels:
    after inline button icons (`sub_826BE8C0`).
 5. Far backdrop: the spinning Uranus ring text (see the sky
    notes).
-6. 3D particles, billboards, water. Particles from
+6. 3D particles and billboards. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
    `docs/native-particles.md`. `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space

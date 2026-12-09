@@ -603,6 +603,36 @@ void CaptureSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& it
   ScrollSkyClouds(base, device, item);
 }
 
+// The water's vertex shader (622A) offsets uv0 * c46 by c47 * c22.x plus a wobble
+// c45 * sin(2 pi c43 c22.x) in x and z, cos in y and w. Refreshed on replay too.
+void ScrollWater(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float clock[4] = {};
+  if (!LoadVertexConstant(base, device, 22, clock)) {
+    return;
+  }
+  constexpr float kTwoPi = 6.28318531f;
+  for (int i = 0; i < 4; ++i) {
+    const float phase = std::fmod(item.water_wobble_rate[i] * clock[0], 1.0f) * kTwoPi;
+    const float wobble = i % 2 == 0 ? std::sin(phase) : std::cos(phase);
+    item.water_uv[i] =
+        std::fmod(item.water_scroll[i] * clock[0], 1.0f) + item.water_wobble[i] * wobble;
+  }
+}
+
+void CaptureWater(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  if (!LoadVertexConstant(base, device, 43, item.water_wobble_rate) ||
+      !LoadVertexConstant(base, device, 45, item.water_wobble) ||
+      !LoadVertexConstant(base, device, 46, item.water_scale) ||
+      !LoadVertexConstant(base, device, 47, item.water_scroll) ||
+      !LoadPixelConstant(base, device, 42, item.water_params) ||
+      !CaptureTextureFromDeviceSlot(base, device, 0, item.cloud_tex[0]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 1, item.cloud_tex[1])) {
+    return;
+  }
+  item.water = true;
+  ScrollWater(base, device, item);
+}
+
 // The world shaders switch cast shadow and the N.L band per draw from their
 // constants; D477 also adds a specular highlight (see CLAUDE.md).
 void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
@@ -612,9 +642,14 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   constexpr uint64_t kChocolate = 0xD47763174A0A2B92ull;
   constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
   constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
+  constexpr uint64_t kWater = 0xD7A9826BB002FEE6ull;
   item.pixel_shader = PixelShaderHash(base, device);
   if (item.pixel_shader == kSky) {
     CaptureSkyClouds(base, device, item);
+    return;
+  }
+  if (item.pixel_shader == kWater) {
+    CaptureWater(base, device, item);
     return;
   }
   float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
@@ -1518,6 +1553,11 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
     item.base_color[2] = 0.50f + 0.35f * float((h >> 16) & 0xFF) / 255.0f;
     if (item.base_color[3] <= 0.0f) item.base_color[3] = 1.0f;
   }
+  if (item.water) {  // Opacity is vertex alpha alone; the layers carry the color.
+    item.is_transparent = true;
+    item.alpha_cutout = 0.0f;
+    item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
+  }
 
   const bool has_skin_palette = t_active_scope.skinned &&
                                 t_last_skin_palette.atomic == t_active_scope.atomic &&
@@ -1725,6 +1765,9 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
     g_accumulating.draws.push_back(item);
     if (item.sky_clouds) {
       ScrollSkyClouds(base, device, g_accumulating.draws.back());
+    }
+    if (item.water) {
+      ScrollWater(base, device, g_accumulating.draws.back());
     }
     if (item.ink_id_at_replay && has_ink_id) {
       g_accumulating.draws.back().object_id = ink_id;

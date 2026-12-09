@@ -298,6 +298,13 @@ void FillGlossConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
   dcb.toon_light[0] = item.gloss[2];
 }
 
+void FillWaterConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.toon_light, item.water_uv, sizeof(dcb.toon_light));
+  std::memcpy(dcb.toon_bands, item.water_scale, sizeof(dcb.toon_bands));
+  std::memcpy(dcb.toon_params, item.water_params, sizeof(dcb.toon_params));
+  dcb.toon_spec[3] = 4.0f;
+}
+
 void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
                                   float half_extent, float out_vp[16]);
 
@@ -1511,6 +1518,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           std::memcpy(dcb.toon_light, item.cloud_uv, sizeof(dcb.toon_light));
         }
         if (item.sky_clouds) dcb.albedo_params[3] += 2.0f;
+        if (item.water && item.cloud_tex[0].valid && item.cloud_tex[1].valid) {
+          cloud_views[0] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[0]);
+          cloud_views[1] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[1]);
+          if (cloud_views[0] && cloud_views[1]) FillWaterConstants(item, dcb);
+        }
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;
         if (apply_skin) ++skinned_draws;

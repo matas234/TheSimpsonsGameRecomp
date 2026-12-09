@@ -92,7 +92,15 @@ struct CapturedDrawItem {
   int32_t facing_band = -1;  // The N.L band: 1 on, 0 off, -1 unknown
   float gloss[4] = {};  // D477 specular: x = scale c47.x, y = power c50.x, z = c40.z
   bool sky_clouds = false;  // 49EB sky: two scrolling cloud layers over the base
-  CapturedTextureInfo cloud_tex[2];
+  CapturedTextureInfo cloud_tex[2];  // Sky cloud layers, or the water's tf0 and tf1
+  // D7A9 water: two scrolling layers. Per layer pair xy = layer 0, zw = layer 1.
+  bool water = false;
+  float water_params[4] = {};       // PS c42: mode, layer alpha scales, gain
+  float water_scale[4] = {};        // VS c46: uv0 scale
+  float water_scroll[4] = {};       // VS c47: UV scroll per clock unit
+  float water_wobble[4] = {};       // VS c45: wobble amplitude
+  float water_wobble_rate[4] = {};  // VS c43: wobble cycles per clock unit
+  float water_uv[4] = {};           // UV offsets at this frame
   float cloud_speed[4] = {};  // UV scroll per clock unit (VS c46): xy near, zw far
   float cloud_uv[4] = {};     // UV offsets of the cloud layers at this frame
 };

@@ -322,6 +322,32 @@ float3 AddClouds(float3 sky, float2 uv) {
   return lerp(sky, far_layer.rgb, far_layer.a);
 }
 
+bool IsWater() { return abs(g_toon_spec.w - 4.0f) < 0.5f; }
+
+// The water shader (D7A9826BB002FEE6): layers t0, t1 at uv * toon_bands +
+// toon_light; toon_params is its c42 (x mode, y and z layer alpha scales, w gain).
+float3 WaterColor(float2 uv) {
+  float2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
+  float2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
+  float4 t0 = g_clouds[0].Sample(g_albedo_sampler, uv0);
+  float4 t1 = g_clouds[1].Sample(g_albedo_sampler, uv1);
+  float a0 = t0.a * g_toon_params.y;
+  float a1 = t1.a * g_toon_params.z;
+  float3 color = t0.rgb;
+  if (g_toon_params.x < 0.5f) {
+    color = a0 * t0.rgb + (1.0f - a0) * a1 * t1.rgb;
+  } else if (g_toon_params.x < 1.5f) {
+    color = a0 * t0.rgb + a1 * t1.rgb;
+  } else if (g_toon_params.x < 2.5f) {
+    // Foam: layer 0 at both UV sets, plus layer 1's alpha at twice each.
+    float3 t0_second = g_clouds[0].Sample(g_albedo_sampler, uv1).rgb;
+    float foam = g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv0).a +
+                 g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv1).a;
+    color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0f, 0.0f);
+  }
+  return saturate(color * g_toon_params.w);
+}
+
 
 // D477's highlight: V offset by c40.z along world x, reflected about N, against V.
 float Gloss(float3 N, float3 world_pos) {
@@ -383,7 +409,7 @@ PsOutput ps_main(VsOutput input) {
     float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
-  if (g_toon_spec.w > 2.5f) {
+  if (abs(g_toon_spec.w - 3.0f) < 0.5f) {
     base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
   }
   if (fmod(g_albedo_params.w, 2.0f) > 0.5f) {
@@ -404,6 +430,10 @@ PsOutput ps_main(VsOutput input) {
   float ink_fade = saturate(g_shadow_params.y * depth);
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * input.vtx_flags.a;
+  if (IsWater()) {
+    final_rgb = WaterColor(input.uv);
+    blend_alpha = saturate(input.vtx_flags.a);
+  }
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
   o.edge_data = g_albedo_params.w > 1.5f ? 0.0f : EdgeData(input.uv, input.uv1,
@@ -692,6 +722,32 @@ vec3 AddClouds(vec3 sky, vec2 uv) {
   return mix(sky, far_layer.rgb, far_layer.a);
 }
 
+bool IsWater() { return abs(g_toon_spec.w - 4.0) < 0.5; }
+
+vec4 WaterLayer0(vec2 uv) { return texture(sampler2D(g_clouds[0], g_albedo_sampler), uv); }
+
+vec4 WaterLayer1(vec2 uv) { return texture(sampler2D(g_clouds[1], g_albedo_sampler), uv); }
+
+vec3 WaterColor(vec2 uv) {
+  vec2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
+  vec2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
+  vec4 t0 = WaterLayer0(uv0);
+  vec4 t1 = WaterLayer1(uv1);
+  float a0 = t0.a * g_toon_params.y;
+  float a1 = t1.a * g_toon_params.z;
+  vec3 color = t0.rgb;
+  if (g_toon_params.x < 0.5) {
+    color = a0 * t0.rgb + (1.0 - a0) * a1 * t1.rgb;
+  } else if (g_toon_params.x < 1.5) {
+    color = a0 * t0.rgb + a1 * t1.rgb;
+  } else if (g_toon_params.x < 2.5) {
+    vec3 t0_second = WaterLayer0(uv1).rgb;
+    float foam = WaterLayer1(2.0 * uv0).a + WaterLayer1(2.0 * uv1).a;
+    color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0, 0.0);
+  }
+  return clamp(color * g_toon_params.w, 0.0, 1.0);
+}
+
 
 float Gloss(vec3 N, vec3 world_pos) {
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -824,7 +880,7 @@ void main() {
     vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
-  if (g_toon_spec.w > 2.5) {
+  if (abs(g_toon_spec.w - 3.0) < 0.5) {
     base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
   }
   if (mod(g_albedo_params.w, 2.0) > 0.5) {
@@ -843,6 +899,10 @@ void main() {
   float ink_fade = clamp(g_shadow_params.y * depth, 0.0, 1.0);
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * in_vtx_flags.a;
+  if (IsWater()) {
+    final_rgb = WaterColor(in_uv);
+    blend_alpha = clamp(in_vtx_flags.a, 0.0, 1.0);
+  }
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
   out_edge_data = g_albedo_params.w > 1.5 ? vec4(0.0)
