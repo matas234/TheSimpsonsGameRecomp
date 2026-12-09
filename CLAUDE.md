@@ -174,7 +174,9 @@ Shading pipeline (Land of Chocolate):
   projected along the dominant vertex normal (z wins, then y, else x → `(y, z)`)
   when VS `c46.w > 0.5`. The EA block parameters `0xC0852CFE`, `0x72EAB412`,
   `0x73EAB412` equal `c47`, `c46`, `c45`; `c49.w` comes from the pixel constant
-  shadow at draw time.
+  shadow at draw time. `c47.z` is the cast-shadow switch, not the detail
+  strength: the hub street hedge has `c47 = (2, 2, 0, 1)` and still shows its
+  leaf detail. Native used to drop the detail layer when `c47.z` was 0.
 - Bump toon (`E1C255A88844EA9B`, the cobbles): tangent-space normal map on `tf3`
   (`n = normalize(n.x T + n.y cross(N, T) + c46.x n.z N)`, vertex tangent T), its
   own light vector `c44` (`(5, -300, -250)` for the plaza; the sun `c36` when
@@ -404,6 +406,9 @@ Differences seen in several levels:
 ## Debugging techniques that work
 
 - `--dump_shaders=<dir>` writes microcode disassembly (`*.ucode.frag/.vert`).
+- To return to one spot across launches: the debug menu's Teleport page has
+  "Save position" (writes `teleport_position` to the config) and "Go to saved
+  position" (cheats on).
 - Per-draw GPU state: add a temporary block in `D3D12CommandProcessor::IssueDraw`
   (it sees all draws). Write to a file with `fprintf`; `REXLOG_*` lines from that
   path get dropped.
@@ -446,7 +451,20 @@ Differences seen in several levels:
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-7. Pretzels (Land of Chocolate), shading now matches; two color differences
+7. Springfield hub street (`SPR_HUB`, debug menu teleport to
+   `-44.65, -0.00, 22.05`): native draws two things lighter than emulated.
+   - The streak lines on City Hall's blue windows are white in native and a
+     darker grey in emulated.
+   - The lamppost pole and arm are lighter in native.
+   A native pick puts both in one `4694` draw with a 64×64 material texture
+   (the lamp base is a separate `4694` draw; the window panes are `E902`).
+   Skipping `4694` in emulated blacks out the lamppost and several building
+   fronts, so the game draws them with `4694` too. Cause not found. Untested
+   lead: native samples the whole 64×64 material texture at `uv0`, while the
+   composite looks up only texels 0-31 and gets the palette half from the
+   0.25 bit of `.z`; check which cells these draws hit and what the composite
+   returns for them.
+8. Pretzels (Land of Chocolate), shading now matches; two color differences
    remain. Check them against what the emulator really does before porting:
    - The beige dough is slightly green in native: about (120, 112, 72) against
      (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and

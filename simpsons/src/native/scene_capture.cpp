@@ -425,13 +425,14 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       if (w1 == 0xC0852CFEu) {
         const float f0 = LoadGuestFloat(base, w2 + 0);
         const float f1 = LoadGuestFloat(base, w2 + 4);
-        const float f2 = LoadGuestFloat(base, w2 + 8);
         const float f3 = LoadGuestFloat(base, w2 + 12);
-        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f2) && IsFinite(f3) &&
-            std::fabs(f0) > 1e-4f && std::fabs(f1) > 1e-4f && f2 > 1e-4f) {
+        // c47.z is E170's cast-shadow switch, not the detail strength (c49.w,
+        // read at draw time), so a zero there still has a detail layer.
+        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f3) && std::fabs(f0) > 1e-4f &&
+            std::fabs(f1) > 1e-4f) {
           item.detail_params[0] = f0;
           item.detail_params[1] = f1;
-          item.detail_params[2] = f2;
+          item.detail_params[2] = 1.0f;
           item.detail_params[3] = f3;
           has_detail_params = true;
         }

@@ -52,6 +52,9 @@ REXCVAR_DECLARE(std::string, quick_launch_level);
 REXCVAR_DEFINE_BOOL(cheats, false, "Game",
                     "Turn on the debug menu's cheats (god mode, spawning, speed, unlocks, "
                     "character swaps); achievements unlocked meanwhile are marked");
+REXCVAR_DEFINE_STRING(teleport_position, "", "Game",
+                      "World position \"x, y, z\" the debug menu's \"Go to saved position\" "
+                      "moves the family to; \"Save position\" sets it");
 
 // physics_step.cpp: the Havok world the game last stepped.
 uint32_t HavokWorld();
@@ -489,8 +492,60 @@ void CharactersPage(Frame& f, List& list) {
   }
 }
 
+// The family in a row from the first player's new position.
+void MoveFamilyTo(PPCContext& ctx, uint8_t* base, const std::array<float, 3>& position) {
+  float offset = 0;
+  for (const auto& player : players::List(base)) {
+    auto at = position;
+    at[0] += offset;
+    players::MoveTo(ctx, base, player, at);
+    offset += 1.5f;
+  }
+}
+
+std::optional<std::array<float, 3>> ParsePosition(const std::string& text) {
+  std::array<float, 3> position{};
+  if (std::sscanf(text.c_str(), " %f , %f , %f", &position[0], &position[1], &position[2]) != 3)
+    return std::nullopt;
+  return position;
+}
+
+std::string FormatPosition(const std::array<float, 3>& position) {
+  return fmt::format("{:.2f}, {:.2f}, {:.2f}", position[0], position[1], position[2]);
+}
+
+void SavePosition(const std::array<float, 3>& position) {
+  const std::string text = FormatPosition(position);
+  rex::cvar::SetFlagByName("teleport_position", text);
+  if (!debug_menu::g_config.empty())
+    rex::cvar::SaveConfigPatch(debug_menu::g_config, {{"teleport_position", text}});
+  REXLOG_INFO("[debug-menu] saved position {}", text);
+}
+
+void PositionRows(Frame& f, List& list) {
+  const auto family = players::List(f.base);
+  if (family.empty())
+    return;
+  const auto current = family.front().position;
+  list.Info("Position", FormatPosition(current));
+  if (list.Action("Save position", "Keeps x, y, z in the config, also across launches", true)) {
+    SavePosition(current);
+    Status("Position saved");
+  }
+  const auto saved = ParsePosition(REXCVAR_GET(teleport_position));
+  if (!saved)
+    return;
+  if (list.Action("Go to saved position", "Or start with --teleport_position=\"x, y, z\"", true,
+                  FormatPosition(*saved))) {
+    RunOnGameThread([position = *saved](PPCContext& ctx, uint8_t* base) {
+      MoveFamilyTo(ctx, base, position);
+    });
+    Status("Whoosh!");
+  }
+}
+
 void TeleportPage(Frame& f, List& list) {
-  (void)f;
+  PositionRows(f, list);
   if (list.Action("Bring the family together", "Everyone next to the first player", true)) {
     RunOnGameThread([](PPCContext& ctx, uint8_t* base) {
       const auto list = players::List(base);
@@ -524,14 +579,7 @@ void TeleportPage(Frame& f, List& list) {
     if (g_spots[i].saved) {
       if (list.Action(fmt::format("Go to spot {}", i + 1), "Whoosh!", true)) {
         RunOnGameThread([i](PPCContext& ctx, uint8_t* base) {
-          const auto list = players::List(base);
-          float offset = 0;
-          for (const auto& player : list) {
-            auto position = g_spots[i].position;
-            position[0] += offset;
-            players::MoveTo(ctx, base, player, position);
-            offset += 1.5f;
-          }
+          MoveFamilyTo(ctx, base, g_spots[i].position);
         });
         Status("Whoosh!");
       }
