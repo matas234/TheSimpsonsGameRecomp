@@ -1330,6 +1330,75 @@ void RecordShadowCasterDraw(const uint8_t* base, uint32_t device_addr,
   }
 }
 
+// The character vertex shader (5DB96C8D02C3ABAF) adds up to six morph targets
+// (mouth and face shapes) to the position before skinning when VS c39.w is set.
+// Weights are c38.xyzw and c39.xy; each target is a big-endian float3 offset per
+// vertex in vertex streams 1-6, which sit in fetch constants 94 down to 89.
+struct MorphTarget {
+  const uint8_t* data = nullptr;
+  uint32_t vertices = 0;
+  float weight = 0.0f;
+};
+
+uint32_t LoadMorphTargets(const uint8_t* base, uint32_t device, MorphTarget targets[6]) {
+  constexpr uint32_t kFetchConstantOffset = 1152;
+  float weights[8];
+  const uint8_t* phys = GetPhysicalMemBase();
+  if (!phys || !LoadVertexConstant(base, device, 38, weights) ||
+      !LoadVertexConstant(base, device, 39, weights + 4) || weights[7] <= 0.5f) {
+    return 0;
+  }
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < 6; ++i) {
+    const uint32_t fetch_addr = device + kFetchConstantOffset + (94u - i) * 8u;
+    const uint32_t word0 = LoadGuestU32(base, fetch_addr);
+    const uint32_t address = word0 & 0x1FFFFFFCu;
+    const uint32_t bytes = ((LoadGuestU32(base, fetch_addr + 4) >> 2) & 0xFFFFFFu) * 4u;
+    if (std::abs(weights[i]) < 1e-4f || (word0 & 3u) != 3u || address == 0 ||
+        uint64_t(address) + bytes > 0x20000000ull) {
+      continue;
+    }
+    targets[count++] = {phys + address, bytes / 12u, weights[i]};
+  }
+  return count;
+}
+
+float LoadBigEndianFloat(const uint8_t* p) {
+  uint32_t value;
+  std::memcpy(&value, p, sizeof(value));
+  return std::bit_cast<float>(std::byteswap(value));
+}
+
+// Blends the draw's morph targets on the CPU and stores the offsets in the bone
+// buffer, four float4 offsets per entry, for the scene vertex shader.
+void AppendMorphOffsets(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  constexpr uint32_t kMaxMorphVertices = 65536;
+  MorphTarget targets[6];
+  const uint32_t count = LoadMorphTargets(base, device, targets);
+  if (count == 0) {
+    return;
+  }
+  uint32_t vertices = kMaxMorphVertices;
+  for (uint32_t t = 0; t < count; ++t) {
+    vertices = std::min(vertices, targets[t].vertices);
+  }
+  const size_t first = g_accumulating.bones.size();
+  const size_t entries = (size_t(vertices) + 3u) / 4u;
+  if (vertices == 0 || first + entries > kMaxCapturedBonesPerFrame) {
+    return;
+  }
+  g_accumulating.bones.resize(first + entries);
+  float* out = g_accumulating.bones[first].data();
+  for (uint32_t t = 0; t < count; ++t) {
+    for (uint32_t v = 0; v < vertices * 3u; ++v) {
+      out[(v / 3u) * 4u + v % 3u] += targets[t].weight *
+                                     LoadBigEndianFloat(targets[t].data + v * 4u);
+    }
+  }
+  item.morph_offset = uint32_t(first);
+  item.morph_vertices = vertices;
+}
+
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
@@ -1525,6 +1594,9 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
         g_accumulating.bones.resize(base_off);
       }
     }
+  }
+  if (item.skinned) {
+    AppendMorphOffsets(base, device_addr, item);
   }
 
   g_accumulating.draws.push_back(item);

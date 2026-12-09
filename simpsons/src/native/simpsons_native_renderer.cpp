@@ -151,6 +151,7 @@ struct alignas(16) DrawConstants {
   float albedo_params[4];    // x=PaletteMode, y=receives shadow, z=N.L band,
                              // w: +1 sky cloud layers (UV offsets in toon_light),
                              // +2 sky, drawn on the far plane
+  float morph_meta[4];       // x=first bone entry of the morph offsets, y=vertex count
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -1477,6 +1478,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
             (uint64_t(item.bone_offset) + item.bone_count) <= kMaxBonesPerFrameUpload;
         dcb.object_meta[3] = apply_skin ? float(item.bone_offset) : 0.0f;
         dcb.skin_meta[0] = apply_skin ? float(item.bone_count) : 0.0f;
+        if (item.morph_vertices > 0 &&
+            uint64_t(item.morph_offset) + (item.morph_vertices + 3u) / 4u <=
+                kMaxBonesPerFrameUpload) {
+          dcb.morph_meta[0] = float(item.morph_offset);
+          dcb.morph_meta[1] = float(item.morph_vertices);
+        }
         if (has_detail && detail_view && detail_view != texture_cache_.white_view()) {
           const uint32_t dfmt = item.detail_tex.fetch[1] & 63u;
           const bool detail_has_alpha = (dfmt == 6u || dfmt == 19u || dfmt == 20u);

@@ -73,6 +73,9 @@ struct CapturedDrawItem {
   uint32_t prim_count = 0;
   uint32_t bone_offset = 0;  // Index into NativeFrameScene::bones
   uint32_t bone_count = 0;   // 0 = static mesh, 1..64 = GPU-skinned
+  // Blended morph target offsets (faces), four vertices per bones entry.
+  uint32_t morph_offset = 0;
+  uint32_t morph_vertices = 0;
   bool skinned = false;
   bool is_transparent = false;
   bool two_sided = false;

@@ -149,6 +149,17 @@ Shading pipeline (Land of Chocolate):
   or vertex red > 0.9. Native ports this (`CharacterRimFactor`). Its effect on
   SSIM is small; an earlier 0.77 to 0.85 jump in Bartman Begins came from the
   two runs catching different moments.
+- Character face morphs: when VS `c39.w > 0.5` (heads), `5DB9` adds six morph
+  targets to the position before skinning, weights `c38.xyzw` and `c39.xy`. Each
+  target is a big-endian float3 offset per vertex in vertex streams 1-6, which
+  the device holds in fetch constants 94 down to 89 (`device + 1152 + slot * 8`;
+  stream 0 is 95). Land of Chocolate shows weights like 0.87/0.28 on Homer's head
+  every frame. Without them native drew mouths and noses in the rest pose. Native
+  blends the targets on the CPU (`AppendMorphOffsets`), stores the offsets in the
+  bone buffer (four vertices per entry) and adds them by vertex index in the
+  scene vertex shader; shadow casters skip them. Still open: emulated darkens
+  the character's side away from the camera where native darkens the other side
+  (rim band direction, not checked), and shows a brighter yellow band on arms.
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor

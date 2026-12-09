@@ -37,6 +37,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
   float4 g_albedo_params;   // x = PaletteMode, y = receives shadow, z = N.L band
+  float4 g_morph_meta;      // x = first bones entry of the morph offsets, y = vertices
 };
 
 struct BoneMat {
@@ -62,6 +63,7 @@ struct VsInput {
   uint4 indices : BLENDINDICES;
   float4 color : COLOR0;
   float2 uv1 : TEXCOORD1;
+  uint vertex_id : SV_VertexID;
 };
 
 struct VsOutput {
@@ -121,9 +123,20 @@ float4 vs_shadow(VsInput input) : SV_POSITION {
   return mul(wp, g_light_view_proj);
 }
 
+// Character faces: the game's blended morph offsets, packed four per bones entry.
+float3 MorphOffset(uint vertex_id) {
+  if (vertex_id >= uint(g_morph_meta.y + 0.5f)) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  BoneMat m = g_bones[uint(g_morph_meta.x + 0.5f) + vertex_id / 4u];
+  float4 rows[4] = {m.r0, m.r1, m.r2, m.r3};
+  return rows[vertex_id % 4u].xyz;
+}
+
 VsOutput vs_main(VsInput input) {
   VsOutput o;
   float3 local_pos, local_nrm;
+  input.pos += MorphOffset(input.vertex_id);
   ApplySkinning(input, local_pos, local_nrm);
 
   float4 wp = mul(float4(local_pos, 1.0f), g_world);
@@ -483,6 +496,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_toon_params;
   vec4 g_toon_spec;
   vec4 g_albedo_params;
+  vec4 g_morph_meta;
 };
 
 struct BoneMat {
@@ -519,8 +533,18 @@ vec3 MulBoneDir(BoneMat m, vec3 n) {
   return n.x * m.r0.xyz + n.y * m.r1.xyz + n.z * m.r2.xyz;
 }
 
+vec3 MorphOffset(uint vertex_id) {
+  if (vertex_id >= uint(g_morph_meta.y + 0.5)) {
+    return vec3(0.0);
+  }
+  BoneMat m = g_bones[uint(g_morph_meta.x + 0.5) + vertex_id / 4u];
+  vec4 rows[4] = vec4[4](m.r0, m.r1, m.r2, m.r3);
+  return rows[vertex_id % 4u].xyz;
+}
+
 void main() {
-  vec3 local_pos = in_pos;
+  vec3 morphed_pos = in_pos + MorphOffset(uint(gl_VertexIndex));
+  vec3 local_pos = morphed_pos;
   vec3 local_nrm = in_normal;
 
   uint bone_count = uint(g_skin_meta.x + 0.5);
@@ -535,8 +559,8 @@ void main() {
       BoneMat m1 = g_bones[base_bone + idx.y];
       BoneMat m2 = g_bones[base_bone + idx.z];
       BoneMat m3 = g_bones[base_bone + idx.w];
-      local_pos = MulBonePos(m0, in_pos) * w.x + MulBonePos(m1, in_pos) * w.y +
-                  MulBonePos(m2, in_pos) * w.z + MulBonePos(m3, in_pos) * w.w;
+      local_pos = MulBonePos(m0, morphed_pos) * w.x + MulBonePos(m1, morphed_pos) * w.y +
+                  MulBonePos(m2, morphed_pos) * w.z + MulBonePos(m3, morphed_pos) * w.w;
       local_nrm = MulBoneDir(m0, in_normal) * w.x + MulBoneDir(m1, in_normal) * w.y +
                   MulBoneDir(m2, in_normal) * w.z + MulBoneDir(m3, in_normal) * w.w;
     }
