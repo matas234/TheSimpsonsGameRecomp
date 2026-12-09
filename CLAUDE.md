@@ -371,6 +371,19 @@ Shading pipeline (Land of Chocolate):
   `c44.x sin(2 pi t c44.y x) + c44.z cos(2 pi t c44.w z)` (object space, at
   most about 0.05); native ports the rest (`WaterColor`, layers on `t4`/`t5`)
   but not this wave.
+- Liquid chocolate (Land of Chocolate river and falls): pixel shader
+  `75925DEDE5E2E472`, VS `1D27DD4F969FC28A`, normal alpha blend, z write. Same
+  layers as the water with PS `c44` in place of `c42` (Land of Chocolate: mode 0,
+  `tf0` and `tf1` the same texture at `c46 = (2, 2, 1, 1)`), UVs scrolled by
+  `c47 t` only. It lights the mix through a normal map on `tf2` at `uv0 * c43.y`,
+  `n = normalize(x T + y cross(N, T) + c43.x z N)` after normalizing all four
+  channels: color `saturate((c43.z |N.V| mix + c43.w |R.V|^c50.x) c44.w)`, `R`
+  the reflection of `L` about `n` with `|n.L|`, `L = c42.xyz` when longer than
+  0.1, else the sun `c36` when `c42.w > 0.5`, else `-N`. Values here: `c43 = (1,
+  1, 1.5, 0.12)`, `c50.x = 100`, `c42 = (0, 0, 0, 1)`. Literals `c254 = (1, -1,
+  0, 0)`, `c255 = (2, 0.5, 1.5, 0.1)`. Native ports it (`LightLiquid`, normal map
+  on `t3`, tangent from screen derivatives); its VS has the water's vertex wave
+  (`c45`, zero here), not ported.
 
 ## Other levels (sweep of 2026-12-08, after the palette change)
 

@@ -322,11 +322,12 @@ float3 AddClouds(float3 sky, float2 uv) {
   return lerp(sky, far_layer.rgb, far_layer.a);
 }
 
-bool IsWater() { return abs(g_toon_spec.w - 4.0f) < 0.5f; }
+// 4 = water, 5 = liquid chocolate (the water's layers, lit).
+bool IsWater() { return g_toon_spec.w > 3.5f && g_toon_spec.w < 5.5f; }
 
 // The water shader (D7A9826BB002FEE6): layers t0, t1 at uv * toon_bands +
 // toon_light; toon_params is its c42 (x mode, y and z layer alpha scales, w gain).
-float3 WaterColor(float2 uv) {
+float3 WaterMix(float2 uv) {
   float2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
   float2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
   float4 t0 = g_clouds[0].Sample(g_albedo_sampler, uv0);
@@ -344,6 +345,33 @@ float3 WaterColor(float2 uv) {
     float foam = g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv0).a +
                  g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv1).a;
     color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0f, 0.0f);
+  }
+  return color;
+}
+
+// The liquid chocolate (75925DEDE5E2E472) lights the mix through a normal map
+// at uv0 * c43.y: c43.z |N.V| mix + c43.w |R.V|^c50.x. detail_bias holds its
+// c42 (light, w = use the sun), detail_contrast its c43, toon_spec.x its c50.x.
+float3 LightLiquid(VsOutput input, float3 mix) {
+  float3 N = normalize(input.world_normal);
+  float3 light = g_detail_bias.w > 0.5f ? g_sun_dir.xyz : -N;
+  light = length(g_detail_bias.xyz) > 0.1f ? g_detail_bias.xyz : light;
+  float2 uv0 = input.uv * g_toon_bands.xy + g_toon_light.xy;
+  float4 tn = g_detail.Sample(g_albedo_sampler, uv0 * g_detail_contrast.y) * 2.0f - 1.0f;
+  tn *= rsqrt(max(dot(tn, tn), 1e-8f));  // The game normalizes all four channels.
+  float3 T = SurfaceTangent(N, input.world_pos, input.uv);
+  float3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_detail_contrast.x * tn.z * N);
+  float3 l = normalize(light);
+  float3 r = normalize(2.0f * abs(dot(n, l)) * n - l);
+  float3 v = normalize(g_camera_pos.xyz - input.world_pos);
+  float spec = g_detail_contrast.w * pow(abs(dot(r, v)), g_toon_spec.x);
+  return g_detail_contrast.z * abs(dot(v, n)) * mix + spec;
+}
+
+float3 WaterColor(VsOutput input) {
+  float3 color = WaterMix(input.uv);
+  if (g_toon_spec.w > 4.5f) {
+    color = LightLiquid(input, color);
   }
   return saturate(color * g_toon_params.w);
 }
@@ -431,7 +459,7 @@ PsOutput ps_main(VsOutput input) {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * input.vtx_flags.a;
   if (IsWater()) {
-    final_rgb = WaterColor(input.uv);
+    final_rgb = WaterColor(input);
     blend_alpha = saturate(input.vtx_flags.a);
   }
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
@@ -722,13 +750,13 @@ vec3 AddClouds(vec3 sky, vec2 uv) {
   return mix(sky, far_layer.rgb, far_layer.a);
 }
 
-bool IsWater() { return abs(g_toon_spec.w - 4.0) < 0.5; }
+bool IsWater() { return g_toon_spec.w > 3.5 && g_toon_spec.w < 5.5; }
 
 vec4 WaterLayer0(vec2 uv) { return texture(sampler2D(g_clouds[0], g_albedo_sampler), uv); }
 
 vec4 WaterLayer1(vec2 uv) { return texture(sampler2D(g_clouds[1], g_albedo_sampler), uv); }
 
-vec3 WaterColor(vec2 uv) {
+vec3 WaterMix(vec2 uv) {
   vec2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
   vec2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
   vec4 t0 = WaterLayer0(uv0);
@@ -745,7 +773,7 @@ vec3 WaterColor(vec2 uv) {
     float foam = WaterLayer1(2.0 * uv0).a + WaterLayer1(2.0 * uv1).a;
     color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0, 0.0);
   }
-  return clamp(color * g_toon_params.w, 0.0, 1.0);
+  return color;
 }
 
 
@@ -830,6 +858,31 @@ vec3 SurfaceTangent(vec3 N, vec3 world_pos, vec2 uv) {
   return len > 1e-8 ? t / len : vec3(1.0, 0.0, 0.0);
 }
 
+vec3 LightLiquid(vec3 mix_rgb) {
+  vec3 N = normalize(in_world_normal);
+  vec3 light = g_detail_bias.w > 0.5 ? g_sun_dir.xyz : -N;
+  light = length(g_detail_bias.xyz) > 0.1 ? g_detail_bias.xyz : light;
+  vec2 uv0 = in_uv * g_toon_bands.xy + g_toon_light.xy;
+  vec4 tn = texture(sampler2D(g_detail, g_albedo_sampler), uv0 * g_detail_contrast.y) *
+                2.0 - 1.0;
+  tn *= inversesqrt(max(dot(tn, tn), 1e-8));
+  vec3 T = SurfaceTangent(N, in_world_pos, in_uv);
+  vec3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_detail_contrast.x * tn.z * N);
+  vec3 l = normalize(light);
+  vec3 r = normalize(2.0 * abs(dot(n, l)) * n - l);
+  vec3 v = normalize(g_camera_pos.xyz - in_world_pos);
+  float spec = g_detail_contrast.w * pow(abs(dot(r, v)), g_toon_spec.x);
+  return g_detail_contrast.z * abs(dot(v, n)) * mix_rgb + spec;
+}
+
+vec3 WaterColor() {
+  vec3 color = WaterMix(in_uv);
+  if (g_toon_spec.w > 4.5) {
+    color = LightLiquid(color);
+  }
+  return clamp(color * g_toon_params.w, 0.0, 1.0);
+}
+
 vec3 QuantizeBumpToon(vec3 color) {
   vec2 q = floor(min(color.rg, vec2(0.96)) * 32.0);
   float red = (32.0 * q.x + q.y) / 1023.0;
@@ -900,7 +953,7 @@ void main() {
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * in_vtx_flags.a;
   if (IsWater()) {
-    final_rgb = WaterColor(in_uv);
+    final_rgb = WaterColor();
     blend_alpha = clamp(in_vtx_flags.a, 0.0, 1.0);
   }
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);

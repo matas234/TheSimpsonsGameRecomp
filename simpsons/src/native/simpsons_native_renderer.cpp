@@ -305,6 +305,15 @@ void FillWaterConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
   dcb.toon_spec[3] = 4.0f;
 }
 
+// The liquid chocolate's lighting rides in the detail slots, unused by water.
+void FillLiquidLightConstants(const CapturedDrawItem& item, DrawConstants& dcb) {
+  std::memcpy(dcb.detail_bias, item.liquid_light, sizeof(dcb.detail_bias));
+  std::memcpy(dcb.detail_contrast, item.liquid_shading, sizeof(dcb.detail_contrast));
+  dcb.detail_params[2] = 0.0f;
+  dcb.toon_spec[0] = item.liquid_spec_power;
+  dcb.toon_spec[3] = 5.0f;
+}
+
 void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in[3],
                                   float half_extent, float out_vp[16]);
 
@@ -1522,6 +1531,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           cloud_views[0] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[0]);
           cloud_views[1] = texture_cache_.GetOrUpload(cmd, item.cloud_tex[1]);
           if (cloud_views[0] && cloud_views[1]) FillWaterConstants(item, dcb);
+        }
+        if (item.liquid_lit && item.liquid_normal_tex.valid &&
+            dcb.toon_spec[3] == 4.0f) {
+          detail_view = texture_cache_.GetOrUpload(cmd, item.liquid_normal_tex);
+          if (detail_view) FillLiquidLightConstants(item, dcb);
         }
         const bool sun_caster = IsSunShadowCaster(item);
         dcb.skin_meta[3] = sun_caster ? 1.0f : 0.0f;

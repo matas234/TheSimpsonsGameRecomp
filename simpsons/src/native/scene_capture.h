@@ -101,6 +101,13 @@ struct CapturedDrawItem {
   float water_wobble[4] = {};       // VS c45: wobble amplitude
   float water_wobble_rate[4] = {};  // VS c43: wobble cycles per clock unit
   float water_uv[4] = {};           // UV offsets at this frame
+  // 7592 liquid chocolate: the water's layers (its PS c44 in water_params), lit
+  // through a normal map on tf2.
+  bool liquid_lit = false;
+  CapturedTextureInfo liquid_normal_tex;
+  float liquid_light[4] = {};    // PS c42: light vector, w > 0.5 = use the sun
+  float liquid_shading[4] = {};  // PS c43: normal z scale, normal uv scale, N.V gain, spec
+  float liquid_spec_power = 0.0f;  // PS c50.x
   float cloud_speed[4] = {};  // UV scroll per clock unit (VS c46): xy near, zw far
   float cloud_uv[4] = {};     // UV offsets of the cloud layers at this frame
 };

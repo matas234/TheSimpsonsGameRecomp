@@ -633,6 +633,27 @@ void CaptureWater(const uint8_t* base, uint32_t device, CapturedDrawItem& item) 
   ScrollWater(base, device, item);
 }
 
+// The liquid chocolate's vertex shader (1D27) scrolls the same way with no wobble;
+// its pixel shader mixes the layers like the water and lights them (see CLAUDE.md).
+void CaptureLiquidChocolate(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float c50[4] = {};
+  if (!LoadVertexConstant(base, device, 46, item.water_scale) ||
+      !LoadVertexConstant(base, device, 47, item.water_scroll) ||
+      !LoadPixelConstant(base, device, 42, item.liquid_light) ||
+      !LoadPixelConstant(base, device, 43, item.liquid_shading) ||
+      !LoadPixelConstant(base, device, 44, item.water_params) ||
+      !LoadPixelConstant(base, device, 50, c50) ||
+      !CaptureTextureFromDeviceSlot(base, device, 0, item.cloud_tex[0]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 1, item.cloud_tex[1]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 2, item.liquid_normal_tex)) {
+    return;
+  }
+  item.liquid_spec_power = c50[0];
+  item.liquid_lit = true;
+  item.water = true;
+  ScrollWater(base, device, item);
+}
+
 // The world shaders switch cast shadow and the N.L band per draw from their
 // constants; D477 also adds a specular highlight (see CLAUDE.md).
 void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
@@ -643,6 +664,7 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
   constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
   constexpr uint64_t kWater = 0xD7A9826BB002FEE6ull;
+  constexpr uint64_t kLiquidChocolate = 0x75925DEDE5E2E472ull;
   item.pixel_shader = PixelShaderHash(base, device);
   if (item.pixel_shader == kSky) {
     CaptureSkyClouds(base, device, item);
@@ -650,6 +672,10 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   }
   if (item.pixel_shader == kWater) {
     CaptureWater(base, device, item);
+    return;
+  }
+  if (item.pixel_shader == kLiquidChocolate) {
+    CaptureLiquidChocolate(base, device, item);
     return;
   }
   float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
