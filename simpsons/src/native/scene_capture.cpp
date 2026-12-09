@@ -676,17 +676,21 @@ void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
   item.toon_spec[2] = power[0];
 }
 
-// The character pixel shader darkens a rim band from per-draw constants; read
+// The character pixel shader flags rim bands from per-draw constants; read
 // them for skinned draws the same way.
 void CaptureCharacterRimConstants(const uint8_t* base, uint32_t device,
                                   CapturedDrawItem& item) {
   if (!item.skinned) {
     return;
   }
+  float shadow_band[4];
   item.character_rim = LoadPixelConstant(base, device, 32, item.toon_light) &&
                        LoadPixelConstant(base, device, 33, item.toon_bands) &&
                        LoadPixelConstant(base, device, 39, item.toon_params) &&
+                       LoadPixelConstant(base, device, 40, shadow_band) &&
                        LoadPixelConstant(base, device, 47, item.toon_spec);
+  item.toon_params[0] = shadow_band[1];
+  item.toon_params[1] = shadow_band[2];
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {

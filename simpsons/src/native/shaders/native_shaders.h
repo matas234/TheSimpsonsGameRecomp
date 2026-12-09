@@ -259,20 +259,30 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
 // its material asks for N.L shading and N.L is at most c253.w. Detail materials
 // ask through c47.w; native applies N.L to every other material, which matches
 // the game better than leaving them flat.
-// The character shader (4BF67242D1BAAD3B) writes flat palette colors and only
-// flags a rim band for x 0.55: facing its key light c32 but turned away from
-// the viewer, unless c39.w turns it off or vertex red is above 0.9.
-float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
+// The character shader (4BF67242D1BAAD3B) writes flat palette colors and flags
+// rim bands where the view term below is low: on the side facing its key light
+// c32 the composite adds c26 (0.1), on the other side it multiplies by 0.55.
+// The lit band uses c33 (offset, bias, threshold), the dark one c40.z, c40.y and
+// 0.125. Off when c39.w is set, c47.x <= 0 or vertex red is above 0.9.
+float RimBand(float3 N, float3 v, float offset, float bias) {
+  float facing = saturate(dot(N, v + float3(offset, 0.0f, 0.0f)));
+  float band = (0.2f * facing + bias) / (1.0f + bias);
+  return band * band;
+}
+
+// x multiplies the color, y is added to it.
+float2 CharacterRim(float3 N, float3 world_pos, float4 vtx_flags) {
   if (abs(g_toon_spec.w - 2.0f) > 0.5f || g_toon_params.w >= 0.5f ||
       g_toon_spec.x <= 0.0f || vtx_flags.r > 0.9f) {
-    return 1.0f;
+    return float2(1.0f, 0.0f);
   }
   float3 v = normalize(g_camera_pos.xyz - world_pos);
-  float facing = saturate(dot(N, v + float3(g_toon_bands.x, 0.0f, 0.0f)));
-  float band = (0.2f * facing + g_toon_bands.y) / (1.0f + g_toon_bands.y);
-  bool in_rim = band * band <= g_toon_bands.z;
-  bool keyed = dot(N, normalize(g_toon_light.xyz)) > 0.0f;
-  return (in_rim && keyed) ? g_cel_params.z : 1.0f;
+  if (dot(N, normalize(g_toon_light.xyz)) > 0.0f) {
+    bool lit_rim = RimBand(N, v, g_toon_bands.x, g_toon_bands.y) <= g_toon_bands.z;
+    return float2(1.0f, lit_rim ? 0.1f : 0.0f);
+  }
+  bool dark_rim = RimBand(N, v, g_toon_params.y, g_toon_params.x) <= 0.125f;
+  return float2(dark_rim ? g_cel_params.z : 1.0f, 0.0f);
 }
 
 // The top-down character map lands only on upward-facing surfaces, the sun map
@@ -286,7 +296,7 @@ float ShadowVisibility(float3 N, float3 L, float4 shadow_clip, float3 world_pos)
 
 float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5f) {
-    return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRimFactor).
+    return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRim).
   }
   // The G-buffer stores cast shadow as an on/off flag, so the game thresholds
   // the filtered visibility.
@@ -382,8 +392,9 @@ PsOutput ps_main(VsOutput input) {
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
   float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
-  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip, input.world_pos, depth) *
-                  CharacterRimFactor(N, input.world_pos, input.vtx_flags);
+  float2 rim = CharacterRim(N, input.world_pos, input.vtx_flags);
+  float3 shaded =
+      albedo * CelFactor(N, L, input.shadow_clip, input.world_pos, depth) * rim.x + rim.y;
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
   if (g_toon_spec.w > 0.5f && g_toon_spec.w < 1.5f) {
     final_rgb = ShadeBumpToon(input, texel.rgb, texel.a);
@@ -707,17 +718,24 @@ vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
               (mod(key, 251.0) + 1.0) / 255.0);
 }
 
-float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
+float RimBand(vec3 N, vec3 v, float offset, float bias) {
+  float facing = clamp(dot(N, v + vec3(offset, 0.0, 0.0)), 0.0, 1.0);
+  float band = (0.2 * facing + bias) / (1.0 + bias);
+  return band * band;
+}
+
+vec2 CharacterRim(vec3 N, vec3 world_pos, vec4 vtx_flags) {
   if (abs(g_toon_spec.w - 2.0) > 0.5 || g_toon_params.w >= 0.5 ||
       g_toon_spec.x <= 0.0 || vtx_flags.r > 0.9) {
-    return 1.0;
+    return vec2(1.0, 0.0);
   }
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
-  float facing = clamp(dot(N, v + vec3(g_toon_bands.x, 0.0, 0.0)), 0.0, 1.0);
-  float band = (0.2 * facing + g_toon_bands.y) / (1.0 + g_toon_bands.y);
-  bool in_rim = band * band <= g_toon_bands.z;
-  bool keyed = dot(N, normalize(g_toon_light.xyz)) > 0.0;
-  return (in_rim && keyed) ? g_cel_params.z : 1.0;
+  if (dot(N, normalize(g_toon_light.xyz)) > 0.0) {
+    bool lit_rim = RimBand(N, v, g_toon_bands.x, g_toon_bands.y) <= g_toon_bands.z;
+    return vec2(1.0, lit_rim ? 0.1 : 0.0);
+  }
+  bool dark_rim = RimBand(N, v, g_toon_params.y, g_toon_params.x) <= 0.125;
+  return vec2(dark_rim ? g_cel_params.z : 1.0, 0.0);
 }
 
 float ShadowVisibility(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos) {
@@ -814,8 +832,9 @@ void main() {
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;
-  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) *
-                CharacterRimFactor(N, in_world_pos, in_vtx_flags);
+  vec2 rim = CharacterRim(N, in_world_pos, in_vtx_flags);
+  vec3 shaded =
+      albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) * rim.x + rim.y;
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
   if (g_toon_spec.w > 0.5 && g_toon_spec.w < 1.5) {
     final_rgb = ShadeBumpToon(texel.rgb, texel.a);

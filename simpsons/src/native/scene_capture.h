@@ -56,8 +56,8 @@ struct CapturedDrawItem {
   // specular power c50.x. detail_tex holds the normal map for these.
   bool bump_toon = false;
   // Characters (4BF67242D1BAAD3B) reuse the toon arrays for their rim shading:
-  // toon_light = c32 (key light), toon_bands = c33, toon_params = c39,
-  // toon_spec = c47.
+  // toon_light = c32 (key light), toon_bands = c33, toon_params = (c40.y,
+  // c40.z, unused, c39.w), toon_spec = c47.
   bool character_rim = false;
   float toon_light[4] = {};   // c44: xyz light vector, w > 0.5 = use the sun
   float toon_bands[4] = {};   // c45: xyz band thresholds, w = band step

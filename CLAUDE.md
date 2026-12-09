@@ -143,12 +143,20 @@ Shading pipeline (Land of Chocolate):
   records its rigid props as shadow-only items, and renders a 2:1 atlas (left
   top-down, right sun); skinned meshes go top-down when their stride is 48.
 - Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
-  color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
-  facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
-  (1 + c33.y)` squared is at most `c33.z`; off when `c39.w >= 0.5`, `c47.x <= 0`
-  or vertex red > 0.9. Native ports this (`CharacterRimFactor`). Its effect on
-  SSIM is small; an earlier 0.77 to 0.85 jump in Bartman Begins came from the
-  two runs catching different moments.
+  color, no N·L and no cast shadow. It flags two rim bands where the view term
+  `((0.2 sat(N·(V + (o, 0, 0))) + b) / (1 + b))²` is small (V normalized, world x).
+  Facing key light `c32` (N·L > 0) with `o, b = c33.x, c33.y` and at most `c33.z`
+  it writes the 0.0625 flag, and the composite adds `c26 = 0.1` after the ink: a
+  bright band on lit arms. Facing away with `o, b = c40.z, c40.y` and at most
+  0.125 (literal) it writes 0.125, × 0.55: a grey band on the far side of shirts
+  and pants. Both are off when `c39.w >= 0.5` (heads), `c47.x <= 0` or vertex
+  red > 0.9. Land of Chocolate: `c32 = (0.83, 0.01, 0.56)`, `c33 = (-0.2, 0.34,
+  0.1)`, `c40 = (id, 0.34, -0.2, 1)`; literals `c252 = (1/1023, 32, 0, 0)`, `c253
+  = (0, 1, 0.0625, 0.5)`, `c254 = (64, -1, 0.25, 0.9)`, `c255 = (0.2, 0.125,
+  -0.0625, 0.01)`. Native ports both (`CharacterRim`); before, it darkened the
+  lit band and drew no bright one, so the grey sat on the wrong side. Native adds
+  the 0.1 before the ink, so ink on a lit rim stays black (the game's is 0.1).
+  Paired same-moment Land of Chocolate shot: SSIM 0.98.
 - Character face morphs: when VS `c39.w > 0.5` (heads), `5DB9` adds six morph
   targets to the position before skinning, weights `c38.xyzw` and `c39.xy`. Each
   target is a big-endian float3 offset per vertex in vertex streams 1-6, which
@@ -157,9 +165,7 @@ Shading pipeline (Land of Chocolate):
   every frame. Without them native drew mouths and noses in the rest pose. Native
   blends the targets on the CPU (`AppendMorphOffsets`), stores the offsets in the
   bone buffer (four vertices per entry) and adds them by vertex index in the
-  scene vertex shader; shadow casters skip them. Still open: emulated darkens
-  the character's side away from the camera where native darkens the other side
-  (rim band direction, not checked), and shows a brighter yellow band on arms.
+  scene vertex shader; shadow casters skip them.
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor
