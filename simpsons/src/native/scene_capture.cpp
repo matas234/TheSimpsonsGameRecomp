@@ -712,11 +712,13 @@ void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
   item.toon_spec[2] = power[0];
 }
 
-// The character pixel shader flags rim bands from per-draw constants; read
-// them for skinned draws the same way.
+// The character pixel shader flags rim bands from per-draw constants. Other
+// skinned meshes (Land of Chocolate's marshmallows) use other shaders, whose
+// constants would put dark bands on them.
 void CaptureCharacterRimConstants(const uint8_t* base, uint32_t device,
                                   CapturedDrawItem& item) {
-  if (!item.skinned) {
+  constexpr uint64_t kCharacter = 0x4BF67242D1BAAD3Bull;
+  if (!item.skinned || item.pixel_shader != kCharacter) {
     return;
   }
   float shadow_band[4];

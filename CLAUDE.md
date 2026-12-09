@@ -151,7 +151,9 @@ Shading pipeline (Land of Chocolate):
   0.125 (literal) it writes 0.125, × 0.55: a grey band on the far side of shirts
   and pants. Both are off when `c39.w >= 0.5` (heads), `c47.x <= 0` or vertex
   red > 0.9. Land of Chocolate: `c32 = (0.83, 0.01, 0.56)`, `c33 = (-0.2, 0.34,
-  0.1)`, `c40 = (id, 0.34, -0.2, 1)`; literals `c252 = (1/1023, 32, 0, 0)`, `c253
+  0.1)`, `c40 = (id, 0.34, -0.2, 1)`. Native applies the rim only to draws with
+  `4BF6`: Land of Chocolate's marshmallows are skinned but use another shader,
+  and its constants put moving dark bands on them; literals `c252 = (1/1023, 32, 0, 0)`, `c253
   = (0, 1, 0.0625, 0.5)`, `c254 = (64, -1, 0.25, 0.9)`, `c255 = (0.2, 0.125,
   -0.0625, 0.01)`. Native ports both (`CharacterRim`); before, it darkened the
   lit band and drew no bright one, so the grey sat on the wrong side. Native adds
