@@ -143,12 +143,31 @@ Shading pipeline (Land of Chocolate):
   records its rigid props as shadow-only items, and renders a 2:1 atlas (left
   top-down, right sun); skinned meshes go top-down when their stride is 48.
 - Characters: skinned VS `5DB96C8D02C3ABAF`, PS `4BF67242D1BAAD3B`. Flat palette
-  color, no N·L and no cast shadow. It flags a rim band for × 0.55: surfaces
-  facing key light `c32` while the view term `(0.2 sat(N·(V + c33.x)) + c33.y) /
-  (1 + c33.y)` squared is at most `c33.z`; off when `c39.w >= 0.5`, `c47.x <= 0`
-  or vertex red > 0.9. Native ports this (`CharacterRimFactor`). Its effect on
-  SSIM is small; an earlier 0.77 to 0.85 jump in Bartman Begins came from the
-  two runs catching different moments.
+  color, no N·L and no cast shadow. It flags two rim bands where the view term
+  `((0.2 sat(N·(V + (o, 0, 0))) + b) / (1 + b))²` is small (V normalized, world x).
+  Facing key light `c32` (N·L > 0) with `o, b = c33.x, c33.y` and at most `c33.z`
+  it writes the 0.0625 flag, and the composite adds `c26 = 0.1` after the ink: a
+  bright band on lit arms. Facing away with `o, b = c40.z, c40.y` and at most
+  0.125 (literal) it writes 0.125, × 0.55: a grey band on the far side of shirts
+  and pants. Both are off when `c39.w >= 0.5` (heads), `c47.x <= 0` or vertex
+  red > 0.9. Land of Chocolate: `c32 = (0.83, 0.01, 0.56)`, `c33 = (-0.2, 0.34,
+  0.1)`, `c40 = (id, 0.34, -0.2, 1)`. Native applies the rim only to draws with
+  `4BF6`: Land of Chocolate's marshmallows are skinned but use another shader,
+  and its constants put moving dark bands on them; literals `c252 = (1/1023, 32, 0, 0)`, `c253
+  = (0, 1, 0.0625, 0.5)`, `c254 = (64, -1, 0.25, 0.9)`, `c255 = (0.2, 0.125,
+  -0.0625, 0.01)`. Native ports both (`CharacterRim`); before, it darkened the
+  lit band and drew no bright one, so the grey sat on the wrong side. Native adds
+  the 0.1 before the ink, so ink on a lit rim stays black (the game's is 0.1).
+  Paired same-moment Land of Chocolate shot: SSIM 0.98.
+- Character face morphs: when VS `c39.w > 0.5` (heads), `5DB9` adds six morph
+  targets to the position before skinning, weights `c38.xyzw` and `c39.xy`. Each
+  target is a big-endian float3 offset per vertex in vertex streams 1-6, which
+  the device holds in fetch constants 94 down to 89 (`device + 1152 + slot * 8`;
+  stream 0 is 95). Land of Chocolate shows weights like 0.87/0.28 on Homer's head
+  every frame. Without them native drew mouths and noses in the rest pose. Native
+  blends the targets on the CPU (`AppendMorphOffsets`), stores the offsets in the
+  bone buffer (four vertices per entry) and adds them by vertex index in the
+  scene vertex shader; shadow casters skip them.
 - Sampler roles in world shaders: `tf2` base texture at `uv0`, `tf0`/`tf1` shadow
   maps (3×3 PCF), `tf3` second texture (detail or normal map).
 - Detail layer (`E170B95B0BC27F3C`, the main world shader): factor
@@ -157,7 +176,9 @@ Shading pipeline (Land of Chocolate):
   projected along the dominant vertex normal (z wins, then y, else x → `(y, z)`)
   when VS `c46.w > 0.5`. The EA block parameters `0xC0852CFE`, `0x72EAB412`,
   `0x73EAB412` equal `c47`, `c46`, `c45`; `c49.w` comes from the pixel constant
-  shadow at draw time.
+  shadow at draw time. `c47.z` is the cast-shadow switch, not the detail
+  strength: the hub street hedge has `c47 = (2, 2, 0, 1)` and still shows its
+  leaf detail. Native used to drop the detail layer when `c47.z` was 0.
 - Bump toon (`E1C255A88844EA9B`, the cobbles): tangent-space normal map on `tf3`
   (`n = normalize(n.x T + n.y cross(N, T) + c46.x n.z N)`, vertex tangent T), its
   own light vector `c44` (`(5, -300, -250)` for the plaza; the sun `c36` when
@@ -338,6 +359,31 @@ Shading pipeline (Land of Chocolate):
   `sub_8276A820`) or every pass after the composite left the emulated Mob Rules
   frame unchanged, so neither of them draws the remaining paleness of far
   buildings.
+- Water (Big Super): pixel shader `D7A9826BB002FEE6`, VS `622AD09352ED2366`,
+  normal alpha blend, found by skipping shaders in emulated. Two layers, `tf0`
+  at `uv * c46.xy + off.xy` and `tf1` at `uv * c46.zw + off.zw` (VS constants),
+  with `off = c47 t + c45 (sin, cos, sin, cos)(2 pi c43 t)` and `t = c22.x`.
+  PS `c42.x` picks the mix (`a0 = tf0.a c42.y`, `a1 = tf1.a c42.z`): below 0.5
+  `a0 t0 + (1 - a0) a1 t1`, below 1.5 `a0 t0 + a1 t1`, below 2.5 (foam)
+  `a0 t0 tf0(uv1) + max(c42.z (tf1.a(2 uv0) + tf1.a(2 uv1)) - 1, 0)`, else `t0`.
+  Color `saturate(mix * c42.w)`, alpha = vertex alpha. Big Super's meshes use
+  `c42.x` 0, 1.8 and 2. The VS also pushes vertices along the normal by
+  `c44.x sin(2 pi t c44.y x) + c44.z cos(2 pi t c44.w z)` (object space, at
+  most about 0.05); native ports the rest (`WaterColor`, layers on `t4`/`t5`)
+  but not this wave.
+- Liquid chocolate (Land of Chocolate river and falls): pixel shader
+  `75925DEDE5E2E472`, VS `1D27DD4F969FC28A`, normal alpha blend, z write. Same
+  layers as the water with PS `c44` in place of `c42` (Land of Chocolate: mode 0,
+  `tf0` and `tf1` the same texture at `c46 = (2, 2, 1, 1)`), UVs scrolled by
+  `c47 t` only. It lights the mix through a normal map on `tf2` at `uv0 * c43.y`,
+  `n = normalize(x T + y cross(N, T) + c43.x z N)` after normalizing all four
+  channels: color `saturate((c43.z |N.V| mix + c43.w |R.V|^c50.x) c44.w)`, `R`
+  the reflection of `L` about `n` with `|n.L|`, `L = c42.xyz` when longer than
+  0.1, else the sun `c36` when `c42.w > 0.5`, else `-N`. Values here: `c43 = (1,
+  1, 1.5, 0.12)`, `c50.x = 100`, `c42 = (0, 0, 0, 1)`. Literals `c254 = (1, -1,
+  0, 0)`, `c255 = (2, 0.5, 1.5, 0.1)`. Native ports it (`LightLiquid`, normal map
+  on `t3`, tangent from screen derivatives); its VS has the water's vertex wave
+  (`c45`, zero here), not ported.
 
 ## Other levels (sweep of 2026-12-08, after the palette change)
 
@@ -373,8 +419,7 @@ Differences seen in several levels:
   Treehugger still get ink.
 - Far buildings are still slightly paler in emulated (Mob Rules) after the ink
   fade; source not found (see "Not fog" above).
-- Missing effects: particles, torch fire, light cones (Bartman Begins), the water
-  shader (Big Super), dust.
+- Missing effects: particles, torch fire, light cones (Bartman Begins), dust.
 - Far backdrops were hidden by the sky dome; the overworld's now draw (see the
   sky notes). Not rechecked: the tree line in Neverquest, the church spire in
   Springfield Stood Still and the smokestacks in Grand Theft Scratchy. The dark
@@ -387,6 +432,9 @@ Differences seen in several levels:
 ## Debugging techniques that work
 
 - `--dump_shaders=<dir>` writes microcode disassembly (`*.ucode.frag/.vert`).
+- To return to one spot across launches: the debug menu's Teleport page has
+  "Save position" (writes `teleport_position` to the config) and "Go to saved
+  position" (cheats on).
 - Per-draw GPU state: add a temporary block in `D3D12CommandProcessor::IssueDraw`
   (it sees all draws). Write to a file with `fprintf`; `REXLOG_*` lines from that
   path get dropped.
@@ -422,14 +470,27 @@ Differences seen in several levels:
    after inline button icons (`sub_826BE8C0`).
 5. Far backdrop: the spinning Uranus ring text (see the sky
    notes).
-6. 3D particles, billboards, water. Particles from
+6. 3D particles and billboards. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
    `docs/native-particles.md`. `sub_82751E38` is
    a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
    triangle strips with 32-byte vertices (position, then five floats: 0/1
    flags, u, and a per-strip value), probably ribbons or trails. Skipping that
    caller stalls level start. The other caller (`8275F6E4`) is not identified.
-7. Pretzels (Land of Chocolate), shading now matches; two color differences
+7. Springfield hub street (`SPR_HUB`, debug menu teleport to
+   `-44.65, -0.00, 22.05`): native draws two things lighter than emulated.
+   - The streak lines on City Hall's blue windows are white in native and a
+     darker grey in emulated.
+   - The lamppost pole and arm are lighter in native.
+   A native pick puts both in one `4694` draw with a 64×64 material texture
+   (the lamp base is a separate `4694` draw; the window panes are `E902`).
+   Skipping `4694` in emulated blacks out the lamppost and several building
+   fronts, so the game draws them with `4694` too. Cause not found. Untested
+   lead: native samples the whole 64×64 material texture at `uv0`, while the
+   composite looks up only texels 0-31 and gets the palette half from the
+   0.25 bit of `.z`; check which cells these draws hit and what the composite
+   returns for them.
+8. Pretzels (Land of Chocolate), shading now matches; two color differences
    remain. Check them against what the emulator really does before porting:
    - The beige dough is slightly green in native: about (120, 112, 72) against
      (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and

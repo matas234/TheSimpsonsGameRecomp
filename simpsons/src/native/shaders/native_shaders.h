@@ -37,6 +37,7 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
   float4 g_albedo_params;   // x = PaletteMode, y = receives shadow, z = N.L band
+  float4 g_morph_meta;      // x = first bones entry of the morph offsets, y = vertices
 };
 
 struct BoneMat {
@@ -62,6 +63,7 @@ struct VsInput {
   uint4 indices : BLENDINDICES;
   float4 color : COLOR0;
   float2 uv1 : TEXCOORD1;
+  uint vertex_id : SV_VertexID;
 };
 
 struct VsOutput {
@@ -121,9 +123,20 @@ float4 vs_shadow(VsInput input) : SV_POSITION {
   return mul(wp, g_light_view_proj);
 }
 
+// Character faces: the game's blended morph offsets, packed four per bones entry.
+float3 MorphOffset(uint vertex_id) {
+  if (vertex_id >= uint(g_morph_meta.y + 0.5f)) {
+    return float3(0.0f, 0.0f, 0.0f);
+  }
+  BoneMat m = g_bones[uint(g_morph_meta.x + 0.5f) + vertex_id / 4u];
+  float4 rows[4] = {m.r0, m.r1, m.r2, m.r3};
+  return rows[vertex_id % 4u].xyz;
+}
+
 VsOutput vs_main(VsInput input) {
   VsOutput o;
   float3 local_pos, local_nrm;
+  input.pos += MorphOffset(input.vertex_id);
   ApplySkinning(input, local_pos, local_nrm);
 
   float4 wp = mul(float4(local_pos, 1.0f), g_world);
@@ -246,20 +259,30 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
 // its material asks for N.L shading and N.L is at most c253.w. Detail materials
 // ask through c47.w; native applies N.L to every other material, which matches
 // the game better than leaving them flat.
-// The character shader (4BF67242D1BAAD3B) writes flat palette colors and only
-// flags a rim band for x 0.55: facing its key light c32 but turned away from
-// the viewer, unless c39.w turns it off or vertex red is above 0.9.
-float CharacterRimFactor(float3 N, float3 world_pos, float4 vtx_flags) {
+// The character shader (4BF67242D1BAAD3B) writes flat palette colors and flags
+// rim bands where the view term below is low: on the side facing its key light
+// c32 the composite adds c26 (0.1), on the other side it multiplies by 0.55.
+// The lit band uses c33 (offset, bias, threshold), the dark one c40.z, c40.y and
+// 0.125. Off when c39.w is set, c47.x <= 0 or vertex red is above 0.9.
+float RimBand(float3 N, float3 v, float offset, float bias) {
+  float facing = saturate(dot(N, v + float3(offset, 0.0f, 0.0f)));
+  float band = (0.2f * facing + bias) / (1.0f + bias);
+  return band * band;
+}
+
+// x multiplies the color, y is added to it.
+float2 CharacterRim(float3 N, float3 world_pos, float4 vtx_flags) {
   if (abs(g_toon_spec.w - 2.0f) > 0.5f || g_toon_params.w >= 0.5f ||
       g_toon_spec.x <= 0.0f || vtx_flags.r > 0.9f) {
-    return 1.0f;
+    return float2(1.0f, 0.0f);
   }
   float3 v = normalize(g_camera_pos.xyz - world_pos);
-  float facing = saturate(dot(N, v + float3(g_toon_bands.x, 0.0f, 0.0f)));
-  float band = (0.2f * facing + g_toon_bands.y) / (1.0f + g_toon_bands.y);
-  bool in_rim = band * band <= g_toon_bands.z;
-  bool keyed = dot(N, normalize(g_toon_light.xyz)) > 0.0f;
-  return (in_rim && keyed) ? g_cel_params.z : 1.0f;
+  if (dot(N, normalize(g_toon_light.xyz)) > 0.0f) {
+    bool lit_rim = RimBand(N, v, g_toon_bands.x, g_toon_bands.y) <= g_toon_bands.z;
+    return float2(1.0f, lit_rim ? 0.1f : 0.0f);
+  }
+  bool dark_rim = RimBand(N, v, g_toon_params.y, g_toon_params.x) <= 0.125f;
+  return float2(dark_rim ? g_cel_params.z : 1.0f, 0.0f);
 }
 
 // The top-down character map lands only on upward-facing surfaces, the sun map
@@ -273,7 +296,7 @@ float ShadowVisibility(float3 N, float3 L, float4 shadow_clip, float3 world_pos)
 
 float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5f) {
-    return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRimFactor).
+    return 1.0f;  // Characters get no N.L or cast shadow (see CharacterRim).
   }
   // The G-buffer stores cast shadow as an on/off flag, so the game thresholds
   // the filtered visibility.
@@ -297,6 +320,60 @@ float3 AddClouds(float3 sky, float2 uv) {
   float4 far_layer = g_clouds[1].Sample(g_albedo_sampler, uv + g_toon_light.zw);
   sky = lerp(sky, near_layer.rgb, near_layer.a);
   return lerp(sky, far_layer.rgb, far_layer.a);
+}
+
+// 4 = water, 5 = liquid chocolate (the water's layers, lit).
+bool IsWater() { return g_toon_spec.w > 3.5f && g_toon_spec.w < 5.5f; }
+
+// The water shader (D7A9826BB002FEE6): layers t0, t1 at uv * toon_bands +
+// toon_light; toon_params is its c42 (x mode, y and z layer alpha scales, w gain).
+float3 WaterMix(float2 uv) {
+  float2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
+  float2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
+  float4 t0 = g_clouds[0].Sample(g_albedo_sampler, uv0);
+  float4 t1 = g_clouds[1].Sample(g_albedo_sampler, uv1);
+  float a0 = t0.a * g_toon_params.y;
+  float a1 = t1.a * g_toon_params.z;
+  float3 color = t0.rgb;
+  if (g_toon_params.x < 0.5f) {
+    color = a0 * t0.rgb + (1.0f - a0) * a1 * t1.rgb;
+  } else if (g_toon_params.x < 1.5f) {
+    color = a0 * t0.rgb + a1 * t1.rgb;
+  } else if (g_toon_params.x < 2.5f) {
+    // Foam: layer 0 at both UV sets, plus layer 1's alpha at twice each.
+    float3 t0_second = g_clouds[0].Sample(g_albedo_sampler, uv1).rgb;
+    float foam = g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv0).a +
+                 g_clouds[1].Sample(g_albedo_sampler, 2.0f * uv1).a;
+    color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0f, 0.0f);
+  }
+  return color;
+}
+
+// The liquid chocolate (75925DEDE5E2E472) lights the mix through a normal map
+// at uv0 * c43.y: c43.z |N.V| mix + c43.w |R.V|^c50.x. detail_bias holds its
+// c42 (light, w = use the sun), detail_contrast its c43, toon_spec.x its c50.x.
+float3 LightLiquid(VsOutput input, float3 mix) {
+  float3 N = normalize(input.world_normal);
+  float3 light = g_detail_bias.w > 0.5f ? g_sun_dir.xyz : -N;
+  light = length(g_detail_bias.xyz) > 0.1f ? g_detail_bias.xyz : light;
+  float2 uv0 = input.uv * g_toon_bands.xy + g_toon_light.xy;
+  float4 tn = g_detail.Sample(g_albedo_sampler, uv0 * g_detail_contrast.y) * 2.0f - 1.0f;
+  tn *= rsqrt(max(dot(tn, tn), 1e-8f));  // The game normalizes all four channels.
+  float3 T = SurfaceTangent(N, input.world_pos, input.uv);
+  float3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_detail_contrast.x * tn.z * N);
+  float3 l = normalize(light);
+  float3 r = normalize(2.0f * abs(dot(n, l)) * n - l);
+  float3 v = normalize(g_camera_pos.xyz - input.world_pos);
+  float spec = g_detail_contrast.w * pow(abs(dot(r, v)), g_toon_spec.x);
+  return g_detail_contrast.z * abs(dot(v, n)) * mix + spec;
+}
+
+float3 WaterColor(VsOutput input) {
+  float3 color = WaterMix(input.uv);
+  if (g_toon_spec.w > 4.5f) {
+    color = LightLiquid(input, color);
+  }
+  return saturate(color * g_toon_params.w);
 }
 
 
@@ -360,7 +437,7 @@ PsOutput ps_main(VsOutput input) {
     float3 detail = g_detail.Sample(g_albedo_sampler, det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
-  if (g_toon_spec.w > 2.5f) {
+  if (abs(g_toon_spec.w - 3.0f) < 0.5f) {
     base_srgb = saturate(base_srgb + Gloss(N, input.world_pos) * texel.a);
   }
   if (fmod(g_albedo_params.w, 2.0f) > 0.5f) {
@@ -369,8 +446,9 @@ PsOutput ps_main(VsOutput input) {
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
   float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
-  float3 shaded = albedo * CelFactor(N, L, input.shadow_clip, input.world_pos, depth) *
-                  CharacterRimFactor(N, input.world_pos, input.vtx_flags);
+  float2 rim = CharacterRim(N, input.world_pos, input.vtx_flags);
+  float3 shaded =
+      albedo * CelFactor(N, L, input.shadow_clip, input.world_pos, depth) * rim.x + rim.y;
   float3 final_rgb = lerp(shaded, albedo, saturate(g_object_meta.z));
   if (g_toon_spec.w > 0.5f && g_toon_spec.w < 1.5f) {
     final_rgb = ShadeBumpToon(input, texel.rgb, texel.a);
@@ -380,6 +458,10 @@ PsOutput ps_main(VsOutput input) {
   float ink_fade = saturate(g_shadow_params.y * depth);
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * input.vtx_flags.a;
+  if (IsWater()) {
+    final_rgb = WaterColor(input);
+    blend_alpha = saturate(input.vtx_flags.a);
+  }
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
   o.edge_data = g_albedo_params.w > 1.5f ? 0.0f : EdgeData(input.uv, input.uv1,
@@ -483,6 +565,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_toon_params;
   vec4 g_toon_spec;
   vec4 g_albedo_params;
+  vec4 g_morph_meta;
 };
 
 struct BoneMat {
@@ -519,8 +602,18 @@ vec3 MulBoneDir(BoneMat m, vec3 n) {
   return n.x * m.r0.xyz + n.y * m.r1.xyz + n.z * m.r2.xyz;
 }
 
+vec3 MorphOffset(uint vertex_id) {
+  if (vertex_id >= uint(g_morph_meta.y + 0.5)) {
+    return vec3(0.0);
+  }
+  BoneMat m = g_bones[uint(g_morph_meta.x + 0.5) + vertex_id / 4u];
+  vec4 rows[4] = vec4[4](m.r0, m.r1, m.r2, m.r3);
+  return rows[vertex_id % 4u].xyz;
+}
+
 void main() {
-  vec3 local_pos = in_pos;
+  vec3 morphed_pos = in_pos + MorphOffset(uint(gl_VertexIndex));
+  vec3 local_pos = morphed_pos;
   vec3 local_nrm = in_normal;
 
   uint bone_count = uint(g_skin_meta.x + 0.5);
@@ -535,8 +628,8 @@ void main() {
       BoneMat m1 = g_bones[base_bone + idx.y];
       BoneMat m2 = g_bones[base_bone + idx.z];
       BoneMat m3 = g_bones[base_bone + idx.w];
-      local_pos = MulBonePos(m0, in_pos) * w.x + MulBonePos(m1, in_pos) * w.y +
-                  MulBonePos(m2, in_pos) * w.z + MulBonePos(m3, in_pos) * w.w;
+      local_pos = MulBonePos(m0, morphed_pos) * w.x + MulBonePos(m1, morphed_pos) * w.y +
+                  MulBonePos(m2, morphed_pos) * w.z + MulBonePos(m3, morphed_pos) * w.w;
       local_nrm = MulBoneDir(m0, in_normal) * w.x + MulBoneDir(m1, in_normal) * w.y +
                   MulBoneDir(m2, in_normal) * w.z + MulBoneDir(m3, in_normal) * w.w;
     }
@@ -657,6 +750,32 @@ vec3 AddClouds(vec3 sky, vec2 uv) {
   return mix(sky, far_layer.rgb, far_layer.a);
 }
 
+bool IsWater() { return g_toon_spec.w > 3.5 && g_toon_spec.w < 5.5; }
+
+vec4 WaterLayer0(vec2 uv) { return texture(sampler2D(g_clouds[0], g_albedo_sampler), uv); }
+
+vec4 WaterLayer1(vec2 uv) { return texture(sampler2D(g_clouds[1], g_albedo_sampler), uv); }
+
+vec3 WaterMix(vec2 uv) {
+  vec2 uv0 = uv * g_toon_bands.xy + g_toon_light.xy;
+  vec2 uv1 = uv * g_toon_bands.zw + g_toon_light.zw;
+  vec4 t0 = WaterLayer0(uv0);
+  vec4 t1 = WaterLayer1(uv1);
+  float a0 = t0.a * g_toon_params.y;
+  float a1 = t1.a * g_toon_params.z;
+  vec3 color = t0.rgb;
+  if (g_toon_params.x < 0.5) {
+    color = a0 * t0.rgb + (1.0 - a0) * a1 * t1.rgb;
+  } else if (g_toon_params.x < 1.5) {
+    color = a0 * t0.rgb + a1 * t1.rgb;
+  } else if (g_toon_params.x < 2.5) {
+    vec3 t0_second = WaterLayer0(uv1).rgb;
+    float foam = WaterLayer1(2.0 * uv0).a + WaterLayer1(2.0 * uv1).a;
+    color = a0 * t0.rgb * t0_second + max(g_toon_params.z * foam - 1.0, 0.0);
+  }
+  return color;
+}
+
 
 float Gloss(vec3 N, vec3 world_pos) {
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
@@ -683,17 +802,24 @@ vec4 EdgeData(vec2 uv0, vec2 uv1, vec4 vtx_flags) {
               (mod(key, 251.0) + 1.0) / 255.0);
 }
 
-float CharacterRimFactor(vec3 N, vec3 world_pos, vec4 vtx_flags) {
+float RimBand(vec3 N, vec3 v, float offset, float bias) {
+  float facing = clamp(dot(N, v + vec3(offset, 0.0, 0.0)), 0.0, 1.0);
+  float band = (0.2 * facing + bias) / (1.0 + bias);
+  return band * band;
+}
+
+vec2 CharacterRim(vec3 N, vec3 world_pos, vec4 vtx_flags) {
   if (abs(g_toon_spec.w - 2.0) > 0.5 || g_toon_params.w >= 0.5 ||
       g_toon_spec.x <= 0.0 || vtx_flags.r > 0.9) {
-    return 1.0;
+    return vec2(1.0, 0.0);
   }
   vec3 v = normalize(g_camera_pos.xyz - world_pos);
-  float facing = clamp(dot(N, v + vec3(g_toon_bands.x, 0.0, 0.0)), 0.0, 1.0);
-  float band = (0.2 * facing + g_toon_bands.y) / (1.0 + g_toon_bands.y);
-  bool in_rim = band * band <= g_toon_bands.z;
-  bool keyed = dot(N, normalize(g_toon_light.xyz)) > 0.0;
-  return (in_rim && keyed) ? g_cel_params.z : 1.0;
+  if (dot(N, normalize(g_toon_light.xyz)) > 0.0) {
+    bool lit_rim = RimBand(N, v, g_toon_bands.x, g_toon_bands.y) <= g_toon_bands.z;
+    return vec2(1.0, lit_rim ? 0.1 : 0.0);
+  }
+  bool dark_rim = RimBand(N, v, g_toon_params.y, g_toon_params.x) <= 0.125;
+  return vec2(dark_rim ? g_cel_params.z : 1.0, 0.0);
 }
 
 float ShadowVisibility(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos) {
@@ -730,6 +856,31 @@ vec3 SurfaceTangent(vec3 N, vec3 world_pos, vec2 uv) {
   t -= N * dot(N, t);
   float len = length(t);
   return len > 1e-8 ? t / len : vec3(1.0, 0.0, 0.0);
+}
+
+vec3 LightLiquid(vec3 mix_rgb) {
+  vec3 N = normalize(in_world_normal);
+  vec3 light = g_detail_bias.w > 0.5 ? g_sun_dir.xyz : -N;
+  light = length(g_detail_bias.xyz) > 0.1 ? g_detail_bias.xyz : light;
+  vec2 uv0 = in_uv * g_toon_bands.xy + g_toon_light.xy;
+  vec4 tn = texture(sampler2D(g_detail, g_albedo_sampler), uv0 * g_detail_contrast.y) *
+                2.0 - 1.0;
+  tn *= inversesqrt(max(dot(tn, tn), 1e-8));
+  vec3 T = SurfaceTangent(N, in_world_pos, in_uv);
+  vec3 n = normalize(tn.x * T + tn.y * cross(N, T) + g_detail_contrast.x * tn.z * N);
+  vec3 l = normalize(light);
+  vec3 r = normalize(2.0 * abs(dot(n, l)) * n - l);
+  vec3 v = normalize(g_camera_pos.xyz - in_world_pos);
+  float spec = g_detail_contrast.w * pow(abs(dot(r, v)), g_toon_spec.x);
+  return g_detail_contrast.z * abs(dot(v, n)) * mix_rgb + spec;
+}
+
+vec3 WaterColor() {
+  vec3 color = WaterMix(in_uv);
+  if (g_toon_spec.w > 4.5) {
+    color = LightLiquid(color);
+  }
+  return clamp(color * g_toon_params.w, 0.0, 1.0);
 }
 
 vec3 QuantizeBumpToon(vec3 color) {
@@ -782,7 +933,7 @@ void main() {
     vec3 detail = texture(sampler2D(g_detail, g_albedo_sampler), det_uv).rgb;
     base_srgb = ApplyDetail(base_srgb, detail);
   }
-  if (g_toon_spec.w > 2.5) {
+  if (abs(g_toon_spec.w - 3.0) < 0.5) {
     base_srgb = clamp(base_srgb + Gloss(N, in_world_pos) * texel.a, 0.0, 1.0);
   }
   if (mod(g_albedo_params.w, 2.0) > 0.5) {
@@ -790,8 +941,9 @@ void main() {
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
   float depth = gl_FragCoord.z;
-  vec3 shaded = albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) *
-                CharacterRimFactor(N, in_world_pos, in_vtx_flags);
+  vec2 rim = CharacterRim(N, in_world_pos, in_vtx_flags);
+  vec3 shaded =
+      albedo * CelFactor(N, L, in_shadow_clip, in_world_pos, depth) * rim.x + rim.y;
   vec3 final_rgb = mix(shaded, albedo, clamp(g_object_meta.z, 0.0, 1.0));
   if (g_toon_spec.w > 0.5 && g_toon_spec.w < 1.5) {
     final_rgb = ShadeBumpToon(texel.rgb, texel.a);
@@ -800,6 +952,10 @@ void main() {
   float ink_fade = clamp(g_shadow_params.y * depth, 0.0, 1.0);
   // Blended world shaders take their opacity from vertex alpha too (D8B18E49).
   float blend_alpha = alpha * in_vtx_flags.a;
+  if (IsWater()) {
+    final_rgb = WaterColor();
+    blend_alpha = clamp(in_vtx_flags.a, 0.0, 1.0);
+  }
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
   out_edge_data = g_albedo_params.w > 1.5 ? vec4(0.0)

@@ -56,8 +56,8 @@ struct CapturedDrawItem {
   // specular power c50.x. detail_tex holds the normal map for these.
   bool bump_toon = false;
   // Characters (4BF67242D1BAAD3B) reuse the toon arrays for their rim shading:
-  // toon_light = c32 (key light), toon_bands = c33, toon_params = c39,
-  // toon_spec = c47.
+  // toon_light = c32 (key light), toon_bands = c33, toon_params = (c40.y,
+  // c40.z, unused, c39.w), toon_spec = c47.
   bool character_rim = false;
   float toon_light[4] = {};   // c44: xyz light vector, w > 0.5 = use the sun
   float toon_bands[4] = {};   // c45: xyz band thresholds, w = band step
@@ -73,6 +73,9 @@ struct CapturedDrawItem {
   uint32_t prim_count = 0;
   uint32_t bone_offset = 0;  // Index into NativeFrameScene::bones
   uint32_t bone_count = 0;   // 0 = static mesh, 1..64 = GPU-skinned
+  // Blended morph target offsets (faces), four vertices per bones entry.
+  uint32_t morph_offset = 0;
+  uint32_t morph_vertices = 0;
   bool skinned = false;
   bool is_transparent = false;
   bool two_sided = false;
@@ -89,7 +92,22 @@ struct CapturedDrawItem {
   int32_t facing_band = -1;  // The N.L band: 1 on, 0 off, -1 unknown
   float gloss[4] = {};  // D477 specular: x = scale c47.x, y = power c50.x, z = c40.z
   bool sky_clouds = false;  // 49EB sky: two scrolling cloud layers over the base
-  CapturedTextureInfo cloud_tex[2];
+  CapturedTextureInfo cloud_tex[2];  // Sky cloud layers, or the water's tf0 and tf1
+  // D7A9 water: two scrolling layers. Per layer pair xy = layer 0, zw = layer 1.
+  bool water = false;
+  float water_params[4] = {};       // PS c42: mode, layer alpha scales, gain
+  float water_scale[4] = {};        // VS c46: uv0 scale
+  float water_scroll[4] = {};       // VS c47: UV scroll per clock unit
+  float water_wobble[4] = {};       // VS c45: wobble amplitude
+  float water_wobble_rate[4] = {};  // VS c43: wobble cycles per clock unit
+  float water_uv[4] = {};           // UV offsets at this frame
+  // 7592 liquid chocolate: the water's layers (its PS c44 in water_params), lit
+  // through a normal map on tf2.
+  bool liquid_lit = false;
+  CapturedTextureInfo liquid_normal_tex;
+  float liquid_light[4] = {};    // PS c42: light vector, w > 0.5 = use the sun
+  float liquid_shading[4] = {};  // PS c43: normal z scale, normal uv scale, N.V gain, spec
+  float liquid_spec_power = 0.0f;  // PS c50.x
   float cloud_speed[4] = {};  // UV scroll per clock unit (VS c46): xy near, zw far
   float cloud_uv[4] = {};     // UV offsets of the cloud layers at this frame
 };

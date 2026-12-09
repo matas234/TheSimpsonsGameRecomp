@@ -425,13 +425,14 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       if (w1 == 0xC0852CFEu) {
         const float f0 = LoadGuestFloat(base, w2 + 0);
         const float f1 = LoadGuestFloat(base, w2 + 4);
-        const float f2 = LoadGuestFloat(base, w2 + 8);
         const float f3 = LoadGuestFloat(base, w2 + 12);
-        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f2) && IsFinite(f3) &&
-            std::fabs(f0) > 1e-4f && std::fabs(f1) > 1e-4f && f2 > 1e-4f) {
+        // c47.z is E170's cast-shadow switch, not the detail strength (c49.w,
+        // read at draw time), so a zero there still has a detail layer.
+        if (IsFinite(f0) && IsFinite(f1) && IsFinite(f3) && std::fabs(f0) > 1e-4f &&
+            std::fabs(f1) > 1e-4f) {
           item.detail_params[0] = f0;
           item.detail_params[1] = f1;
-          item.detail_params[2] = f2;
+          item.detail_params[2] = 1.0f;
           item.detail_params[3] = f3;
           has_detail_params = true;
         }
@@ -602,6 +603,57 @@ void CaptureSkyClouds(const uint8_t* base, uint32_t device, CapturedDrawItem& it
   ScrollSkyClouds(base, device, item);
 }
 
+// The water's vertex shader (622A) offsets uv0 * c46 by c47 * c22.x plus a wobble
+// c45 * sin(2 pi c43 c22.x) in x and z, cos in y and w. Refreshed on replay too.
+void ScrollWater(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float clock[4] = {};
+  if (!LoadVertexConstant(base, device, 22, clock)) {
+    return;
+  }
+  constexpr float kTwoPi = 6.28318531f;
+  for (int i = 0; i < 4; ++i) {
+    const float phase = std::fmod(item.water_wobble_rate[i] * clock[0], 1.0f) * kTwoPi;
+    const float wobble = i % 2 == 0 ? std::sin(phase) : std::cos(phase);
+    item.water_uv[i] =
+        std::fmod(item.water_scroll[i] * clock[0], 1.0f) + item.water_wobble[i] * wobble;
+  }
+}
+
+void CaptureWater(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  if (!LoadVertexConstant(base, device, 43, item.water_wobble_rate) ||
+      !LoadVertexConstant(base, device, 45, item.water_wobble) ||
+      !LoadVertexConstant(base, device, 46, item.water_scale) ||
+      !LoadVertexConstant(base, device, 47, item.water_scroll) ||
+      !LoadPixelConstant(base, device, 42, item.water_params) ||
+      !CaptureTextureFromDeviceSlot(base, device, 0, item.cloud_tex[0]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 1, item.cloud_tex[1])) {
+    return;
+  }
+  item.water = true;
+  ScrollWater(base, device, item);
+}
+
+// The liquid chocolate's vertex shader (1D27) scrolls the same way with no wobble;
+// its pixel shader mixes the layers like the water and lights them (see CLAUDE.md).
+void CaptureLiquidChocolate(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  float c50[4] = {};
+  if (!LoadVertexConstant(base, device, 46, item.water_scale) ||
+      !LoadVertexConstant(base, device, 47, item.water_scroll) ||
+      !LoadPixelConstant(base, device, 42, item.liquid_light) ||
+      !LoadPixelConstant(base, device, 43, item.liquid_shading) ||
+      !LoadPixelConstant(base, device, 44, item.water_params) ||
+      !LoadPixelConstant(base, device, 50, c50) ||
+      !CaptureTextureFromDeviceSlot(base, device, 0, item.cloud_tex[0]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 1, item.cloud_tex[1]) ||
+      !CaptureTextureFromDeviceSlot(base, device, 2, item.liquid_normal_tex)) {
+    return;
+  }
+  item.liquid_spec_power = c50[0];
+  item.liquid_lit = true;
+  item.water = true;
+  ScrollWater(base, device, item);
+}
+
 // The world shaders switch cast shadow and the N.L band per draw from their
 // constants; D477 also adds a specular highlight (see CLAUDE.md).
 void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
@@ -611,9 +663,19 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   constexpr uint64_t kChocolate = 0xD47763174A0A2B92ull;
   constexpr uint64_t kDetailWorld = 0xE170B95B0BC27F3Cull;
   constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
+  constexpr uint64_t kWater = 0xD7A9826BB002FEE6ull;
+  constexpr uint64_t kLiquidChocolate = 0x75925DEDE5E2E472ull;
   item.pixel_shader = PixelShaderHash(base, device);
   if (item.pixel_shader == kSky) {
     CaptureSkyClouds(base, device, item);
+    return;
+  }
+  if (item.pixel_shader == kWater) {
+    CaptureWater(base, device, item);
+    return;
+  }
+  if (item.pixel_shader == kLiquidChocolate) {
+    CaptureLiquidChocolate(base, device, item);
     return;
   }
   float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
@@ -676,17 +738,23 @@ void CaptureBumpToonConstants(const uint8_t* base, uint32_t device,
   item.toon_spec[2] = power[0];
 }
 
-// The character pixel shader darkens a rim band from per-draw constants; read
-// them for skinned draws the same way.
+// The character pixel shader flags rim bands from per-draw constants. Other
+// skinned meshes (Land of Chocolate's marshmallows) use other shaders, whose
+// constants would put dark bands on them.
 void CaptureCharacterRimConstants(const uint8_t* base, uint32_t device,
                                   CapturedDrawItem& item) {
-  if (!item.skinned) {
+  constexpr uint64_t kCharacter = 0x4BF67242D1BAAD3Bull;
+  if (!item.skinned || item.pixel_shader != kCharacter) {
     return;
   }
+  float shadow_band[4];
   item.character_rim = LoadPixelConstant(base, device, 32, item.toon_light) &&
                        LoadPixelConstant(base, device, 33, item.toon_bands) &&
                        LoadPixelConstant(base, device, 39, item.toon_params) &&
+                       LoadPixelConstant(base, device, 40, shadow_band) &&
                        LoadPixelConstant(base, device, 47, item.toon_spec);
+  item.toon_params[0] = shadow_band[1];
+  item.toon_params[1] = shadow_band[2];
 }
 
 void CaptureMaterialTexture(const uint8_t* base, uint32_t mat_ptr, CapturedTextureInfo& tex_out) {
@@ -1330,6 +1398,75 @@ void RecordShadowCasterDraw(const uint8_t* base, uint32_t device_addr,
   }
 }
 
+// The character vertex shader (5DB96C8D02C3ABAF) adds up to six morph targets
+// (mouth and face shapes) to the position before skinning when VS c39.w is set.
+// Weights are c38.xyzw and c39.xy; each target is a big-endian float3 offset per
+// vertex in vertex streams 1-6, which sit in fetch constants 94 down to 89.
+struct MorphTarget {
+  const uint8_t* data = nullptr;
+  uint32_t vertices = 0;
+  float weight = 0.0f;
+};
+
+uint32_t LoadMorphTargets(const uint8_t* base, uint32_t device, MorphTarget targets[6]) {
+  constexpr uint32_t kFetchConstantOffset = 1152;
+  float weights[8];
+  const uint8_t* phys = GetPhysicalMemBase();
+  if (!phys || !LoadVertexConstant(base, device, 38, weights) ||
+      !LoadVertexConstant(base, device, 39, weights + 4) || weights[7] <= 0.5f) {
+    return 0;
+  }
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < 6; ++i) {
+    const uint32_t fetch_addr = device + kFetchConstantOffset + (94u - i) * 8u;
+    const uint32_t word0 = LoadGuestU32(base, fetch_addr);
+    const uint32_t address = word0 & 0x1FFFFFFCu;
+    const uint32_t bytes = ((LoadGuestU32(base, fetch_addr + 4) >> 2) & 0xFFFFFFu) * 4u;
+    if (std::abs(weights[i]) < 1e-4f || (word0 & 3u) != 3u || address == 0 ||
+        uint64_t(address) + bytes > 0x20000000ull) {
+      continue;
+    }
+    targets[count++] = {phys + address, bytes / 12u, weights[i]};
+  }
+  return count;
+}
+
+float LoadBigEndianFloat(const uint8_t* p) {
+  uint32_t value;
+  std::memcpy(&value, p, sizeof(value));
+  return std::bit_cast<float>(std::byteswap(value));
+}
+
+// Blends the draw's morph targets on the CPU and stores the offsets in the bone
+// buffer, four float4 offsets per entry, for the scene vertex shader.
+void AppendMorphOffsets(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
+  constexpr uint32_t kMaxMorphVertices = 65536;
+  MorphTarget targets[6];
+  const uint32_t count = LoadMorphTargets(base, device, targets);
+  if (count == 0) {
+    return;
+  }
+  uint32_t vertices = kMaxMorphVertices;
+  for (uint32_t t = 0; t < count; ++t) {
+    vertices = std::min(vertices, targets[t].vertices);
+  }
+  const size_t first = g_accumulating.bones.size();
+  const size_t entries = (size_t(vertices) + 3u) / 4u;
+  if (vertices == 0 || first + entries > kMaxCapturedBonesPerFrame) {
+    return;
+  }
+  g_accumulating.bones.resize(first + entries);
+  float* out = g_accumulating.bones[first].data();
+  for (uint32_t t = 0; t < count; ++t) {
+    for (uint32_t v = 0; v < vertices * 3u; ++v) {
+      out[(v / 3u) * 4u + v % 3u] += targets[t].weight *
+                                     LoadBigEndianFloat(targets[t].data + v * 4u);
+    }
+  }
+  item.morph_offset = uint32_t(first);
+  item.morph_vertices = vertices;
+}
+
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
@@ -1444,6 +1581,11 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
     item.base_color[2] = 0.50f + 0.35f * float((h >> 16) & 0xFF) / 255.0f;
     if (item.base_color[3] <= 0.0f) item.base_color[3] = 1.0f;
   }
+  if (item.water) {  // Opacity is vertex alpha alone; the layers carry the color.
+    item.is_transparent = true;
+    item.alpha_cutout = 0.0f;
+    item.base_color[0] = item.base_color[1] = item.base_color[2] = item.base_color[3] = 1.0f;
+  }
 
   const bool has_skin_palette = t_active_scope.skinned &&
                                 t_last_skin_palette.atomic == t_active_scope.atomic &&
@@ -1525,6 +1667,9 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
         g_accumulating.bones.resize(base_off);
       }
     }
+  }
+  if (item.skinned) {
+    AppendMorphOffsets(base, device_addr, item);
   }
 
   g_accumulating.draws.push_back(item);
@@ -1648,6 +1793,9 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
     g_accumulating.draws.push_back(item);
     if (item.sky_clouds) {
       ScrollSkyClouds(base, device, g_accumulating.draws.back());
+    }
+    if (item.water) {
+      ScrollWater(base, device, g_accumulating.draws.back());
     }
     if (item.ink_id_at_replay && has_ink_id) {
       g_accumulating.draws.back().object_id = ink_id;
