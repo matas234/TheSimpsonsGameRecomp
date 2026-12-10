@@ -480,6 +480,23 @@ void BuildDirectionalShadowMatrix(const float cam_pos[3], const float sun_dir_in
   MulMat4(view, proj, out_vp);
 }
 
+// Clip-space batches (glow strips) hold the game's clip x, y and w; dividing x
+// and y by the projection scale gives the view position the particle pass expects.
+void ToParticleViewSpace(const NativeFrameScene& scene, const float proj[4],
+                         uint32_t vertex_total, CapturedParticleVertex* mapped) {
+  if (proj[0] == 0.0f || proj[1] == 0.0f) return;
+  for (const auto& batch : scene.particle_batches) {
+    if (!batch.clip_space || batch.first_vertex + batch.vertex_count > vertex_total)
+      continue;
+    const uint32_t end = batch.first_vertex + batch.vertex_count;
+    for (uint32_t i = batch.first_vertex; i < end; ++i) {
+      const CapturedParticleVertex& src = scene.particle_vertices[i];
+      mapped[i].view[0] = src.view[0] / proj[0];
+      mapped[i].view[1] = src.view[1] / proj[1];
+    }
+  }
+}
+
 void DecodePackedNormal2_10_10_10(uint32_t word, float out[3]) {
   auto unpack = [](int32_t v) -> float {
     v = (v << 22) >> 22;
@@ -1698,6 +1715,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
           std::min<size_t>(scene.particle_vertices.size(), kMaxParticleVerticesUpload));
       std::memcpy(particle_vb_mapped_[ring], scene.particle_vertices.data(),
                   size_t(particle_vertex_total) * sizeof(CapturedParticleVertex));
+      ToParticleViewSpace(
+          scene, particle_proj, particle_vertex_total,
+          reinterpret_cast<CapturedParticleVertex*>(particle_vb_mapped_[ring]));
       device_->FlushForWrite(particle_vb_rings_[ring], 0,
                              uint64_t(particle_vertex_total) * sizeof(CapturedParticleVertex));
       std::memcpy(cb_ptr + uint64_t(kCbStride) * kParticleCbSlot, particle_proj,

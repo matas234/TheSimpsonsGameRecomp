@@ -77,7 +77,7 @@ python tools/bench/native_parity_bench.py \
   brings back the game's buffers from the session that saved it, which native
   never saw recorded, so before this native drew no level scenery after a load
   (SPR_HUB_2: river only, 0.56). Snapshots saved before this change load
-  without that data and need recording again. LAND_OF_CHOCOLATE_1: 0.966
+  without that data and need recording again. LAND_OF_CHOCOLATE_1: 0.978
   against emulated. SPR_HUB_3 (hub street car park): 0.956. SPR_HUB_1 and
   SPR_HUB_2 predate the change.
 - Quick launch boot: the title screen (front-end state 6, `0x82D08C98`) takes
@@ -276,6 +276,18 @@ Shading pipeline (Land of Chocolate):
   lit (about 1.8x brighter than emulated). Found by zeroing `4694`'s `c46.x` in
   emulated, which lit exactly those pixels, then logging the GPU's vertex data.
   SPR_HUB_3 SSIM 0.934 to 0.956.
+- Glow strips: `sub_82751E38` reserves vertex memory, draws with DrawVertices
+  (return address `0x82751E7C`) and returns the pointer, so the game writes the
+  vertices after the draw call. Pixel shader `1E3D21E625E808AD` (VS
+  `458F2C9A0EEB7567`) draws triangle strips of 32-byte vertices: object-space
+  float3 position, float alpha, float4 uv (xy used). Clip = `x c0 + y c1 + z c2
+  + c3` (VS constants), colour = texture × (`c4.rgb`, `c4.w` × vertex alpha),
+  drawn additive and alpha-blended. They make the pink light beam over the
+  hub's Buddha collectible and white chunks in the Land of Chocolate pretzel
+  burst (found by skipping shaders in emulated). Native reads the vertices at
+  publish, keeps the game's clip x, y and w, and draws them in the particle
+  pass (`CapturedParticleBatch::clip_space`). Land of Chocolate SSIM 0.966 to
+  0.978.
 - Pixel shader identity: the bound shader object (`device + 12684`) holds its
   data blob at +24 and the `0x102A1100` container header at +40; the header's
   program descriptor (offset at header + 24) gives the code offset in the blob
@@ -536,11 +548,10 @@ Differences seen in several levels:
    notes).
 6. 3D particles and billboards. Particles from
    `sub_82772CA8` (call site `82773394`) are in progress, uncommitted: see
-   `docs/native-particles.md`. `sub_82751E38` is
-   a shared draw-vertices wrapper; its caller at `8277E640` sends world-space
-   triangle strips with 32-byte vertices (position, then five floats: 0/1
-   flags, u, and a per-strip value), probably ribbons or trails. Skipping that
-   caller stalls level start. The other caller (`8275F6E4`) is not identified.
+   `docs/native-particles.md`. Glow strips are drawn (see the verified facts).
+   Still missing in the hub (SPR_HUB_3, live): a white star flare on the pipes;
+   native's Buddha beam is a little fainter than emulated's (cause not found,
+   the beam pulses, so the shots may just be at different moments).
 7. Springfield hub street (`SPR_HUB`, debug menu teleport to
    `-44.65, -0.00, 22.05`): native draws two things lighter than emulated.
    - The streak lines on City Hall's blue windows are white in native and a

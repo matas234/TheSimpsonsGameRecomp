@@ -1,7 +1,6 @@
 # Native particles: status and notes
 
-Work in progress, parked until more of Land of Chocolate matches emulated. The
-code is uncommitted in the working tree (see "Code" below).
+Committed in 8607f400; glow strips (see CLAUDE.md) were added later.
 
 Test case: Land of Chocolate, the bunny jumping through the pretzel
 (`--quick_launch_level=LAND_OF_CHOCOLATE`, START at 7 s, A at 10.5/13/15.5 s;
@@ -73,7 +72,7 @@ the burst happens about 24-30 s after launch).
   dimmed, not hidden. Native draws such batches twice: once with depth test
   `GreaterEqual` at full colour, once with `Less` and RGB times `c25.x`.
 
-## Code (uncommitted)
+## Code
 
 - `simpsons/src/native/particle_shader.{h,cpp}`: CPU transcription of the VS,
   checked against the Python version on dumped draws.

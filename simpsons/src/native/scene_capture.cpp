@@ -104,6 +104,11 @@ constexpr uint32_t kMaxSamplers = 16;
 constexpr uint32_t kParticleDrawCaller = 0x82773394;
 constexpr size_t kMaxParticleVerticesPerFrame = 32768;
 constexpr uint32_t kParticleRecordBytes = 64;
+// sub_82751E38 hands out vertex memory and draws from here before the game fills it.
+constexpr uint32_t kStripDrawCaller = 0x82751E7C;
+// Glow strips, such as the light beam over a collectible (VS 458F2C9A0EEB7567).
+constexpr uint64_t kGlowStripShader = 0x1E3D21E625E808ADull;
+constexpr uint32_t kStripVertexBytes = 32;
 
 struct LastSkinPalette {
   uint32_t atomic = 0;
@@ -157,6 +162,17 @@ struct PendingParticleDraw {
 };
 // Particle draws of the frame being built; their records are read at publish.
 std::vector<PendingParticleDraw> g_pending_particles;
+
+struct PendingStripDraw {
+  uint32_t vertices_phys = 0;
+  uint32_t vertex_count = 0;
+  float color[4] = {};  // VS c4: colour, and the scale of each vertex's alpha
+  float to_clip[4][4] = {};  // VS c0-c3: clip = x c0 + y c1 + z c2 + c3
+  CapturedTextureInfo tex;
+  bool additive = true;
+};
+// Glow strip draws of the frame being built; their vertices are read at publish.
+std::vector<PendingStripDraw> g_pending_strips;
 // Draws recorded into static command buffers at load time, keyed by buffer handle.
 // The game replays these every frame (sky, distant scenery) without re-drawing.
 std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
@@ -1110,6 +1126,33 @@ void RecordParticleDraw(const uint8_t* base, uint32_t device, uint32_t prim_type
   g_pending_particles.push_back(draw);
 }
 
+// A strip vertex: world position, alpha, then uv (float4, xy used); big-endian.
+void RecordGlowStripDraw(const uint8_t* base, uint32_t device, uint32_t prim_type,
+                         uint32_t start_vertex, uint32_t vertex_count) {
+  constexpr uint32_t kTriangleStrip = 6;
+  if (prim_type != kTriangleStrip || vertex_count < 3u || t_recording_cmdbuf ||
+      !IsGuestRangeReadable(device + 1912u, 8) ||
+      !IsGuestRangeReadable(device + 12520u, 1) ||
+      uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kStripVertexBytes ||
+      PixelShaderHash(base, device) != kGlowStripShader) {
+    return;
+  }
+  PendingStripDraw draw;
+  if (!ReadParticleBlend(base, device, draw.additive) ||
+      !LoadVertexConstant(base, device, 4, draw.color)) {
+    return;
+  }
+  for (uint32_t row = 0; row < 4; ++row) {
+    if (!LoadVertexConstant(base, device, row, draw.to_clip[row])) return;
+  }
+  const uint32_t fetch = LoadGuestU32(base, device + 1912u);
+  draw.vertices_phys = (fetch & 0x1FFFFFFCu) + start_vertex * kStripVertexBytes;
+  draw.vertex_count = vertex_count;
+  CaptureTextureFromDeviceSlot(base, device, 0, draw.tex);
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_pending_strips.push_back(draw);
+}
+
 std::array<uint32_t, 16> LoadParticleRecord(const uint8_t* record) {
   std::array<uint32_t, 16> words{};
   for (uint32_t i = 0; i < words.size(); ++i) {
@@ -1199,6 +1242,70 @@ void BuildParticleBatches(NativeFrameScene& scene) {
   g_pending_particles.clear();
 }
 
+float LoadBigEndianFloat(const uint8_t* p) {
+  uint32_t value;
+  std::memcpy(&value, p, sizeof(value));
+  return std::bit_cast<float>(std::byteswap(value));
+}
+
+// Strip positions are in object space; the vertex keeps the game's clip x, y and
+// w (see CapturedParticleBatch::clip_space). The particle pass doubles colour
+// (its shader is 2 * texture * colour); the strip shader is texture * colour.
+CapturedParticleVertex ToStripVertex(const PendingStripDraw& draw, const uint8_t* v) {
+  const float x = LoadBigEndianFloat(v), y = LoadBigEndianFloat(v + 4);
+  const float z = LoadBigEndianFloat(v + 8);
+  float clip[4];
+  for (int k = 0; k < 4; ++k) {
+    clip[k] = x * draw.to_clip[0][k] + y * draw.to_clip[1][k] + z * draw.to_clip[2][k] +
+              draw.to_clip[3][k];
+  }
+  CapturedParticleVertex out;
+  out.view[0] = clip[0];
+  out.view[1] = clip[1];
+  out.view[2] = clip[3];
+  out.u = LoadBigEndianFloat(v + 16);
+  out.v = LoadBigEndianFloat(v + 20);
+  out.r = 0.5f * draw.color[0];
+  out.g = 0.5f * draw.color[1];
+  out.b = 0.5f * draw.color[2];
+  out.a = 0.5f * draw.color[3] * LoadBigEndianFloat(v + 12);
+  return out;
+}
+
+void AppendStripBatch(const PendingStripDraw& draw, const uint8_t* phys,
+                      NativeFrameScene& scene) {
+  const uint32_t triangles = draw.vertex_count - 2u;
+  if (scene.particle_vertices.size() + triangles * 3u > kMaxParticleVerticesPerFrame)
+    return;
+  CapturedParticleBatch batch;
+  batch.tex = draw.tex;
+  batch.additive = draw.additive;
+  batch.clip_space = true;
+  batch.first_vertex = uint32_t(scene.particle_vertices.size());
+  const uint8_t* vertices = phys + draw.vertices_phys;
+  for (uint32_t t = 0; t < triangles; ++t) {
+    for (uint32_t corner = t; corner < t + 3u; ++corner) {
+      const uint8_t* v = vertices + corner * kStripVertexBytes;
+      scene.particle_vertices.push_back(ToStripVertex(draw, v));
+    }
+  }
+  batch.vertex_count = triangles * 3u;
+  scene.particle_batches.push_back(batch);
+}
+
+// Called under g_scene_mutex at publish, after the game has written the vertices.
+void BuildGlowStripBatches(NativeFrameScene& scene) {
+  const uint8_t* phys = GetPhysicalMemBase();
+  for (const PendingStripDraw& draw : g_pending_strips) {
+    const uint64_t end = uint64_t(draw.vertices_phys) +
+                         uint64_t(draw.vertex_count) * kStripVertexBytes;
+    if (!phys || draw.vertices_phys == 0 || end > 0x20000000ull)
+      continue;
+    AppendStripBatch(draw, phys, scene);
+  }
+  g_pending_strips.clear();
+}
+
 }  // namespace
 
 void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
@@ -1209,6 +1316,10 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   }
   if (caller_lr == kParticleDrawCaller) {
     RecordParticleDraw(base, device_addr, prim_type, start_vertex, vertex_count);
+    return;
+  }
+  if (caller_lr == kStripDrawCaller) {
+    RecordGlowStripDraw(base, device_addr, prim_type, start_vertex, vertex_count);
     return;
   }
   // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts all submit 28-byte RwIm2DVertex
@@ -1433,12 +1544,6 @@ uint32_t LoadMorphTargets(const uint8_t* base, uint32_t device, MorphTarget targ
     targets[count++] = {phys + address, bytes / 12u, weights[i]};
   }
   return count;
-}
-
-float LoadBigEndianFloat(const uint8_t* p) {
-  uint32_t value;
-  std::memcpy(&value, p, sizeof(value));
-  return std::bit_cast<float>(std::byteswap(value));
 }
 
 // Blends the draw's morph targets on the CPU and stores the offsets in the bone
@@ -1728,6 +1833,7 @@ void PublishCapturedScene() {
                            !FreecamWorldFrozen();
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   BuildParticleBatches(g_accumulating);
+  BuildGlowStripBatches(g_accumulating);
   if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
     g_empty_publish_streak = 0;
     g_published.sequence = ++g_sequence;

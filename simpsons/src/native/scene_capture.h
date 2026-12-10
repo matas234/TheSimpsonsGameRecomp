@@ -164,6 +164,9 @@ struct CapturedParticleBatch {
   bool additive = true;  // RB_BLENDCONTROL dest = one; otherwise inverse source alpha
   // Draw only where the particle is behind scene depth (soft-occlusion emitters).
   bool behind_geometry = false;
+  // view holds the game's clip x, y and w; the renderer divides x and y by its
+  // projection scale, so the strip lands where the game draws it.
+  bool clip_space = false;
   uint32_t first_vertex = 0;
   uint32_t vertex_count = 0;
 };
