@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file        native/scene_capture.h
- * @brief       RenderWare 4.5 scene capture above PM4 for The Simpsons Game
+ * @brief       RenderWare 3.7 scene capture above PM4 for The Simpsons Game
  *
  * Captures RenderWare camera state, EA 0x3C43A23D mesh submissions, EA 0xEA2F
  * texture headers, and live animated skinning bone palettes (sub_826FE7C8) on
@@ -209,6 +209,12 @@ void PublishCapturedScene();
 void BeginCommandBufferCapture(uint32_t cmdbuf);
 void EndCommandBufferCapture();
 void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t cmdbuf);
+
+// The captured static command buffers, for a snapshot: a restore brings back the
+// guest's buffers from the session that saved it, which native never saw recorded.
+std::vector<uint8_t> SaveCommandBufferCaptures();
+// Replaces the captured buffers; false (and nothing changed) for a bad blob.
+bool RestoreCommandBufferCaptures(const std::vector<uint8_t>& blob);
 
 // Copies the most recently published complete scene into `out`. Returns true if
 // a non-empty valid scene is available.

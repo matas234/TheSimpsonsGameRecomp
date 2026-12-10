@@ -18,6 +18,7 @@
 
 #include "host_memory.h"
 #include "native_ragdoll_world.h"
+#include "native/scene_capture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -448,6 +449,8 @@ struct Snapshot {
   std::vector<SavedThread> threads;
   std::vector<uint8_t> gpu;  // the command processor's ring state
   std::vector<SavedObject> objects;
+  // Native's static command buffers (empty in older snapshot files).
+  std::vector<uint8_t> native;
 };
 std::map<std::string, Snapshot> g_snapshots;
 
@@ -1082,6 +1085,7 @@ bool WriteSnapshot(const std::filesystem::path& path, const std::filesystem::pat
     w.Put(object.guest_object);
     w.Bytes(object.name.data(), object.name.size());
   }
+  w.Bytes(snapshot.native.data(), snapshot.native.size());
   const bool written = std::ferror(file) == 0;
   const bool closed = std::fclose(file) == 0;
   if (!written || !closed)
@@ -1154,6 +1158,11 @@ bool ReadSnapshot(const std::filesystem::path& path, const std::filesystem::path
     object.guest_object = r.Get<uint32_t>();
     r.Bytes(object.name);
   }
+  // Optional, last: older files end before it.
+  Reader tail{file};
+  tail.Bytes(snapshot.native);
+  if (!tail.ok)
+    snapshot.native.clear();
   std::fclose(file);
   if (!r.ok || snapshot.pages.size() != std::size(kHeaps))
     return false;
@@ -1211,6 +1220,8 @@ bool Capture(PPCContext& ctx, Snapshot& snapshot) {
     return false;
   }
   const auto start = std::chrono::steady_clock::now();
+  // Before the freeze: a frozen thread may hold the scene capture's lock.
+  snapshot.native = simpsons::native::SaveCommandBufferCaptures();
   std::vector<ThreadRef> threads;
   if (!Freeze(threads))
     return false;
@@ -1309,6 +1320,10 @@ bool Apply(PPCContext& ctx, const Snapshot& snapshot) {
   Trace("apply: objects restored");
   Thaw(threads);
   Trace("apply: thawed");
+  // After the thaw, for the same reason as in Capture.
+  if (!snapshot.native.empty() &&
+      !simpsons::native::RestoreCommandBufferCaptures(snapshot.native))
+    REXLOG_WARN("[snapshot] native's static command buffers do not fit this build");
   // The main thread carries on from the saved frame start.
   for (const auto& saved : snapshot.threads)
     if (saved.main)

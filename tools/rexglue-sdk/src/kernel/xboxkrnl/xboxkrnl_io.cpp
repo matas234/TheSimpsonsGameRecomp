@@ -27,6 +27,7 @@
 #include <rex/system/util/string_utils.h>
 #include <rex/system/xevent.h>
 #include <rex/system/xfile.h>
+#include <rex/kernel/xboxkrnl/file_activity.h>
 #include <rex/system/xiocompletion.h>
 #include <rex/system/xsymboliclink.h>
 #include <rex/system/xthread.h>
@@ -39,6 +40,26 @@ REXCVAR_DEFINE_BOOL(log_file_opens, false, "Kernel",
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
+
+namespace {
+std::atomic<uint64_t> g_file_activity{0};
+std::atomic<FileActivityFilter> g_file_activity_filter{nullptr};
+
+void CountFileActivity(std::string_view path) {
+  const FileActivityFilter counts = g_file_activity_filter.load();
+  if (counts && !counts(path))
+    return;
+  g_file_activity.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+
+uint64_t FileActivityCount() {
+  return g_file_activity.load(std::memory_order_relaxed);
+}
+
+void SetFileActivityFilter(FileActivityFilter counts) {
+  g_file_activity_filter.store(counts);
+}
 
 struct CreateOptions {
   // https://processhacker.sourceforge.io/doc/ntioapi_8h.html
@@ -180,6 +201,7 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
     REXKRNL_IMPORT_FAIL("NtCreateFile", "path='{}' -> {:#x}", target_path, result);
   } else {
     REXKRNL_IMPORT_RESULT("NtCreateFile", "{:#x} handle={:#x}", result, handle);
+    CountFileActivity(target_path);
     if (REXCVAR_GET(log_file_opens)) {
       REXKRNL_INFO("[file-open] {}", target_path);
     }
@@ -218,6 +240,8 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else {
+    CountFileActivity(file->path());
   }
 
   if (XSUCCEEDED(result)) {
@@ -321,6 +345,8 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, mapped_void apc_r
   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else {
+    CountFileActivity(file->path());
   }
 
   if (XSUCCEEDED(result)) {
@@ -406,6 +432,8 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, mapped
   auto file = REX_KERNEL_OBJECTS()->LookupObject<XFile>(file_handle);
   if (!file) {
     result = X_STATUS_INVALID_HANDLE;
+  } else {
+    CountFileActivity(file->path());
   }
 
   // Execute write.

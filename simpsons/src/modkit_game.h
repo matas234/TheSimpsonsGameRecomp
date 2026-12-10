@@ -30,6 +30,8 @@ void InitText(rex::Runtime* runtime);
 void Tick(PPCContext& ctx, uint8_t* base);
 void InvalidateWorld();
 void PhysicsStepped();
+// Counts world unloads; a new level changes it.
+uint64_t WorldChanges();
 // Game-thread source loading uses the current world lifetime, including while
 // an original pause menu is open. Does not acquire the modkit/source mutexes.
 bool SourceWorldReady();

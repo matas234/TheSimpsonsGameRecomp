@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file        native/simpsons_native_renderer.h
- * @brief       Data-driven RenderWare 4.5 native scene renderer for The Simpsons Game
+ * @brief       Data-driven RenderWare 3.7 native scene renderer for The Simpsons Game
  */
 
 #include <cstdint>
@@ -36,7 +36,7 @@ struct NativeRendererStats {
 };
 
 // Registers the Simpsons Native Scene Renderer with rex::graphics and starts
-// RenderWare 4.5 scene capture. Must NOT be called in original_console_mode.
+// RenderWare 3.7 scene capture. Must NOT be called in original_console_mode.
 void Init(rex::Runtime* runtime, rex::ui::Window* window, rex::ui::ImGuiDrawer* imgui_drawer);
 void Shutdown();
 

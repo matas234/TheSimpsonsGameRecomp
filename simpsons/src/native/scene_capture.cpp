@@ -1,6 +1,6 @@
 /**
  * @file        native/scene_capture.cpp
- * @brief       RenderWare 4.5 scene capture above PM4 for The Simpsons Game
+ * @brief       RenderWare 3.7 scene capture above PM4 for The Simpsons Game
  */
 
 #include "scene_capture.h"
@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,7 +29,7 @@
 #include "../guest_memory.h"
 #include "particle_shader.h"
 
-// RenderWare 4.5 Xbox 360 mesh draw & skinning palette entry points:
+// EA Xbox 360 mesh draw & skinning palette entry points:
 //  - sub_82701220: primary static/material/alpha mesh draw
 //  - sub_82700318: skinned character mesh draw
 //  - sub_82701448: secondary/variant mesh draw
@@ -60,6 +61,9 @@ REX_EXTERN(__imp__sub_826F4F58);
 REX_EXTERN(sub_826F4F58);
 REX_EXTERN(__imp__sub_8245C7A0);
 REX_EXTERN(sub_8245C7A0);
+
+// freecam.cpp: the photo mode pauses the level with the game's own pause.
+bool FreecamWorldFrozen();
 
 namespace simpsons::native {
 
@@ -370,7 +374,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     }
   }
 
-  // EA RW4.5 shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
+  // EA shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
   // (applied in sub_82700B40). Transparent-pass glass shaders (e.g. Ye Olde Chocolate Shoppe)
   // carry rs[6]==0, rs[9]==1, rs[10]==0.
   const uint32_t total_entries = LoadGuestU32(base, shader_blk + 4);
@@ -390,7 +394,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     item.glass = rs6 == 0u && rs9 == 1u && rs10 == 0u;
   }
 
-  // EA RW4.5 detail layer parameters, verified against the GPU constants of the
+  // EA detail layer parameters, verified against the GPU constants of the
   // detail pixel shader (E170B95B0BC27F3C):
   //   0xC0852CFE = c47: [uv_scale_u, uv_scale_v, 1, 0]
   //   0x72EAB412 = c46: [contrast_r, contrast_g, contrast_b, world_projection]
@@ -1718,8 +1722,10 @@ void PublishCapturedScene() {
     return;
   }
   const uint8_t* base = GetGuestMemBase();
+  // The photo mode pauses the clock too, but the level stays on screen.
   const bool paused_menu = base && IsGuestRangeReadable(kClockPausedAddr, 4) &&
-                           LoadGuestU32(base, kClockPausedAddr) == 1u;
+                           LoadGuestU32(base, kClockPausedAddr) == 1u &&
+                           !FreecamWorldFrozen();
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   BuildParticleBatches(g_accumulating);
   if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
@@ -1801,6 +1807,73 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
       g_accumulating.draws.back().object_id = ink_id;
     }
   }
+}
+
+namespace {
+
+static_assert(std::is_trivially_copyable_v<CapturedDrawItem>);
+
+void AppendBytes(std::vector<uint8_t>& blob, const void* data, size_t size) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  blob.insert(blob.end(), bytes, bytes + size);
+}
+
+bool TakeBytes(const std::vector<uint8_t>& blob, size_t& at, void* out, size_t size) {
+  if (blob.size() - at < size) {
+    return false;
+  }
+  std::memcpy(out, blob.data() + at, size);
+  at += size;
+  return true;
+}
+
+// One buffer: its handle, the item count and the items.
+bool TakeBuffer(const std::vector<uint8_t>& blob, size_t& at,
+                std::unordered_map<uint32_t, std::vector<CapturedDrawItem>>& out) {
+  uint32_t handle = 0;
+  uint32_t count = 0;
+  if (!TakeBytes(blob, at, &handle, 4) || !TakeBytes(blob, at, &count, 4) ||
+      count > (blob.size() - at) / sizeof(CapturedDrawItem)) {
+    return false;
+  }
+  auto& items = out[handle];
+  items.resize(count);
+  return TakeBytes(blob, at, items.data(), count * sizeof(CapturedDrawItem));
+}
+
+}  // namespace
+
+std::vector<uint8_t> SaveCommandBufferCaptures() {
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  std::vector<uint8_t> blob;
+  // The item size marks the layout: a build with another one ignores the blob.
+  const uint32_t item_size = sizeof(CapturedDrawItem);
+  AppendBytes(blob, &item_size, 4);
+  for (const auto& [handle, items] : g_cmdbuf_draws) {
+    const uint32_t count = uint32_t(items.size());
+    AppendBytes(blob, &handle, 4);
+    AppendBytes(blob, &count, 4);
+    AppendBytes(blob, items.data(), items.size() * sizeof(CapturedDrawItem));
+  }
+  return blob;
+}
+
+bool RestoreCommandBufferCaptures(const std::vector<uint8_t>& blob) {
+  size_t at = 0;
+  uint32_t item_size = 0;
+  if (!TakeBytes(blob, at, &item_size, 4) || item_size != sizeof(CapturedDrawItem)) {
+    return false;
+  }
+  std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> restored;
+  while (at < blob.size()) {
+    if (!TakeBuffer(blob, at, restored)) {
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_cmdbuf_draws = std::move(restored);
+  g_cmdbufs_replayed_this_frame.clear();
+  return true;
 }
 
 bool ConsumeCapturedScene(NativeFrameScene& out) {

@@ -3,8 +3,8 @@
 
 Runs simpsons.exe across D3D12 and Vulkan in:
   - Emulated Xenos baseline
-  - Native RW4.5 RHI renderer (16:9 cel + ink-outline test scene)
-  - Native RW4.5 RHI renderer (21:9 true ultrawide aspect)
+  - Native RW3.7 RHI renderer (16:9 cel + ink-outline test scene)
+  - Native RW3.7 RHI renderer (21:9 true ultrawide aspect)
   - Pure console-accurate mode (--original_console_mode=true, verifying native is strictly off)
 
 Checks clean initialization of D3D12NativeRhi / VulkanNativeRhi shaders & pipelines,

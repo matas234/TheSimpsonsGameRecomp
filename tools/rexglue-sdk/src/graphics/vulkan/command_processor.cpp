@@ -3033,6 +3033,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
             frame_info.cmd = cmd;
             frame_info.guest_output = guest_output_tex;
             frame_info.guest_output_is_new = !vulkan_context.image_ever_written_previously();
+            frame_info.gamma_ramp = EvaluateGammaRamp(frontbuffer_format);
             const bool native_rendered = TryRenderNativeGuestOutput(frame_info);
             native_rhi_->EndFrame();
             if (native_rendered) {
@@ -3071,9 +3072,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
         // TODO(Triang3l): Choose between the table and PWL based on
         // DC_LUTA_CONTROL, support both for all formats (and also different
         // increments for PWL).
-        bool use_pwl_gamma_ramp =
-            frontbuffer_format == xenos::TextureFormat::k_2_10_10_10 ||
-            frontbuffer_format == xenos::TextureFormat::k_2_10_10_10_AS_16_16_16_16;
+        bool use_pwl_gamma_ramp = UsesPwlGammaRamp(frontbuffer_format);
         bool swap_source_requires_compute_rb_swap =
             !vulkan_device->properties().imageViewFormatSwizzle && swap_source_needs_rb_swap;
         auto select_swap_apply_gamma_compute_pipeline = [&](bool use_pwl,

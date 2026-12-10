@@ -67,6 +67,12 @@ REXCVAR_DEFINE_BOOL(auto_vrr_frame_cap, true, "GPU",
                     "G-Sync/FreeSync VRR pacing (disabled in original_console_mode)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DECLARE(std::string, quick_launch_level);
+
+REXCVAR_DEFINE_BOOL(quick_launch_fast_title, false, "Game",
+                    "Development: a quick launch plays the title screen 16x fast, so the "
+                    "level starts about 15 s sooner");
+
 REXCVAR_DEFINE_INT32(menu_frame_rate, 30, "GPU",
                      "Frame rate of menus, the title screen and loading screens, where the game "
                      "runs its logic once per frame and was made for 30 fps (0 = same as gameplay)")
@@ -606,6 +612,15 @@ REX_FUNC(sub_82867D60) {
   StoreGuestU32(base, kFrameMs, frame_ms);
 }
 
+// The title screen only takes the press that starts the level once its 11 s
+// intro has played; a quick launch can play it fast.
+static double QuickBootUiSpeed(uint8_t* base) {
+  constexpr double kSpeed = 16.0;
+  if (!REXCVAR_GET(quick_launch_fast_title) || REXCVAR_GET(quick_launch_level).empty())
+    return 1.0;
+  return LoadGuestU32(base, kFrontendState) < 7 ? kSpeed : 1.0;
+}
+
 REX_FUNC(sub_827C0F78) {
   if (simpsons::ConsoleAccurateMode()) {
     __imp__sub_827C0F78(ctx, base);
@@ -619,7 +634,8 @@ REX_FUNC(sub_827C0F78) {
     float raw_dt;
     const uint32_t raw_bits = LoadGuestU32(base, kRawFrameDt);
     std::memcpy(&raw_dt, &raw_bits, sizeof(raw_dt));
-    const double ms = std::max(double(raw_dt * 1000.0f), 0.0) + carry;
+    const double ms =
+        std::max(double(raw_dt * 1000.0f), 0.0) * QuickBootUiSpeed(base) + carry;
     const double whole = std::floor(std::min(ms, 1e6));
     carry = std::clamp(ms - whole, 0.0, 1.0);
     ctx.r3.u64 = uint32_t(whole);

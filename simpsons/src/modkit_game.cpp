@@ -1404,6 +1404,7 @@ void InvalidateWorld() {
   ++g_world_changes;
 }
 void PhysicsStepped() { g_physics_steps.fetch_add(1, std::memory_order_relaxed); }
+uint64_t WorldChanges() { return g_world_changes.load(); }
 bool SourceWorldReady() {
   return g_mods ? g_ready && g_world == g_world_changes.load() : LevelStepped(1500);
 }

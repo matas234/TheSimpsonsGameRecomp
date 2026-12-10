@@ -1,6 +1,6 @@
 /**
  * @file        native/simpsons_native_renderer.cpp
- * @brief       Data-driven RenderWare 4.5 native scene renderer for The Simpsons Game
+ * @brief       Data-driven RenderWare 3.7 native scene renderer for The Simpsons Game
  */
 
 #include "simpsons_native_renderer.h"
@@ -106,9 +106,12 @@ constexpr uint32_t kUploadRingFrames = 6;
 constexpr uint32_t kCbStride = nrhi::kBufferOffsetAlignment;  // 256 bytes
 // Constant buffer ring slot for the particle projection, after the overlay slots.
 constexpr uint32_t kParticleCbSlot = 2 + kMaxDrawsPerFrameUpload + kMaxOverlayBatchesUpload;
+// The display gamma ramp (1024 packed entries) follows the particle slot.
+constexpr uint32_t kGammaCbSlot = kParticleCbSlot + 1;
+constexpr uint32_t kGammaRampBytes = 1024 * sizeof(uint32_t);
 constexpr uint32_t kShadowMapSize = 1024;  // The game's maps are 1024x1024.
 
-// EA RenderWare 4.5 Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
+// EA Xbox 360 vertex declaration native types (low 6 bits = Xenos VertexFormat).
 constexpr uint32_t kDeclTypeFloat3 = 0x002A23B9;
 constexpr uint32_t kDeclTypeFloat2 = 0x002C23A5;
 constexpr uint32_t kDeclTypeNormal2_10_10_10 = 0x002A2187;
@@ -151,7 +154,8 @@ struct alignas(16) DrawConstants {
   float albedo_params[4];    // x=PaletteMode, y=receives shadow, z=N.L band,
                              // w: +1 sky cloud layers (UV offsets in toon_light),
                              // +2 sky, drawn on the far plane
-  float morph_meta[4];       // x=first bone entry of the morph offsets, y=vertex count
+  float morph_meta[4];       // x=first bone entry of the morph offsets, y=vertex count,
+                             // z=1 when the shader packs direct color
 };
 static_assert(sizeof(DrawConstants) <= kCbStride);
 
@@ -265,7 +269,7 @@ void BuildReversedZProj(float view_win_x, float view_win_y, float near_p, float 
   const float f = std::max(n + 1.0f, far_p);
   const float a = -n / (f - n);
   const float b = (f * n) / (f - n);
-  // RenderWare 4.5 RwCamera view space uses +X = left, +Y = up, +Z = forward,
+  // RenderWare 3.7 RwCamera view space uses +X = left, +Y = up, +Z = forward,
   // so NDC X requires negating sx to match Xenos/Xbox 360 screen orientation.
   proj_out[0] = -sx;
   proj_out[5] = sy;
@@ -368,6 +372,18 @@ float PaletteMode(const CapturedDrawItem& item) {
   const bool direct =
       item.pixel_shader == kMainWorld || item.pixel_shader == kShadowedWorld;
   return direct ? 2.0f : 1.0f;
+}
+
+// Direct-color shaders whose color goes through the G-buffer's 5-bit fields.
+// The bump toon (E1C2) packs in its own shading path. A0A8 and CD5E are checked
+// only on the Land of Chocolate marshmallows.
+bool PacksDirectColor(const CapturedDrawItem& item) {
+  constexpr uint64_t kPackingShaders[] = {
+      0xE170B95B0BC27F3Cull, 0xE902670C54F23E05ull, 0xD47763174A0A2B92ull,
+      0xFB2DC319A4D877C5ull, 0x0E75861B8A58C6E5ull, 0xA0A8E6C3F172FDAAull,
+      0xCD5EA3497774BA76ull};
+  return std::find(std::begin(kPackingShaders), std::end(kPackingShaders),
+                   item.pixel_shader) != std::end(kPackingShaders);
 }
 
 // The game puts only characters (48-byte skinned vertices) in its top-down
@@ -473,15 +489,12 @@ void DecodePackedNormal2_10_10_10(uint32_t word, float out[3]) {
   const float ny = unpack(int32_t((word >> 10) & 0x3FFu));
   const float nz = unpack(int32_t((word >> 20) & 0x3FFu));
   const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-  if (len > 1e-4f) {
-    out[0] = nx / len;
-    out[1] = ny / len;
-    out[2] = nz / len;
-  } else {
-    out[0] = 0.0f;
-    out[1] = 1.0f;
-    out[2] = 0.0f;
-  }
+  // The game keeps a zero normal at zero (its N.L is then 0); the hub's brick
+  // decals store zero normals.
+  const float scale = len > 1e-4f ? 1.0f / len : 0.0f;
+  out[0] = nx * scale;
+  out[1] = ny * scale;
+  out[2] = nz * scale;
 }
 
 uint16_t LoadBe16(const uint8_t* p) {
@@ -909,7 +922,7 @@ void BuildDonutMesh(std::vector<NativeVertex>& verts, std::vector<uint32_t>& ind
 
 class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
  public:
-  const char* name() const override { return "Simpsons Native RW4.5"; }
+  const char* name() const override { return "Simpsons Native RW3.7"; }
 
   bool Initialize(nrhi::Device* device) override {
     device_ = device;
@@ -979,7 +992,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     pick_ld.params = &pick_param;
     pick_ld.param_count = 1;
     edge_pick_layout_ = device_->CreateBindingLayout(pick_ld);
-    if (!composite_layout_ || !edge_pick_layout_) {
+    // Gamma binding layout: b0 the ramp, t0 the finished frame.
+    nrhi::BindingParam gamma_params[2] = {comp_params[0], pick_param};
+    nrhi::BindingLayoutDesc gamma_ld = comp_ld;
+    gamma_ld.params = gamma_params;
+    gamma_layout_ = device_->CreateBindingLayout(gamma_ld);
+    if (!composite_layout_ || !edge_pick_layout_ || !gamma_layout_) {
       Shutdown();
       return false;
     }
@@ -1033,6 +1051,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         nrhi::ShaderStage::kPixel, shaders::kEdgePickHlsl,
         sizeof(shaders::kEdgePickHlsl) - 1, "ps_edge_pick", shaders::kEdgePickPsGlsl,
         sizeof(shaders::kEdgePickPsGlsl) - 1);
+    gamma_ps_ = make_shader(nrhi::ShaderStage::kPixel, shaders::kGammaHlsl,
+                            sizeof(shaders::kGammaHlsl) - 1, "ps_gamma",
+                            shaders::kGammaPsGlsl, sizeof(shaders::kGammaPsGlsl) - 1);
     overlay_vs_ = make_shader(nrhi::ShaderStage::kVertex, shaders::kOverlay2DHlsl,
                               sizeof(shaders::kOverlay2DHlsl) - 1, "vs_overlay2d",
                               shaders::kOverlay2DVsGlsl, sizeof(shaders::kOverlay2DVsGlsl) - 1);
@@ -1046,7 +1067,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
                                sizeof(shaders::kParticleHlsl) - 1, "ps_particle",
                                shaders::kParticlePsGlsl, sizeof(shaders::kParticlePsGlsl) - 1);
     if (!shadow_vs_ || !scene_vs_ || !scene_ps_ || !comp_vs_ || !comp_ps_ || !overlay_vs_ ||
-        !overlay_ps_ || !particle_vs_ || !particle_ps_ || !edge_pick_ps_) {
+        !overlay_ps_ || !particle_vs_ || !particle_ps_ || !edge_pick_ps_ || !gamma_ps_) {
       REXGPU_ERROR("SimpsonsNativeRenderer: shader creation failed");
       Shutdown();
       return false;
@@ -1105,6 +1126,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
     comp_pd.color_format_count = 1;
     composite_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
+    comp_pd.layout = gamma_layout_;
+    comp_pd.pixel_shader = gamma_ps_;
+    gamma_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
     comp_pd.layout = edge_pick_layout_;
     comp_pd.pixel_shader = edge_pick_ps_;
     comp_pd.color_formats[0] = nrhi::Format::kR8G8B8A8_UNORM;
@@ -1139,6 +1163,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     overlay_pipeline_ = device_->CreateGraphicsPipeline(overlay_pd);
 
     if (!shadow_pipeline_ || !shadow_tex_ || !shadow_view_ || !composite_pipeline_ ||
+        !gamma_pipeline_ ||
         !overlay_pipeline_ || !GetOrCreateScenePipeline(1, false) ||
         !GetOrCreateScenePipeline(1, true)) {
       REXGPU_ERROR("SimpsonsNativeRenderer: pipeline creation failed");
@@ -1148,7 +1173,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
 
     // 5. Per-frame upload rings (CBs + GPU Bone Palettes + 2D Overlay Vertices)
     const uint64_t cb_ring_bytes =
-        uint64_t(kCbStride) * (kParticleCbSlot + 1);
+        uint64_t(kCbStride) * kGammaCbSlot + kGammaRampBytes;
     const uint64_t bone_ring_bytes = uint64_t(kMaxBonesPerFrameUpload) * 64ull;
     const uint64_t overlay_vb_bytes =
         uint64_t(kMaxOverlayVerticesUpload) * sizeof(CapturedOverlay2DVertex);
@@ -1275,6 +1300,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     edge_pick_ps_ = nullptr;
     device_->DestroyBindingLayout(edge_pick_layout_);
     edge_pick_layout_ = nullptr;
+    DestroyPresentTarget();
+    device_->DestroyGraphicsPipeline(gamma_pipeline_);
+    gamma_pipeline_ = nullptr;
+    device_->DestroyShader(gamma_ps_);
+    gamma_ps_ = nullptr;
+    device_->DestroyBindingLayout(gamma_layout_);
+    gamma_layout_ = nullptr;
     device_->DestroyGraphicsPipeline(overlay_pipeline_);
     device_->DestroyShader(shadow_vs_);
     device_->DestroyShader(scene_vs_);
@@ -1513,6 +1545,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         if (item.character_rim) FillCharacterRimConstants(item, dcb);
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
         dcb.albedo_params[0] = PaletteMode(item);
+        dcb.morph_meta[2] = PacksDirectColor(item) ? 1.0f : 0.0f;
         dcb.albedo_params[1] = item.receives_shadow ? 1.0f : 0.0f;
         dcb.albedo_params[2] = float(item.facing_band + 1);
         if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
@@ -1676,10 +1709,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         nrhi::TextureView* tv = texture_cache_.GetOrUpload(cmd, b.tex);
         prepared_particles.push_back({tv ? tv : texture_cache_.white_view(), b.additive,
                                       b.behind_geometry, b.first_vertex, b.vertex_count});
+      // Flush CPU writes to the frame/draw/overlay constant buffer ring before Pass 0 reads it.
       }
     }
 
-    // Flush CPU writes to the frame/draw/overlay constant buffer ring before Pass 0 reads it.
     const uint64_t cb_used_bytes =
         uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + prepared_overlays.size());
     device_->FlushForWrite(cb_buf, 0, cb_used_bytes);
@@ -1884,11 +1917,11 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     }
     targets_initialized_ = true;
 
-    // ---- Pass 2: Simpsons Ink-Outline & Tone-Map Composite -> Guest Output ----
-    const nrhi::ResourceState guest_entry_state =
-        frame.guest_output_is_new ? nrhi::ResourceState::kCommon
-                                  : nrhi::ResourceState::kGuestOutput;
-    cmd->Transition(frame.guest_output, guest_entry_state, nrhi::ResourceState::kRenderTarget);
+    // ---- Pass 2: Simpsons Ink-Outline & Tone-Map Composite -> Present Target ----
+    if (!EnsurePresentTarget(frame.output_width, frame.output_height)) {
+      return false;
+    }
+    cmd->Transition(present_tex_, present_state_, nrhi::ResourceState::kRenderTarget);
 
     CompositeConstants ccb{};
     ccb.texel_size[0] = 1.0f / float(std::max(1u, target_w_));
@@ -1901,7 +1934,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     std::memcpy(cb_ptr + kCbStride, &ccb, sizeof(ccb));
     device_->FlushForWrite(cb_buf, kCbStride, sizeof(ccb));
 
-    nrhi::Texture* out_rt[1] = {frame.guest_output};
+    nrhi::Texture* out_rt[1] = {present_tex_};
     cmd->SetRenderTargets(out_rt, 1, nullptr);
     cmd->SetViewport(0.0f, 0.0f, float(frame.output_width), float(frame.output_height), 0.0f, 1.0f);
     cmd->SetScissor(0, 0, int32_t(frame.output_width), int32_t(frame.output_height));
@@ -1929,6 +1962,9 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
     }
     cmd->SetRenderTargets(nullptr, 0, nullptr);
+
+    // ---- Pass 4: Display Gamma Ramp -> Guest Output ----
+    ApplyGammaRamp(frame, cb_buf, cb_ptr);
 
     // Optional GPU screenshot readback (for F5 parity & visual regression checks).
     bool issued_capture = false;
@@ -1996,6 +2032,67 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
     }
     readback_in_flight_ = false;
+  }
+
+  bool EnsurePresentTarget(uint32_t width, uint32_t height) {
+    if (present_tex_ && present_tex_->width() == width && present_tex_->height() == height) {
+      return true;
+    }
+    DestroyPresentTarget();
+    nrhi::TextureDesc desc{};
+    desc.width = width;
+    desc.height = height;
+    desc.format = nrhi::Format::kR10G10B10A2_UNORM;
+    desc.usage = nrhi::kTextureUsageRenderTarget;
+    desc.initial_state = nrhi::ResourceState::kCommon;
+    present_tex_ = device_->CreateTexture(desc);
+    if (!present_tex_) return false;
+    nrhi::TextureViewDesc view{};
+    view.texture = present_tex_;
+    view.format = desc.format;
+    present_view_ = device_->CreateTextureView(view);
+    present_state_ = nrhi::ResourceState::kCommon;
+    return present_view_ != nullptr;
+  }
+
+  void DestroyPresentTarget() {
+    if (present_view_) device_->DestroyTextureView(present_view_);
+    if (present_tex_) device_->DestroyTexture(present_tex_);
+    present_view_ = nullptr;
+    present_tex_ = nullptr;
+  }
+
+  // The emulated swap sends the frame (HUD included) through the game's display
+  // gamma ramp; native draws into present_tex_ and applies the same ramp here.
+  void ApplyGammaRamp(const rex::graphics::NativeGuestFrameInfo& frame,
+                      nrhi::Buffer* cb_buf, uint8_t* cb_ptr) {
+    uint32_t* ramp = reinterpret_cast<uint32_t*>(cb_ptr + uint64_t(kCbStride) * kGammaCbSlot);
+    for (uint32_t i = 0; i < 1024; ++i) {
+      ramp[i] = frame.gamma_ramp ? frame.gamma_ramp[i] : i | (i << 10) | (i << 20);
+    }
+    device_->FlushForWrite(cb_buf, uint64_t(kCbStride) * kGammaCbSlot, kGammaRampBytes);
+
+    nrhi::Cmd* cmd = frame.cmd;
+    cmd->Transition(present_tex_, nrhi::ResourceState::kRenderTarget,
+                    nrhi::ResourceState::kPixelShaderResource);
+    present_state_ = nrhi::ResourceState::kPixelShaderResource;
+    const nrhi::ResourceState guest_entry_state =
+        frame.guest_output_is_new ? nrhi::ResourceState::kCommon
+                                  : nrhi::ResourceState::kGuestOutput;
+    cmd->Transition(frame.guest_output, guest_entry_state, nrhi::ResourceState::kRenderTarget);
+    nrhi::Texture* out_rt[1] = {frame.guest_output};
+    cmd->SetRenderTargets(out_rt, 1, nullptr);
+    cmd->SetViewport(0.0f, 0.0f, float(frame.output_width), float(frame.output_height), 0.0f,
+                     1.0f);
+    cmd->SetScissor(0, 0, int32_t(frame.output_width), int32_t(frame.output_height));
+    cmd->SetBindingLayout(gamma_layout_);
+    cmd->SetPipeline(gamma_pipeline_);
+    cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
+    cmd->SetConstantBuffer(0, cb_buf, uint64_t(kCbStride) * kGammaCbSlot, kGammaRampBytes);
+    nrhi::TextureView* views[1] = {present_view_};
+    cmd->SetTextureTable(1, views, 1);
+    cmd->Draw(3, 0);
+    cmd->SetRenderTargets(nullptr, 0, nullptr);
   }
 
   // The game renders 1x, so its G-buffer holds what covers each pixel centre.
@@ -2417,6 +2514,13 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Pipeline* edge_pick_pipeline_ = nullptr;
   nrhi::Shader* edge_pick_ps_ = nullptr;
   nrhi::BindingLayout* edge_pick_layout_ = nullptr;
+  // The frame before the display gamma ramp, at output size.
+  nrhi::BindingLayout* gamma_layout_ = nullptr;
+  nrhi::Shader* gamma_ps_ = nullptr;
+  nrhi::Pipeline* gamma_pipeline_ = nullptr;
+  nrhi::Texture* present_tex_ = nullptr;
+  nrhi::TextureView* present_view_ = nullptr;
+  nrhi::ResourceState present_state_ = nrhi::ResourceState::kCommon;
   nrhi::Pipeline* overlay_pipeline_ = nullptr;
 
   nrhi::Texture* shadow_tex_ = nullptr;
@@ -2494,7 +2598,7 @@ class NativeInspectorDialog final : public rex::ui::ImGuiDialog {
       const bool fallback = rex::graphics::IsNativeRenderInFallback();
       ImGui::Text("Mode: %s",
                   fallback ? "FALLBACK -> Emulated (Xenos)"
-                           : (native_on ? "Native RW4.5 (F5 to compare)" : "Emulated (Xenos)"));
+                           : (native_on ? "Native RW3.7 (F5 to compare)" : "Emulated (Xenos)"));
       ImGui::Text("RHI Backend: %s (3D %ux%u -> %ux%u, %ux MSAA)", stats.backend_name,
                   stats.render_width, stats.render_height, stats.output_width, stats.output_height,
                   stats.msaa_samples);

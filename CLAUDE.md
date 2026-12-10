@@ -8,7 +8,7 @@ findings as you make them. Mark anything not yet verified as such.
 
 A fork of YesterMester/TheSimpsonsGameRecomp: a static recompilation of
 *The Simpsons Game* (Xbox 360, title `45410809`) into C++ on the ReXGlue runtime
-(Xenia-derived). The fork adds a native RenderWare 4.5 renderer
+(Xenia-derived). The fork adds a native renderer for the game's RenderWare 3.7 engine
 (`SimpsonsNativeRenderer`) on a thin D3D12/Vulkan RHI (`nrhi`), toggled live with
 F5. The default renderer is the emulated Xenos GPU ("Emulated").
 
@@ -57,6 +57,37 @@ python tools/bench/native_parity_bench.py \
   `run_emulated_xenos_3d_case(...)` capture the same *Land of Chocolate* camera;
   compare with `compute_image_parity` (SSIM). The default `frame_delay=70` gives a
   different camera. Current SSIM native vs emulated: about 0.964.
+- Deterministic SSIM at chosen spots: `tools/bench/ssim_suite.py` (see
+  `docs/ssim-testing.md`). A location is a snapshot plus a camera pose, recorded
+  in game with F11; `run` loads it under the photo mode's pause and captures
+  native and emulated from the same frame, and compares native with a baseline
+  (identical across launches). One launch per location: a second snapshot load
+  in one launch hangs on the audio pause. Locations and shots live in the
+  untracked `tests/ssim/`. Snapshots only work under the boot path they were
+  recorded with (see the doc). Before a shot the script runs `settle 3`: it
+  waits until the game has opened, read or written no file for 3 s, ignoring
+  `audiostreams` (music and dialogue stream all the time; the hub never went
+  quiet with them). The game runs in a Windows job that kills it when the
+  harness exits, and a run that reports no progress for 120 s is abandoned; a
+  leftover `simpsons.exe` used to block the next build's link. About one
+  snapshot load in three still hangs or drops the level's scenery in both
+  renderers (cause not found); `--update-baseline` skips shots below 0.8
+  against emulated so such a run never becomes the reference.
+  A snapshot also stores native's static command buffer draws: a restore
+  brings back the game's buffers from the session that saved it, which native
+  never saw recorded, so before this native drew no level scenery after a load
+  (SPR_HUB_2: river only, 0.56). Snapshots saved before this change load
+  without that data and need recording again. LAND_OF_CHOCOLATE_1: 0.966
+  against emulated. SPR_HUB_3 (hub street car park): 0.956. SPR_HUB_1 and
+  SPR_HUB_2 predate the change.
+- Quick launch boot: the title screen (front-end state 6, `0x82D08C98`) takes
+  no press until its intro has played, about 11.5 s; nothing loads meanwhile.
+  `--quick_launch_fast_title` runs the UI clock (`sub_827C0F78`) 16x until
+  state 7, and the level runs about 6 s after launch instead of 21. Off by
+  default, since the parity bench's `frame_delay` camera depends on boot time.
+- The native renderer yields to emulated while the game clock is paused (pause
+  menu), except in the photo mode (`FreecamWorldFrozen`); before that, native
+  shots taken in photo mode were emulated frames.
 - The build does not copy `rexruntimerd.dll` next to `simpsons.exe`. After changing
   anything under `tools/rexglue-sdk`, copy
   `tools/rexglue-sdk/out/win-amd64/rexruntimerd.dll` into the build folder, or the
@@ -86,6 +117,12 @@ python tools/bench/native_parity_bench.py \
   shadow map, scene (color + normal/id edge buffer), ink composite, 2D overlay.
 
 ## Verified facts about the game's rendering
+
+Engine version: RenderWare 3.7.0.2, not 4.x. Model clumps in the decoded `.str`
+streams carry the chunk stamp `0x1C02002D` (3.7.0.2, build 45). On top of the
+standard skin (`0x116`), HAnim (`0x11E`) and material effects (`0x120`) plugins
+they use EA plugins `0xEA13`, `0xEA15`, `0xEA16`, `0xEA2E` and `0xEA33`, which
+the PC 3.7 SDK does not contain. No model uses the SDK's toon plugin (`0x12E`).
 
 XDK addresses (from `simpsons/re/native_renderer_plan.md`, confirmed in use):
 `D3DDevice_Clear 82453C30`, `Resolve 82455570`, `Swap 824544F0`,
@@ -212,6 +249,33 @@ Shading pipeline (Land of Chocolate):
     unfiltered at mip 0, as the composite's lookup does; filtering blended
     neighbouring cells (Mob Rules lane markings came out yellow instead of
     orange). SSIM: Big Super 0.78 to 0.79-0.80, Mob Rules about +0.004.
+- Display gamma ramp: the frontbuffer is `k_2_10_10_10`, so the emulated swap
+  passes every frame (HUD included) through the game's PWL gamma ramp
+  (`DC_LUT_PWL_DATA`, 128 segments per channel; output `(base + delta * (x & 7)
+  / 8) / 65535` for 10-bit input x). The game's ramp is not linear: it darkens
+  shadows and lifts midtones (35 → 33, 21 → 16, 127 → 132, 76 → 80 in 8-bit
+  terms). Native skipped it, which made most colours slightly off. The runtime
+  now evaluates the ramp into a 1024-entry table each frame
+  (`CommandProcessor::EvaluateGammaRamp`, `NativeGuestFrameInfo::gamma_ramp`);
+  native draws composite and HUD into a 10-bit present target and a last pass
+  (`kGammaHlsl`) applies the table. Land of Chocolate SSIM 0.956 to 0.964; the
+  cobbles, walls, chocolate and cake then match emulated within 1-2 levels.
+- Direct-color packing: E170, E902, D477, FB2D, 0E75, A0A8 and CD5E (and the
+  bump toon E1C2) write red and green as 5-bit fields (`floor(32 min(c, 0.96))`)
+  and the composite reads red as `frac(32 y)`, so green's field leaks into red
+  (up to +6/255) and both band. Native now does the same round trip
+  (`PackDirectColor`, flagged per draw in `morph_meta.z`): the pretzel dough
+  went from (132, 117, 80) to (136, 117, 80), equal to emulated, and SSIM 0.964
+  to 0.966. A0A8 and CD5E are checked only on the marshmallows; 62E1 also
+  packs but its mode is unknown, so it is left out.
+- Zero normals: some meshes store a zero normal (the hub's brick decals, the
+  corner stones of the pink building and the building on the car park's right,
+  all `4694`). The game's GPU keeps it at zero (`rsq` gives infinity and Xenos
+  takes 0 × inf as 0), so N·L is 0 and the 0.55 band applies. Native replaced
+  a zero normal with "up" in the decoder and the vertex shader, which left these
+  lit (about 1.8x brighter than emulated). Found by zeroing `4694`'s `c46.x` in
+  emulated, which lit exactly those pixels, then logging the GPU's vertex data.
+  SPR_HUB_3 SSIM 0.934 to 0.956.
 - Pixel shader identity: the bound shader object (`device + 12684`) holds its
   data blob at +24 and the `0x102A1100` container header at +40; the header's
   program descriptor (offset at header + 24) gives the code offset in the blob
@@ -490,13 +554,8 @@ Differences seen in several levels:
    composite looks up only texels 0-31 and gets the palette half from the
    0.25 bit of `.z`; check which cells these draws hit and what the composite
    returns for them.
-8. Pretzels (Land of Chocolate), shading now matches; two color differences
-   remain. Check them against what the emulator really does before porting:
-   - The beige dough is slightly green in native: about (120, 112, 72) against
-     (136, 112, 80) in emulated, about 0.55x against 0.58x its texture in R and
-     B, with G equal. Source not found.
-   - Emulated shows color banding on the pretzels that native does not. Likely
-     the G-buffer's direct-color packing: E902/D477 store R and G as 5-bit
-     fields (capped at 0.96) and B as 0.2 B in a 10-bit field, and the
-     composite reads them back (`R = frac(32 y)`, `G = g5/32 + 1/64`). Native
-     shades at full precision. Not verified.
+8. Colours after the gamma ramp and direct-color packing (see the verified
+   facts): recheck the other levels, the hub items in 7 included, and whether
+   62E1 is direct color. Land of Chocolate's remaining differences are the
+   smoke particles and the animated chocolate river. Vulkan runs the same
+   passes (parity bench passes) but its colours are not compared yet.

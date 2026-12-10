@@ -127,3 +127,6 @@ tools/native-renderer/out/
 /docs/MODDING.md
 /docs/MODDING_ADVANCED.md
 tools/bench/shots/
+
+# SSIM test locations: snapshots, shots and baselines are local (tools/bench/ssim_suite.py)
+tests/ssim/

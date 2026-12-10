@@ -95,6 +95,7 @@ set(SIMPSONS_SOURCES
     src/physics_keyframes.cpp
     src/ring_wait.cpp
     src/subtitles.cpp
+    src/test_script.cpp
     src/tick_count.cpp
     src/widescreen.cpp
 )
@@ -123,7 +124,7 @@ set_property(SOURCE src/main.cpp src/modkit_game.cpp src/modkit_input.cpp src/mo
     src/game_menu.cpp src/game_ui.cpp src/game_thread.cpp src/players.cpp src/spawner.cpp src/spawn_sources.cpp src/entity_assets.cpp src/saves.cpp
     src/physics_step.cpp src/saves_screen.cpp src/debug_menu.cpp src/modkit_text.cpp
     src/modkit_models.cpp src/modkit_models_hook.cpp src/modkit_meshes.cpp src/entity_assets_hook.cpp
-    src/refpack_native.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
+    src/refpack_native.cpp src/test_script.cpp APPEND PROPERTY INCLUDE_DIRECTORIES
     ${SIMPSONS_MODKIT_INCLUDE_DIRS})
 set(modkit_catalog_file "${CMAKE_CURRENT_SOURCE_DIR}/../modkit/api.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${modkit_catalog_file}")
