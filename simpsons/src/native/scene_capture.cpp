@@ -420,7 +420,9 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
       if (rs_id == 9u) rs9 = rs_val;
       if (rs_id == 10u) rs10 = rs_val;
     }
-    item.glass = rs6 == 0u && rs9 == 1u && rs10 == 0u;
+    if (!item.glass) {
+      item.glass = rs6 == 0u && rs9 == 1u && rs10 == 0u;
+    }
   }
 
   // EA detail layer parameters, verified against the GPU constants of the
@@ -687,6 +689,24 @@ void CaptureLiquidChocolate(const uint8_t* base, uint32_t device, CapturedDrawIt
   ScrollWater(base, device, item);
 }
 
+// Unlit transparent / Fresnel glass shaders (Xenos microcode verified).
+bool IsUnlitGlassShader(uint64_t ps) {
+  constexpr uint64_t kGlassShaders[] = {
+      0xD8B18E4920409946ull,  // world unlit blended (no tex.a) + Fresnel rim
+      0xF552B01444911D8Dull,  // dynamic unlit blended (no tex.a) + Fresnel rim
+      0x1A994434D48A5E92ull,  // shop/car glass (alpha-kill) + Fresnel rim
+      0x77D389CD2F0B8F6Eull,  // world glass (alpha-kill) + Fresnel rim
+      0xC3E3B35A48B95AFCull,  // world glass + Fresnel rim
+      0x2581DE0CAD19F908ull,  // glass (alpha-kill) + Fresnel rim
+      0x4EE53FB79EF00DAFull,  // dynamic glass + Fresnel rim
+      0x5396FC548B9F3FDCull,  // dynamic glass (alpha-kill) + Fresnel rim
+      0x7DE9EB08AB62311Cull,  // glass + Fresnel rim
+      0xCB56E79BD54A4705ull,  // specular + distance-scaled Fresnel glass
+  };
+  return std::find(std::begin(kGlassShaders), std::end(kGlassShaders), ps) !=
+         std::end(kGlassShaders);
+}
+
 // The world shaders switch cast shadow and the N.L band per draw from their
 // constants; D477 also adds a specular highlight (see CLAUDE.md).
 void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
@@ -698,6 +718,7 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   constexpr uint64_t kSky = 0x49EB9A9859CF0D20ull;
   constexpr uint64_t kWater = 0xD7A9826BB002FEE6ull;
   constexpr uint64_t kLiquidChocolate = 0x75925DEDE5E2E472ull;
+  constexpr uint64_t kSpecularGlass = 0xCB56E79BD54A4705ull;
   item.pixel_shader = PixelShaderHash(base, device);
   if (item.pixel_shader == kSky) {
     CaptureSkyClouds(base, device, item);
@@ -709,6 +730,28 @@ void CaptureShaderSwitches(const uint8_t* base, uint32_t device,
   }
   if (item.pixel_shader == kLiquidChocolate) {
     CaptureLiquidChocolate(base, device, item);
+    return;
+  }
+  if (IsUnlitGlassShader(item.pixel_shader)) {
+    item.glass = true;
+    item.is_transparent = true;
+    float c49[4] = {};
+    if (LoadPixelConstant(base, device, 49, c49)) {
+      item.toon_params[0] = c49[0];
+      item.toon_params[1] = c49[1];
+      if (item.pixel_shader == kSpecularGlass) {
+        item.toon_params[2] = c49[2];
+        item.toon_params[3] = c49[3];
+        float c40[4] = {}, c47[4] = {}, c50[4] = {};
+        if (LoadPixelConstant(base, device, 40, c40) &&
+            LoadPixelConstant(base, device, 47, c47) &&
+            LoadPixelConstant(base, device, 50, c50)) {
+          item.gloss[0] = c47[0];
+          item.gloss[1] = c50[0];
+          item.gloss[2] = c40[2];
+        }
+      }
+    }
     return;
   }
   float c40[4] = {}, c45[4] = {}, c46[4] = {}, c47[4] = {}, c50[4] = {};
@@ -1118,6 +1161,7 @@ void RecordParticleDraw(const uint8_t* base, uint32_t device, uint32_t prim_type
   constexpr uint32_t kQuadList = 13;
   if (prim_type != kQuadList || vertex_count < 4u || t_recording_cmdbuf ||
       !IsGuestRangeReadable(device + 1912u, 8) ||
+      !IsGuestRangeReadable(device + 12520u, 1) ||
       uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kParticleRecordBytes) {
     return;
   }
@@ -1138,11 +1182,15 @@ void RecordParticleDraw(const uint8_t* base, uint32_t device, uint32_t prim_type
 void RecordGlowStripDraw(const uint8_t* base, uint32_t device, uint32_t prim_type,
                          uint32_t start_vertex, uint32_t vertex_count) {
   constexpr uint32_t kTriangleStrip = 6;
+  constexpr uint64_t kSoftGlowStripShader = 0xE6258AA835F85791ull;
   if (prim_type != kTriangleStrip || vertex_count < 3u || t_recording_cmdbuf ||
       !IsGuestRangeReadable(device + 1912u, 8) ||
       !IsGuestRangeReadable(device + 12520u, 1) ||
-      uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kStripVertexBytes ||
-      PixelShaderHash(base, device) != kGlowStripShader) {
+      uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kStripVertexBytes) {
+    return;
+  }
+  const uint64_t ps = PixelShaderHash(base, device);
+  if (ps != kGlowStripShader && ps != kSoftGlowStripShader) {
     return;
   }
   PendingStripDraw draw;
@@ -1241,7 +1289,8 @@ void BuildParticleBatches(NativeFrameScene& scene) {
     for (uint32_t p = 0; p < draw.particle_count; ++p) {
       if (scene.particle_vertices.size() + 6u > kMaxParticleVerticesPerFrame) break;
       const uint8_t* record = phys + draw.records_phys + p * kParticleRecordBytes;
-      AppendParticleQuad(draw, LoadParticleRecord(record), scene.particle_vertices);
+      const auto words = LoadParticleRecord(record);
+      AppendParticleQuad(draw, words, scene.particle_vertices);
     }
     batch.vertex_count = uint32_t(scene.particle_vertices.size()) - batch.first_vertex;
     AppendOccludedParticleBatch(draw, batch, scene);
@@ -1550,7 +1599,10 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts submit 28-byte RwIm2DVertex
   // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via RwD3D9DrawPrimitive
   // (sub_823F4B60, lr=0x823F4C00).
-  if (caller_lr != kIm2DDrawCaller || vertex_count < 3u || vertex_count > 16384u) {
+  if (caller_lr != kIm2DDrawCaller) {
+    return;
+  }
+  if (vertex_count < 3u || vertex_count > 16384u) {
     return;
   }
   if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
@@ -1794,6 +1846,11 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
         item.base_color[3] = float(rgba[3]) / 255.0f;
       }
     }
+  }
+  if (IsUnlitGlassShader(item.pixel_shader)) {
+    item.glass = true;
+    item.is_transparent = true;
+    CaptureGlassOpacity(base, device_addr, item);
   }
   if (t_active_scope.force_transparent) {
     item.is_transparent = true;
@@ -2039,19 +2096,54 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
   uint32_t ink_id = 0;
   const bool has_ink_id = LoadPixelConstant(base, device, 40, object) &&
                           InkIdFromConstant(object[0], ink_id);
+  // The game uploads the live world matrix (including spinning props and
+  // collectibles) into VS c12..c14 (column-major) before each replay. Sky dome
+  // (49EB/FC18) and shadow casters do not use c12..c14.
+  float c12[4] = {}, c13[4] = {}, c14[4] = {};
+  bool has_live_world = LoadVertexConstant(base, device, 12, c12) &&
+                        LoadVertexConstant(base, device, 13, c13) &&
+                        LoadVertexConstant(base, device, 14, c14);
+  if (has_live_world) {
+    const float r0 = c12[0] * c12[0] + c13[0] * c13[0] + c14[0] * c14[0];
+    const float r1 = c12[1] * c12[1] + c13[1] * c13[1] + c14[1] * c14[1];
+    const float r2 = c12[2] * c12[2] + c13[2] * c13[2] + c14[2] * c14[2];
+    has_live_world = r0 > 1e-6f && r1 > 1e-6f && r2 > 1e-6f;
+  }
   for (const CapturedDrawItem& item : it->second) {
     if (g_accumulating.draws.size() >= kMaxCapturedDrawsPerFrame) {
       return;
     }
     g_accumulating.draws.push_back(item);
-    if (item.sky_clouds) {
-      ScrollSkyClouds(base, device, g_accumulating.draws.back());
+    CapturedDrawItem& dst = g_accumulating.draws.back();
+    if (has_live_world && !dst.sky_clouds && !dst.shadow_only) {
+      dst.world[0] = c12[0];
+      dst.world[4] = c12[1];
+      dst.world[8] = c12[2];
+      dst.world[12] = c12[3];
+      dst.world[1] = c13[0];
+      dst.world[5] = c13[1];
+      dst.world[9] = c13[2];
+      dst.world[13] = c13[3];
+      dst.world[2] = c14[0];
+      dst.world[6] = c14[1];
+      dst.world[10] = c14[2];
+      dst.world[14] = c14[3];
+      dst.world[3] = 0.0f;
+      dst.world[7] = 0.0f;
+      dst.world[11] = 0.0f;
+      dst.world[15] = 1.0f;
     }
-    if (item.water) {
-      ScrollWater(base, device, g_accumulating.draws.back());
+    if (dst.sky_clouds) {
+      ScrollSkyClouds(base, device, dst);
     }
-    if (item.ink_id_at_replay && has_ink_id) {
-      g_accumulating.draws.back().object_id = ink_id;
+    if (dst.water) {
+      ScrollWater(base, device, dst);
+    }
+    if (dst.ink_id_at_replay && has_ink_id) {
+      dst.object_id = ink_id;
+    }
+    if (dst.glass) {
+      CaptureGlassOpacity(base, device, dst);
     }
   }
 }

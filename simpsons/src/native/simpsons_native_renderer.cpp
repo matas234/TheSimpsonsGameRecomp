@@ -400,6 +400,12 @@ bool PacksDirectColor(const CapturedDrawItem& item) {
                    item.pixel_shader) != std::end(kPackingShaders);
 }
 
+// Blended world/dynamic shaders whose Xenos microcode fetches only .xyz_ from
+// tf0 and takes opacity purely from c40.w * vertex.a (never multiplying tex.a).
+bool IgnoresTexAlpha(uint64_t ps) {
+  return ps == 0xD8B18E4920409946ull || ps == 0xF552B01444911D8Dull;
+}
+
 // The game puts only characters (48-byte skinned vertices) in its top-down
 // map; other skinned meshes and the caster-pass props go in the sun map.
 bool IsSunShadowCaster(const CapturedDrawItem& item) {
@@ -1069,7 +1075,16 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     overlay_ld.samplers = &comp_sampler;
     overlay_ld.sampler_count = 1;
     overlay_layout_ = device_->CreateBindingLayout(overlay_ld);
-    if (!overlay_layout_) {
+    // 2c. Particle / glow-strip binding layout: same bindings, but wrap sampling
+    // so scrolling strip UVs and mirrored particle quads repeat like the game.
+    nrhi::StaticSamplerDesc particle_sampler = comp_sampler;
+    particle_sampler.address_u = nrhi::AddressMode::kWrap;
+    particle_sampler.address_v = nrhi::AddressMode::kWrap;
+    particle_sampler.address_w = nrhi::AddressMode::kWrap;
+    nrhi::BindingLayoutDesc particle_ld = overlay_ld;
+    particle_ld.samplers = &particle_sampler;
+    particle_layout_ = device_->CreateBindingLayout(particle_ld);
+    if (!overlay_layout_ || !particle_layout_) {
       Shutdown();
       return false;
     }
@@ -1353,6 +1368,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     device_->DestroyBindingLayout(scene_layout_);
     device_->DestroyBindingLayout(composite_layout_);
     device_->DestroyBindingLayout(overlay_layout_);
+    device_->DestroyBindingLayout(particle_layout_);
+    particle_layout_ = nullptr;
     shadow_pipeline_ = nullptr;
     composite_pipeline_ = nullptr;
     shadow_vs_ = scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = overlay_vs_ = overlay_ps_ = nullptr;
@@ -1577,9 +1594,17 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         dcb.skin_meta[2] = item.is_transparent ? 1.0f : 0.0f;
         dcb.albedo_params[0] = PaletteMode(item);
         dcb.morph_meta[2] = PacksDirectColor(item) ? 1.0f : 0.0f;
+        dcb.morph_meta[3] = IgnoresTexAlpha(item.pixel_shader) ? 1.0f : 0.0f;
         dcb.albedo_params[1] = item.receives_shadow ? 1.0f : 0.0f;
         dcb.albedo_params[2] = float(item.facing_band + 1);
-        if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
+        if (item.glass && !item.water && !item.bump_toon && !item.character_rim &&
+            (item.toon_params[0] > 0.0f || item.gloss[0] > 0.0f)) {
+          std::memcpy(dcb.toon_params, item.toon_params, sizeof(dcb.toon_params));
+          dcb.toon_spec[0] = item.gloss[0];
+          dcb.toon_spec[2] = item.gloss[1];
+          dcb.toon_light[0] = item.gloss[2];
+          dcb.toon_spec[3] = 6.0f;
+        } else if (item.gloss[0] > 0.0f && !item.bump_toon && !item.character_rim) {
           FillGlossConstants(item, dcb);
         }
         nrhi::TextureView* cloud_views[2] = {texture_cache_.white_view(),
@@ -1883,7 +1908,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
       }
       // Pass 1C: game particles (depth test, no depth write)
       if (!prepared_particles.empty()) {
-        cmd->SetBindingLayout(overlay_layout_);
+        cmd->SetBindingLayout(particle_layout_);
         cmd->SetConstantBuffer(0, cb_buf, uint64_t(kCbStride) * kParticleCbSlot,
                                sizeof(particle_proj));
         cmd->SetVertexBuffer(0, particle_vb_rings_[ring], 0, sizeof(CapturedParticleVertex),
@@ -2240,7 +2265,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 16},
     };
     nrhi::GraphicsPipelineDesc pd{};
-    pd.layout = overlay_layout_;
+    pd.layout = particle_layout_;
     pd.vertex_shader = overlay_vs_;
     pd.pixel_shader = overlay_ps_;
     pd.vertex_attrs = attrs;
@@ -2296,7 +2321,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 20},
     };
     nrhi::GraphicsPipelineDesc pd{};
-    pd.layout = overlay_layout_;
+    pd.layout = particle_layout_;
     pd.vertex_shader = particle_vs_;
     pd.pixel_shader = particle_ps_;
     pd.vertex_attrs = attrs;
@@ -2595,6 +2620,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::BindingLayout* scene_layout_ = nullptr;
   nrhi::BindingLayout* composite_layout_ = nullptr;
   nrhi::BindingLayout* overlay_layout_ = nullptr;
+  nrhi::BindingLayout* particle_layout_ = nullptr;
   nrhi::Shader* shadow_vs_ = nullptr;
   nrhi::Shader* scene_vs_ = nullptr;
   nrhi::Shader* scene_ps_ = nullptr;
