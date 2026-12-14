@@ -357,31 +357,45 @@ bool IsPaletteTexture(const CapturedTextureInfo& tex) {
 }
 
 // albedo_params.x: 1 for a palette texture in a palette-mode shader, 2 when a
-// direct-color shader (E170, E902: G-buffer .w >= 0.6) samples one, 3 for a
-// direct-color shader that writes the plain id with no second-UV cell (FB2D).
+// direct-color shader (G-buffer .w >= 0.6) with a second-UV cell samples one,
+// 3 for a direct-color shader that writes the plain id with no second-UV cell.
 float PaletteMode(const CapturedDrawItem& item) {
-  constexpr uint64_t kMainWorld = 0xE170B95B0BC27F3Cull;
-  constexpr uint64_t kShadowedWorld = 0xE902670C54F23E05ull;
-  constexpr uint64_t kPlainIdWorld = 0xFB2DC319A4D877C5ull;
-  if (item.pixel_shader == kPlainIdWorld) {
+  constexpr uint64_t kPlainIdDirect[] = {
+      0xFB2DC319A4D877C5ull,  // world direct plain-id (sign faces)
+      0x6EB50C0DF537A62Cull,  // skinned textured character parts (e.g. Kearney's head)
+      0x0E75861B8A58C6E5ull,  // world direct plain-id (c43/c44 variant of FB2D)
+      0x3F89121E43D17A53ull,  // unshadowed direct plain-id
+  };
+  if (std::find(std::begin(kPlainIdDirect), std::end(kPlainIdDirect),
+                item.pixel_shader) != std::end(kPlainIdDirect)) {
     return 3.0f;
   }
   if (!IsPaletteTexture(item.albedo_tex)) {
     return 0.0f;
   }
-  const bool direct =
-      item.pixel_shader == kMainWorld || item.pixel_shader == kShadowedWorld;
+  constexpr uint64_t kCellIdDirect[] = {
+      0xE170B95B0BC27F3Cull,  // main detail world
+      0xE902670C54F23E05ull,  // shadowed world direct
+      0xD47763174A0A2B92ull,  // glossy direct
+      0xE1C255A88844EA9Bull,  // bump toon
+      0xA0A8E6C3F172FDAAull,  // skinned direct + uv1 cell
+      0xCD5EA3497774BA76ull,  // skinned direct + detail + uv1 cell
+      0x62E1393EE3354574ull,  // unshadowed glossy direct + uv1 cell
+      0x907EE6BD920E5370ull,  // unshadowed direct + uv1 cell
+  };
+  const bool direct = std::find(std::begin(kCellIdDirect), std::end(kCellIdDirect),
+                                item.pixel_shader) != std::end(kCellIdDirect);
   return direct ? 2.0f : 1.0f;
 }
 
 // Direct-color shaders whose color goes through the G-buffer's 5-bit fields.
-// The bump toon (E1C2) packs in its own shading path. A0A8 and CD5E are checked
-// only on the Land of Chocolate marshmallows.
+// The bump toon (E1C2) packs in its own shading path.
 bool PacksDirectColor(const CapturedDrawItem& item) {
   constexpr uint64_t kPackingShaders[] = {
       0xE170B95B0BC27F3Cull, 0xE902670C54F23E05ull, 0xD47763174A0A2B92ull,
-      0xFB2DC319A4D877C5ull, 0x0E75861B8A58C6E5ull, 0xA0A8E6C3F172FDAAull,
-      0xCD5EA3497774BA76ull};
+      0xFB2DC319A4D877C5ull, 0x0E75861B8A58C6E5ull, 0x6EB50C0DF537A62Cull,
+      0x3F89121E43D17A53ull, 0xA0A8E6C3F172FDAAull, 0xCD5EA3497774BA76ull,
+      0x62E1393EE3354574ull, 0x907EE6BD920E5370ull};
   return std::find(std::begin(kPackingShaders), std::end(kPackingShaders),
                    item.pixel_shader) != std::end(kPackingShaders);
 }
