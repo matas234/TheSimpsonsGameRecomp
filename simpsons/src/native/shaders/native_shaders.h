@@ -224,12 +224,14 @@ float3 SurfaceTangent(float3 N, float3 world_pos, float2 uv) {
 
 // Direct-color shaders (E170, E902, D477, E1C2, FB2D, 0E75) store red, green as
 // 5-bit fields in one 10-bit channel and the composite reads them back; this
-// reproduces what it gets (bands, and green's field leaking into red).
+// reproduces what it gets (bands, green's field leaking into red, and both red
+// and green snapping to 1.0 above 0.95 as in 346B23B40037EB24).
 float3 PackDirectColor(float3 color) {
   float2 q = floor(min(color.rg, 0.96f) * 32.0f);
   float red = (32.0f * q.x + q.y) / 1023.0f;
   color.r = red >= 0.95f ? 1.0f : red;
-  color.g = q.y / 32.0f + 1.0f / 64.0f;
+  float green = q.y / 32.0f + 1.0f / 64.0f;
+  color.g = green >= 0.95f ? 1.0f : green;
   return color;
 }
 
@@ -432,7 +434,8 @@ PsOutput ps_main(VsOutput input) {
     int2 texel_pos = int2(frac(input.uv) * float2(tw, th));
     texel = g_albedo.Load(int3(texel_pos, 0));
   }
-  float alpha = texel.a * g_base_color.a;
+  float tex_alpha = g_morph_meta.w > 0.5f ? 1.0f : texel.a;
+  float alpha = tex_alpha * g_base_color.a;
   if (g_object_meta.y > 0.001f && alpha < g_object_meta.y) {
     discard;
   }
@@ -473,6 +476,28 @@ PsOutput ps_main(VsOutput input) {
   if (IsWater()) {
     final_rgb = WaterColor(input);
     blend_alpha = saturate(input.vtx_flags.a);
+  } else if (g_toon_spec.w > 5.5f) {
+    // Unlit transparent glass/Fresnel shaders (1A99, D8B1, 77D3, C3E3, CB56, etc.).
+    float3 to_cam = g_camera_pos.xyz - input.world_pos;
+    float3 V = NormalizeOrZero(to_cam);
+    float ndotv = saturate(abs(dot(N, V)));
+    if (g_toon_spec.x > 0.0f) {
+      float3 l = NormalizeOrZero(to_cam + float3(g_toon_light.x, 0.0f, 0.0f));
+      float3 r = NormalizeOrZero(2.0f * dot(N, l) * N - l);
+      float rdotv = max(dot(r, V), 0.0f);
+      float spec = rdotv > 0.0f ? g_toon_spec.x * pow(rdotv, g_toon_spec.z) * texel.a : 0.0f;
+      final_rgb = saturate(final_rgb + spec);
+      blend_alpha = saturate(tex_alpha + spec) * g_base_color.a * input.vtx_flags.a;
+    }
+    float rim_thresh = g_toon_params.x;
+    if (g_toon_params.z > 0.0f && g_toon_params.w > 0.0f) {
+      float dist_fade = saturate(1.0f - length(to_cam * g_toon_params.w));
+      rim_thresh *= dist_fade > 0.0f ? pow(dist_fade, g_toon_params.z) : 0.0f;
+    }
+    if (rim_thresh > 0.0f && ndotv <= rim_thresh) {
+      final_rgb = saturate((1.0f - ndotv) * g_toon_params.y).xxx;
+      blend_alpha = 1.0f;
+    }
   }
   o.hdr_color = float4(final_rgb, g_skin_meta.z > 0.5f ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
@@ -905,7 +930,8 @@ vec3 PackDirectColor(vec3 color) {
   vec2 q = floor(min(color.rg, vec2(0.96)) * 32.0);
   float red = (32.0 * q.x + q.y) / 1023.0;
   color.r = red >= 0.95 ? 1.0 : red;
-  color.g = q.y / 32.0 + 1.0 / 64.0;
+  float green = q.y / 32.0 + 1.0 / 64.0;
+  color.g = green >= 0.95 ? 1.0 : green;
   return color;
 }
 
@@ -937,7 +963,8 @@ void main() {
     ivec2 texel_pos = ivec2(fract(in_uv) * vec2(size));
     texel = texelFetch(sampler2D(g_albedo, g_albedo_sampler), texel_pos, 0);
   }
-  float alpha = texel.a * g_base_color.a;
+  float tex_alpha = g_morph_meta.w > 0.5 ? 1.0 : texel.a;
+  float alpha = tex_alpha * g_base_color.a;
   if (g_object_meta.y > 0.001 && alpha < g_object_meta.y) {
     discard;
   }
@@ -976,6 +1003,27 @@ void main() {
   if (IsWater()) {
     final_rgb = WaterColor();
     blend_alpha = clamp(in_vtx_flags.a, 0.0, 1.0);
+  } else if (g_toon_spec.w > 5.5) {
+    vec3 to_cam = g_camera_pos.xyz - in_world_pos;
+    vec3 V = NormalizeOrZero(to_cam);
+    float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+    if (g_toon_spec.x > 0.0) {
+      vec3 l = NormalizeOrZero(to_cam + vec3(g_toon_light.x, 0.0, 0.0));
+      vec3 r = NormalizeOrZero(2.0 * dot(N, l) * N - l);
+      float rdotv = max(dot(r, V), 0.0);
+      float spec = rdotv > 0.0 ? g_toon_spec.x * pow(rdotv, g_toon_spec.z) * texel.a : 0.0;
+      final_rgb = clamp(final_rgb + vec3(spec), 0.0, 1.0);
+      blend_alpha = clamp(tex_alpha + spec, 0.0, 1.0) * g_base_color.a * in_vtx_flags.a;
+    }
+    float rim_thresh = g_toon_params.x;
+    if (g_toon_params.z > 0.0 && g_toon_params.w > 0.0) {
+      float dist_fade = clamp(1.0 - length(to_cam * g_toon_params.w), 0.0, 1.0);
+      rim_thresh *= dist_fade > 0.0 ? pow(dist_fade, g_toon_params.z) : 0.0;
+    }
+    if (rim_thresh > 0.0 && ndotv <= rim_thresh) {
+      final_rgb = vec3(clamp((1.0 - ndotv) * g_toon_params.y, 0.0, 1.0));
+      blend_alpha = 1.0;
+    }
   }
   out_hdr_color = vec4(final_rgb, g_skin_meta.z > 0.5 ? blend_alpha : ink_fade);
   // The game draws its sky after the ink passes, so its G-buffer stays cleared there.
@@ -1028,7 +1076,7 @@ bool IsPalette(float4 e) {
 }
 
 float PairInk(float4 c, float4 n) {
-  float no_flag = (1.0f - step(0.1f, c.r)) * (1.0f - step(0.1f, n.r));
+  float no_flag = (1.0f - step(0.04f, c.r)) * (1.0f - step(0.04f, n.r));
   bool c_palette = IsPalette(c);
   float id_diff = Differs(c.a, n.a);
   if (c_palette && IsPalette(n) && id_diff < 0.5f) {
@@ -1125,19 +1173,25 @@ float2 LeastFlaggedNeighbour(float2 uv, float2 t) {
 }
 
 // The game's G-buffer has one sample, so a thin flagged line (Homer's hair) is
-// there or not; the resolve mixes it with what lies behind. Unmix it against an
-// unflagged neighbour; one covered sample keeps the line, as it stays thin.
+// there or not; the resolve mixes it with what lies behind. kEdgePick encodes
+// whether pixel-center sample 0 is flagged (>= 0.5) plus MSAA coverage, so we
+// only unmix pixels whose center lies on the flagged mesh (keeping thin hair
+// solid without dilating off-center MSAA edges on flagged sign text).
 float3 UnmixFlagged(float2 uv, float2 t, float3 color) {
-  float flag = g_edge.Sample(g_linear_clamp, uv).r;
+  float encoded = g_edge.Sample(g_linear_clamp, uv).r;
+  if (encoded < 0.5f || encoded > 0.95f) {
+    return color;
+  }
+  float flag = (encoded - 0.5f) * 2.0f;
   if (flag < 0.1f || flag > 0.9f) {
     return color;
   }
   float2 under_uv = LeastFlaggedNeighbour(uv, t);
-  if (g_edge.Sample(g_linear_clamp, under_uv).r >= 0.1f) {
+  if (g_edge.Sample(g_linear_clamp, under_uv).r >= 0.04f) {
     return color;
   }
   float3 under = g_hdr.Sample(g_linear_clamp, under_uv).rgb;
-  return flag < 0.2f ? under : (color - (1.0f - flag) * under) / flag;
+  return (color - (1.0f - flag) * under) / flag;
 }
 
 float4 ps_composite(VsOut input) : SV_Target0 {
@@ -1201,7 +1255,7 @@ bool IsPalette(vec4 e) {
 }
 
 float PairInk(vec4 c, vec4 n) {
-  float no_flag = (1.0 - step(0.1, c.r)) * (1.0 - step(0.1, n.r));
+  float no_flag = (1.0 - step(0.04, c.r)) * (1.0 - step(0.04, n.r));
   bool c_palette = IsPalette(c);
   float id_diff = Differs(c.a, n.a);
   if (c_palette && IsPalette(n) && id_diff < 0.5) {
@@ -1284,16 +1338,20 @@ vec2 LeastFlaggedNeighbour(vec2 uv, vec2 t) {
 }
 
 vec3 UnmixFlagged(vec2 uv, vec2 t, vec3 color) {
-  float flag = EdgeFlag(uv);
+  float encoded = EdgeFlag(uv);
+  if (encoded < 0.5 || encoded > 0.95) {
+    return color;
+  }
+  float flag = (encoded - 0.5) * 2.0;
   if (flag < 0.1 || flag > 0.9) {
     return color;
   }
   vec2 under_uv = LeastFlaggedNeighbour(uv, t);
-  if (EdgeFlag(under_uv) >= 0.1) {
+  if (EdgeFlag(under_uv) >= 0.04) {
     return color;
   }
   vec3 under = texture(sampler2D(g_tex[0], g_linear_clamp), under_uv).rgb;
-  return flag < 0.2 ? under : (color - (1.0 - flag) * under) / flag;
+  return (color - (1.0 - flag) * under) / flag;
 }
 
 void main() {
@@ -1329,7 +1387,10 @@ float4 ps_edge_pick(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target
   for (uint i = 0; i < samples; ++i) {
     flag += g_edge_ms.Load(p, i).r;
   }
-  return float4(flag / float(samples), g_edge_ms.Load(p, 0).gba);
+  float4 s0 = g_edge_ms.Load(p, 0);
+  float avg = flag / float(samples);
+  float encoded = s0.r >= 0.5f ? (0.5f + 0.5f * avg) : (0.4f * avg);
+  return float4(encoded, s0.gba);
 }
 )HLSL";
 
@@ -1350,8 +1411,10 @@ void main() {
   for (int i = 0; i < samples; ++i) {
     flag += texelFetch(sampler2DMS(g_edge_ms, g_point), p, i).r;
   }
-  out_color = vec4(flag / float(samples),
-                   texelFetch(sampler2DMS(g_edge_ms, g_point), p, 0).gba);
+  vec4 s0 = texelFetch(sampler2DMS(g_edge_ms, g_point), p, 0);
+  float avg = flag / float(samples);
+  float encoded = s0.r >= 0.5 ? (0.5 + 0.5 * avg) : (0.4 * avg);
+  out_color = vec4(encoded, s0.gba);
 }
 )GLSL";
 
@@ -1530,8 +1593,9 @@ VsOut vs_particle(VsIn input) {
 
 float4 ps_particle(VsOut input) : SV_Target0 {
   float4 out_c = 2.0f * g_particle_tex.Sample(g_particle_sampler, input.uv) * input.color;
-  // The game's 8-bit target clamps alpha; the float HDR target would not.
-  out_c.a = saturate(out_c.a);
+  // The game's 8-bit UNORM target clamps all channels before blending; the float
+  // HDR target would otherwise preserve >1.0 colour channels (e.g. c4.r = 2.0).
+  out_c = saturate(out_c);
   if (out_c.a <= 0.0f) {
     discard;
   }
@@ -1574,7 +1638,7 @@ layout(location = 0) out vec4 out_color;
 
 void main() {
   vec4 out_c = 2.0 * texture(sampler2D(g_particle_tex, g_particle_sampler), in_uv) * in_color;
-  out_c.a = clamp(out_c.a, 0.0, 1.0);
+  out_c = clamp(out_c, 0.0, 1.0);
   if (out_c.a <= 0.0) {
     discard;
   }
