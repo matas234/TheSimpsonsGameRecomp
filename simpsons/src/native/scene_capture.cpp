@@ -853,11 +853,8 @@ void RecordSkinPaletteResult(uint32_t atomic, uint32_t bone_count, uint32_t pale
   t_last_skin_palette = {atomic, bone_count, palette_addr};
 }
 
-void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transparent,
-                       float& alpha_cutout, bool& two_sided) {
+void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transparent) {
   is_transparent = false;
-  alpha_cutout = 0.0f;
-  two_sided = false;
   if (!mat_ptr || !IsGuestRangeReadable(kEaMaterialPluginOffsetAddr, 4)) {
     return;
   }
@@ -871,14 +868,12 @@ void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transpare
   }
   const uint8_t* p = GuestToHost(base, ea_mat);
   const uint16_t flags = uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
-  const uint8_t cull_flag = p[3];
-  // Matches sub_82700B40 & sub_82701220:
+  // Matches sub_82700B40:
   //  - 0x0900 (2304): alpha-blend enable (SRCBLEND / DESTBLEND)
   //  - 0x0008: Z-write disable (transparent/decal)
-  //  - 0x0004: alpha-test / cutout
+  // Bit 0x0004 controls D3DDevice_SetPredication (0x2AAAAAAA) around the draw
+  // in sub_82701220 / sub_82701448, not alpha test.
   is_transparent = ((flags & 0x0900u) != 0) || ((flags & 0x0008u) != 0);
-  alpha_cutout = (!is_transparent && (flags & 0x0004u) != 0) ? 0.5f : 0.0f;
-  two_sided = (cull_flag != 0);
 }
 
 bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
@@ -1645,7 +1640,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
       if (!item.albedo_tex.valid) {
         CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
       }
-      ReadMaterialFlags(base, mat_ptr, item.is_transparent, item.alpha_cutout, item.two_sided);
+      ReadMaterialFlags(base, mat_ptr, item.is_transparent);
       // RenderWare RpMaterial stores RwRGBA diffuse color at offset +4 (r,g,b,a bytes).
       const uint8_t* rgba = GuestToHost(base, mat_ptr + 4);
       if (rgba[3] > 0 && rgba[3] < 250) {

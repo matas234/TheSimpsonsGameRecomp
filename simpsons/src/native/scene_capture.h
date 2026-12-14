@@ -78,7 +78,9 @@ struct CapturedDrawItem {
   uint32_t morph_vertices = 0;
   bool skinned = false;
   bool is_transparent = false;
-  bool two_sided = false;
+  // Reserved to keep sizeof(CapturedDrawItem) stable for snapshot command buffers;
+  // culling is read from PA_SU_SC_MODE_CNTL into cull_back.
+  bool reserved_cull_slot = false;
   // Shop glass (pixel shader 1A994434D48A5E92): texture colour without lighting.
   bool glass = false;
   bool cull_back = false;  // The game's back-face culling for this draw
