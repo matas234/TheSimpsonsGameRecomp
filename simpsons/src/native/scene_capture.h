@@ -140,8 +140,17 @@ struct CapturedOverlay2DVertex {
 };
 static_assert(sizeof(CapturedOverlay2DVertex) == 32);
 
+enum class OverlayBlendMode : uint8_t {
+  kAlpha = 0,        // SrcAlpha / InvSrcAlpha
+  kAdditive = 1,     // SrcAlpha / One
+  kAdditiveOne = 2,  // One / One
+  kPremulAlpha = 3,  // One / InvSrcAlpha
+  kOpaque = 4,       // Blend disabled (One / Zero)
+};
+
 struct CapturedOverlay2DBatch {
   CapturedTextureInfo tex;
+  OverlayBlendMode blend_mode = OverlayBlendMode::kAlpha;
   float raster_width = 1280.0f;
   float raster_height = 720.0f;
   uint32_t first_vertex = 0;

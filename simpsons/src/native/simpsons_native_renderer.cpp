@@ -1151,37 +1151,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     comp_pd.color_formats[0] = nrhi::Format::kR8G8B8A8_UNORM;
     edge_pick_pipeline_ = device_->CreateGraphicsPipeline(comp_pd);
 
-    const nrhi::VertexAttr overlay_attrs[3] = {
-        {"POSITION", 0, 0, nrhi::Format::kR32G32_FLOAT, 0, 0},
-        {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 0, 8},
-        {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 16},
-    };
-    nrhi::GraphicsPipelineDesc overlay_pd{};
-    overlay_pd.layout = overlay_layout_;
-    overlay_pd.vertex_shader = overlay_vs_;
-    overlay_pd.pixel_shader = overlay_ps_;
-    overlay_pd.vertex_attrs = overlay_attrs;
-    overlay_pd.vertex_attr_count = 3;
-    overlay_pd.vertex_strides[0] = sizeof(CapturedOverlay2DVertex);
-    overlay_pd.vertex_stride_count = 1;
-    overlay_pd.cull_mode = nrhi::CullMode::kNone;
-    overlay_pd.depth_stencil.depth_test = false;
-    overlay_pd.depth_stencil.depth_write = false;
-    overlay_pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
-    overlay_pd.color_format_count = 1;
-    overlay_pd.blend[0].enabled = true;
-    overlay_pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
-    overlay_pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
-    overlay_pd.blend[0].color_op = nrhi::BlendOp::kAdd;
-    overlay_pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
-    overlay_pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
-    overlay_pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
-    overlay_pd.blend[0].write_mask = 0xF;
-    overlay_pipeline_ = device_->CreateGraphicsPipeline(overlay_pd);
-
     if (!shadow_pipeline_ || !shadow_tex_ || !shadow_view_ || !composite_pipeline_ ||
         !gamma_pipeline_ ||
-        !overlay_pipeline_ || !GetOrCreateScenePipeline(1, false) ||
+        !GetOrCreateOverlayPipeline(OverlayBlendMode::kAlpha) ||
+        !GetOrCreateScenePipeline(1, false) ||
         !GetOrCreateScenePipeline(1, true)) {
       REXGPU_ERROR("SimpsonsNativeRenderer: pipeline creation failed");
       Shutdown();
@@ -1324,7 +1297,10 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     gamma_ps_ = nullptr;
     device_->DestroyBindingLayout(gamma_layout_);
     gamma_layout_ = nullptr;
-    device_->DestroyGraphicsPipeline(overlay_pipeline_);
+    for (auto*& p : overlay_pipelines_) {
+      device_->DestroyGraphicsPipeline(p);
+      p = nullptr;
+    }
     device_->DestroyShader(shadow_vs_);
     device_->DestroyShader(scene_vs_);
     device_->DestroyShader(scene_ps_);
@@ -1340,7 +1316,6 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     device_->DestroyBindingLayout(overlay_layout_);
     shadow_pipeline_ = nullptr;
     composite_pipeline_ = nullptr;
-    overlay_pipeline_ = nullptr;
     shadow_vs_ = scene_vs_ = scene_ps_ = comp_vs_ = comp_ps_ = overlay_vs_ = overlay_ps_ = nullptr;
     scene_layout_ = composite_layout_ = overlay_layout_ = nullptr;
     device_ = nullptr;
@@ -1650,13 +1625,15 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     struct PreparedOverlayBatch {
       uint32_t cb_slot = 0;
       nrhi::TextureView* tex = nullptr;
+      OverlayBlendMode blend_mode = OverlayBlendMode::kAlpha;
       uint32_t first_vertex = 0;
       uint32_t vertex_count = 0;
     };
     std::vector<PreparedOverlayBatch> prepared_overlays;
     uint32_t overlay_vertex_total = 0;
     const bool draw_overlays =
-        has_game_scene && REXCVAR_GET(native_render_overlay_2d) && overlay_pipeline_ &&
+        has_game_scene && REXCVAR_GET(native_render_overlay_2d) &&
+        overlay_pipelines_[size_t(OverlayBlendMode::kAlpha)] &&
         !scene.overlay_batches.empty() && !scene.overlay_vertices.empty();
     if (draw_overlays) {
       overlay_vertex_total =
@@ -1695,8 +1672,8 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         const uint32_t cb_slot = uint32_t(prepared_overlays.size());
         const uint64_t cb_off = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + cb_slot);
         std::memcpy(cb_ptr + cb_off, &ocb, sizeof(ocb));
-        prepared_overlays.push_back(
-            {cb_slot, tv ? tv : texture_cache_.white_view(), b.first_vertex, b.vertex_count});
+        prepared_overlays.push_back({cb_slot, tv ? tv : texture_cache_.white_view(), b.blend_mode,
+                                     b.first_vertex, b.vertex_count});
       }
     }
 
@@ -1969,11 +1946,17 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     // ---- Pass 3: Native 2D HUD / Font / Canvas Overlay -> Guest Output ----
     if (!prepared_overlays.empty()) {
       cmd->SetBindingLayout(overlay_layout_);
-      cmd->SetPipeline(overlay_pipeline_);
       cmd->SetPrimitiveTopology(nrhi::PrimitiveTopology::kTriangleList);
       cmd->SetVertexBuffer(0, overlay_vb_rings_[ring], 0, sizeof(CapturedOverlay2DVertex),
                            uint64_t(overlay_vertex_total) * sizeof(CapturedOverlay2DVertex));
+      nrhi::Pipeline* bound_overlay_pipe = nullptr;
       for (const auto& ob : prepared_overlays) {
+        nrhi::Pipeline* pipe = GetOrCreateOverlayPipeline(ob.blend_mode);
+        if (!pipe) continue;
+        if (pipe != bound_overlay_pipe) {
+          cmd->SetPipeline(pipe);
+          bound_overlay_pipe = pipe;
+        }
         const uint64_t cb_off = uint64_t(kCbStride) * (2 + kMaxDrawsPerFrameUpload + ob.cb_slot);
         cmd->SetConstantBuffer(0, cb_buf, cb_off, sizeof(Overlay2DConstants));
         nrhi::TextureView* tex[1] = {ob.tex};
@@ -2205,6 +2188,62 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
     pd.sample_count = samples;
     slot_ref = device_->CreateGraphicsPipeline(pd);
     return slot_ref;
+  }
+
+  nrhi::Pipeline* GetOrCreateOverlayPipeline(OverlayBlendMode mode) {
+    const size_t slot = size_t(mode);
+    if (slot >= overlay_pipelines_.size()) return nullptr;
+    if (overlay_pipelines_[slot]) return overlay_pipelines_[slot];
+    const nrhi::VertexAttr attrs[3] = {
+        {"POSITION", 0, 0, nrhi::Format::kR32G32_FLOAT, 0, 0},
+        {"TEXCOORD", 0, 1, nrhi::Format::kR32G32_FLOAT, 0, 8},
+        {"COLOR", 0, 2, nrhi::Format::kR32G32B32A32_FLOAT, 0, 16},
+    };
+    nrhi::GraphicsPipelineDesc pd{};
+    pd.layout = overlay_layout_;
+    pd.vertex_shader = overlay_vs_;
+    pd.pixel_shader = overlay_ps_;
+    pd.vertex_attrs = attrs;
+    pd.vertex_attr_count = 3;
+    pd.vertex_strides[0] = sizeof(CapturedOverlay2DVertex);
+    pd.vertex_stride_count = 1;
+    pd.cull_mode = nrhi::CullMode::kNone;
+    pd.depth_stencil.depth_test = false;
+    pd.depth_stencil.depth_write = false;
+    pd.color_formats[0] = nrhi::Format::kR10G10B10A2_UNORM;
+    pd.color_format_count = 1;
+    pd.blend[0].write_mask = 0xF;
+    if (mode != OverlayBlendMode::kOpaque) {
+      pd.blend[0].enabled = true;
+      pd.blend[0].color_op = nrhi::BlendOp::kAdd;
+      pd.blend[0].alpha_op = nrhi::BlendOp::kAdd;
+      pd.blend[0].src_alpha = nrhi::BlendFactor::kOne;
+      switch (mode) {
+        case OverlayBlendMode::kAdditive:
+          pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
+          pd.blend[0].dst_color = nrhi::BlendFactor::kOne;
+          pd.blend[0].dst_alpha = nrhi::BlendFactor::kOne;
+          break;
+        case OverlayBlendMode::kAdditiveOne:
+          pd.blend[0].src_color = nrhi::BlendFactor::kOne;
+          pd.blend[0].dst_color = nrhi::BlendFactor::kOne;
+          pd.blend[0].dst_alpha = nrhi::BlendFactor::kOne;
+          break;
+        case OverlayBlendMode::kPremulAlpha:
+          pd.blend[0].src_color = nrhi::BlendFactor::kOne;
+          pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
+          pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
+          break;
+        case OverlayBlendMode::kAlpha:
+        default:
+          pd.blend[0].src_color = nrhi::BlendFactor::kSrcAlpha;
+          pd.blend[0].dst_color = nrhi::BlendFactor::kInvSrcAlpha;
+          pd.blend[0].dst_alpha = nrhi::BlendFactor::kInvSrcAlpha;
+          break;
+      }
+    }
+    overlay_pipelines_[slot] = device_->CreateGraphicsPipeline(pd);
+    return overlay_pipelines_[slot];
   }
 
   nrhi::Pipeline* GetOrCreateParticlePipeline(uint32_t samples, bool additive, bool behind) {
@@ -2541,7 +2580,7 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
   nrhi::Texture* present_tex_ = nullptr;
   nrhi::TextureView* present_view_ = nullptr;
   nrhi::ResourceState present_state_ = nrhi::ResourceState::kCommon;
-  nrhi::Pipeline* overlay_pipeline_ = nullptr;
+  std::array<nrhi::Pipeline*, 5> overlay_pipelines_{};
 
   nrhi::Texture* shadow_tex_ = nullptr;
   nrhi::TextureView* shadow_view_ = nullptr;

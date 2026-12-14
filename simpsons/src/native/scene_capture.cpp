@@ -100,6 +100,14 @@ constexpr size_t kMaxCapturedBonesPerFrame = 16384;
 constexpr size_t kMaxOverlayVerticesPerFrame = 32768;
 constexpr size_t kMaxOverlayBatchesPerFrame = 512;
 constexpr uint32_t kMaxSamplers = 16;
+// _RwD3D9StateCache (RenderWare 3.7.0.2 d3d9rendst.c:90-132):
+// stage[0].curTexRaster is at +72 (used by rxD3D9Im2DRenderFlush sub_82408CC0).
+constexpr uint32_t kRwD3D9StateCacheAddr = 0x82D0E3B0;
+constexpr uint32_t kRwStateStage0RasterOffset = 72;
+// Return addresses inside RwD3D9DrawPrimitive (sub_823F4B60) and
+// RwD3D9DrawIndexedPrimitive (sub_823F49D0) where they call DrawVertices / DrawIndexedVertices.
+constexpr uint32_t kIm2DDrawCaller = 0x823F4C00;
+constexpr uint32_t kIm2DIndexedDrawCaller = 0x823F4A78;
 // sub_82772CA8 draws particles from here, before it fills their records.
 constexpr uint32_t kParticleDrawCaller = 0x82773394;
 constexpr size_t kMaxParticleVerticesPerFrame = 32768;
@@ -1301,50 +1309,43 @@ void BuildGlowStripBatches(NativeFrameScene& scene) {
   g_pending_strips.clear();
 }
 
-}  // namespace
+// Reads RB_BLENDCONTROL0 (device + 10552) for 2D overlay draws.
+OverlayBlendMode ReadOverlayBlendMode(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kBlendControlOffset = 10552;
+  constexpr uint32_t kZero = 0, kOne = 1, kSrcAlpha = 6, kInvSrcAlpha = 7;
+  if (!IsGuestRangeReadable(device + kBlendControlOffset, 4)) {
+    return OverlayBlendMode::kAlpha;
+  }
+  const uint32_t blend = LoadGuestU32(base, device + kBlendControlOffset);
+  const uint32_t src = blend & 0x1Fu;
+  const uint32_t dst = (blend >> 8) & 0x1Fu;
+  if (src == kOne && dst == kZero) {
+    return OverlayBlendMode::kOpaque;
+  }
+  if (src == kSrcAlpha && dst == kOne) {
+    return OverlayBlendMode::kAdditive;
+  }
+  if (src == kOne && dst == kOne) {
+    return OverlayBlendMode::kAdditiveOne;
+  }
+  if (src == kOne && dst == kInvSrcAlpha) {
+    return OverlayBlendMode::kPremulAlpha;
+  }
+  return OverlayBlendMode::kAlpha;
+}
 
-void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
-                          uint32_t prim_type, uint32_t start_vertex, uint32_t vertex_count) {
-  if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
-      !rex::graphics::IsNativeRenderActive()) {
+// rxD3D9Im2DRenderFlush (sub_82408CC0) switches between diffuse-only and
+// texture * diffuse based on _RwD3D9StateCache.stage[0].curTexRaster != NULL.
+void CaptureOverlayTexture(const uint8_t* base, uint32_t device,
+                           CapturedTextureInfo& tex_out) {
+  const uint32_t stage0_addr = kRwD3D9StateCacheAddr + kRwStateStage0RasterOffset;
+  if (IsGuestRangeReadable(stage0_addr, 4) && LoadGuestU32(base, stage0_addr) == 0u) {
     return;
   }
-  if (caller_lr == kParticleDrawCaller) {
-    RecordParticleDraw(base, device_addr, prim_type, start_vertex, vertex_count);
-    return;
-  }
-  if (caller_lr == kStripDrawCaller) {
-    RecordGlowStripDraw(base, device_addr, prim_type, start_vertex, vertex_count);
-    return;
-  }
-  // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts all submit 28-byte RwIm2DVertex
-  // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via sub_823F4B60 (lr=0x823F4C00).
-  if (caller_lr != 0x823F4C00u || vertex_count < 3u || vertex_count > 16384u) {
-    return;
-  }
-  if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
-    return;
-  }
-  // Skip stencil-mask-only draws.
-  if (ColorWritesOff(base, device_addr)) {
-    return;
-  }
-  if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
-      !IsGuestRangeReadable(device_addr + 1912u, 8)) {
-    return;
-  }
-  const uint32_t stride_b = uint32_t(*GuestToHost(base, device_addr + 12520u)) * 4u;
-  if (stride_b != 28u) {
-    return;
-  }
-  const uint32_t vb_w0 = LoadGuestU32(base, device_addr + 1912u);
-  const uint32_t vb_phys = vb_w0 & 0x1FFFFFFCu;
-  const uint8_t* phys_base = GetPhysicalMemBase();
-  const uint64_t end_off = uint64_t(vb_phys) + uint64_t(start_vertex + vertex_count) * 28ull;
-  if (!phys_base || vb_phys == 0 || end_off > 0x20000000ull) {
-    return;
-  }
+  CaptureTextureFromDeviceSlot(base, device, 0, tex_out);
+}
 
+bool DecodeIm2DVertex(const uint8_t* vp, CapturedOverlay2DVertex& ov) {
   auto rd_be_f = [](const uint8_t* p) -> float {
     uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
     float f;
@@ -1354,45 +1355,48 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   auto rd_be_u = [](const uint8_t* p) -> uint32_t {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
   };
-
-  std::vector<CapturedOverlay2DVertex> raw(vertex_count);
-  float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f, max_a = 0.0f;
-  bool any_nonzero_uv = false;
-  for (uint32_t i = 0; i < vertex_count; ++i) {
-    const uint8_t* vp = phys_base + vb_phys + uint64_t(start_vertex + i) * 28ull;
-    const float x = rd_be_f(vp + 0);
-    const float y = rd_be_f(vp + 4);
-    const uint32_t argb = rd_be_u(vp + 16);
-    const float u = rd_be_f(vp + 20);
-    const float v = rd_be_f(vp + 24);
-    if (!IsFinite(x) || !IsFinite(y) || !IsFinite(u) || !IsFinite(v) || std::fabs(x) > 8192.0f ||
-        std::fabs(y) > 8192.0f) {
-      return;
-    }
-    CapturedOverlay2DVertex& ov = raw[i];
-    ov.x = x;
-    ov.y = y;
-    ov.u = u;
-    ov.v = v;
-    ov.a = float((argb >> 24) & 0xFFu) / 255.0f;
-    ov.r = float((argb >> 16) & 0xFFu) / 255.0f;
-    ov.g = float((argb >> 8) & 0xFFu) / 255.0f;
-    ov.b = float((argb >> 0) & 0xFFu) / 255.0f;
-    min_x = std::min(min_x, x);
-    max_x = std::max(max_x, x);
-    min_y = std::min(min_y, y);
-    max_y = std::max(max_y, y);
-    max_a = std::max(max_a, ov.a);
-    if (std::fabs(u) > 1e-5f || std::fabs(v) > 1e-5f) {
-      any_nonzero_uv = true;
-    }
+  const float x = rd_be_f(vp + 0);
+  const float y = rd_be_f(vp + 4);
+  const uint32_t argb = rd_be_u(vp + 16);
+  const float u = rd_be_f(vp + 20);
+  const float v = rd_be_f(vp + 24);
+  if (!IsFinite(x) || !IsFinite(y) || !IsFinite(u) || !IsFinite(v) || std::fabs(x) > 8192.0f ||
+      std::fabs(y) > 8192.0f) {
+    return false;
   }
-  // Skip completely transparent or collapsed/zero-area hidden APT elements.
-  if (max_a < 0.004f || (max_x - min_x) < 0.5f || (max_y - min_y) < 0.5f) {
+  ov.x = x;
+  ov.y = y;
+  ov.u = u;
+  ov.v = v;
+  ov.a = float((argb >> 24) & 0xFFu) / 255.0f;
+  ov.r = float((argb >> 16) & 0xFFu) / 255.0f;
+  ov.g = float((argb >> 8) & 0xFFu) / 255.0f;
+  ov.b = float((argb >> 0) & 0xFFu) / 255.0f;
+  return true;
+}
+
+void SubmitOverlayBatch(const uint8_t* base, uint32_t device_addr, uint32_t prim_type,
+                        const std::vector<CapturedOverlay2DVertex>& raw) {
+  if (raw.size() < 3u) {
+    return;
+  }
+  const OverlayBlendMode blend_mode = ReadOverlayBlendMode(base, device_addr);
+  float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f, max_a = 0.0f;
+  for (const auto& ov : raw) {
+    min_x = std::min(min_x, ov.x);
+    max_x = std::max(max_x, ov.x);
+    min_y = std::min(min_y, ov.y);
+    max_y = std::max(max_y, ov.y);
+    max_a = std::max(max_a, ov.a);
+  }
+  // Skip completely transparent (when alpha-blended) or collapsed/zero-area hidden APT elements.
+  const bool uses_src_alpha =
+      blend_mode != OverlayBlendMode::kOpaque && blend_mode != OverlayBlendMode::kAdditiveOne;
+  if ((uses_src_alpha && max_a < 0.004f) || (max_x - min_x) < 0.5f || (max_y - min_y) < 0.5f) {
     return;
   }
 
-  // Expand strip / quadlist to triangle list vertices.
+  const uint32_t vertex_count = uint32_t(raw.size());
   std::vector<CapturedOverlay2DVertex> tris;
   if (prim_type == 4u) {
     const uint32_t tri_v = vertex_count - (vertex_count % 3u);
@@ -1422,9 +1426,7 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
   }
 
   CapturedTextureInfo tex_info{};
-  if (any_nonzero_uv) {
-    CaptureTextureFromDeviceSlot(base, device_addr, 0, tex_info);
-  }
+  CaptureOverlayTexture(base, device_addr, tex_info);
 
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
@@ -1438,11 +1440,136 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
                                          tris.end());
   CapturedOverlay2DBatch batch{};
   batch.tex = tex_info;
+  batch.blend_mode = blend_mode;
   batch.raster_width = rw;
   batch.raster_height = rh;
   batch.first_vertex = first_v;
   batch.vertex_count = uint32_t(tris.size());
   g_accumulating.overlay_batches.push_back(batch);
+}
+
+// Captures indexed 28-byte RwIm2DVertex draws from _rwD3D9Im2DRenderIndexedPrimitive
+// (sub_82409570 -> RwD3D9DrawIndexedPrimitive sub_823F49D0, lr=0x823F4A78).
+void RecordIndexedOverlayDraw(const uint8_t* base, uint32_t device_addr, uint32_t prim_type,
+                              int32_t base_vertex, uint32_t start_index, uint32_t index_count) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (index_count < 3u || index_count > 32768u ||
+      (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u)) {
+    return;
+  }
+  if (ColorWritesOff(base, device_addr)) {
+    return;
+  }
+  constexpr uint32_t kBoundIndexBufferOffset = 12428;
+  if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
+      !IsGuestRangeReadable(device_addr + 1912u, 8) ||
+      !IsGuestRangeReadable(device_addr + kBoundIndexBufferOffset, 4)) {
+    return;
+  }
+  const uint32_t stride_b = uint32_t(*GuestToHost(base, device_addr + 12520u)) * 4u;
+  if (stride_b != 28u) {
+    return;
+  }
+  const uint32_t vb_w0 = LoadGuestU32(base, device_addr + 1912u);
+  const uint32_t vb_w1 = LoadGuestU32(base, device_addr + 1916u);
+  const uint32_t vb_phys = vb_w0 & 0x1FFFFFFCu;
+  const uint32_t vb_bytes = ((vb_w1 >> 2) & 0xFFFFFFu) * 4u;
+  const uint8_t* phys_base = GetPhysicalMemBase();
+  if (!phys_base || vb_phys == 0 || vb_bytes < 28u ||
+      uint64_t(vb_phys) + vb_bytes > 0x20000000ull) {
+    return;
+  }
+  const uint32_t max_verts = vb_bytes / 28u;
+
+  const uint32_t ib_ptr = LoadGuestU32(base, device_addr + kBoundIndexBufferOffset);
+  if (!ib_ptr || !IsGuestRangeReadable(ib_ptr, 28)) {
+    return;
+  }
+  const bool index32 = (LoadGuestU32(base, ib_ptr + 0) & 0x80000000u) != 0;
+  const uint32_t ib_addr = LoadGuestU32(base, ib_ptr + 24);
+  const uint32_t idx_stride = index32 ? 4u : 2u;
+  const uint64_t ib_read_addr = uint64_t(ib_addr) + uint64_t(start_index) * idx_stride;
+  const uint64_t ib_read_bytes = uint64_t(index_count) * idx_stride;
+  if (!ib_addr || ib_read_addr + ib_read_bytes > 0x100000000ull ||
+      !IsGuestRangeReadable(uint32_t(ib_read_addr), uint32_t(ib_read_bytes))) {
+    return;
+  }
+
+  std::vector<CapturedOverlay2DVertex> raw;
+  raw.reserve(index_count);
+  for (uint32_t k = 0; k < index_count; ++k) {
+    const uint32_t idx_addr = uint32_t(ib_read_addr + uint64_t(k) * idx_stride);
+    const uint32_t idx = index32 ? LoadGuestU32(base, idx_addr) : LoadGuestU16(base, idx_addr);
+    const int64_t v_idx = int64_t(idx) + int64_t(base_vertex);
+    if (v_idx < 0 || v_idx >= int64_t(max_verts)) {
+      return;
+    }
+    CapturedOverlay2DVertex ov{};
+    const uint8_t* vp = phys_base + vb_phys + uint64_t(v_idx) * 28ull;
+    if (!DecodeIm2DVertex(vp, ov)) {
+      return;
+    }
+    raw.push_back(ov);
+  }
+  SubmitOverlayBatch(base, device_addr, prim_type, raw);
+}
+
+}  // namespace
+
+void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
+                          uint32_t prim_type, uint32_t start_vertex, uint32_t vertex_count) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (caller_lr == kParticleDrawCaller) {
+    RecordParticleDraw(base, device_addr, prim_type, start_vertex, vertex_count);
+    return;
+  }
+  if (caller_lr == kStripDrawCaller) {
+    RecordGlowStripDraw(base, device_addr, prim_type, start_vertex, vertex_count);
+    return;
+  }
+  // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts submit 28-byte RwIm2DVertex
+  // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via RwD3D9DrawPrimitive
+  // (sub_823F4B60, lr=0x823F4C00).
+  if (caller_lr != kIm2DDrawCaller || vertex_count < 3u || vertex_count > 16384u) {
+    return;
+  }
+  if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
+    return;
+  }
+  // Skip stencil-mask-only draws.
+  if (ColorWritesOff(base, device_addr)) {
+    return;
+  }
+  if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
+      !IsGuestRangeReadable(device_addr + 1912u, 8)) {
+    return;
+  }
+  const uint32_t stride_b = uint32_t(*GuestToHost(base, device_addr + 12520u)) * 4u;
+  if (stride_b != 28u) {
+    return;
+  }
+  const uint32_t vb_w0 = LoadGuestU32(base, device_addr + 1912u);
+  const uint32_t vb_phys = vb_w0 & 0x1FFFFFFCu;
+  const uint8_t* phys_base = GetPhysicalMemBase();
+  const uint64_t end_off = uint64_t(vb_phys) + uint64_t(start_vertex + vertex_count) * 28ull;
+  if (!phys_base || vb_phys == 0 || end_off > 0x20000000ull) {
+    return;
+  }
+
+  std::vector<CapturedOverlay2DVertex> raw(vertex_count);
+  for (uint32_t i = 0; i < vertex_count; ++i) {
+    const uint8_t* vp = phys_base + vb_phys + uint64_t(start_vertex + i) * 28ull;
+    if (!DecodeIm2DVertex(vp, raw[i])) {
+      return;
+    }
+  }
+  SubmitOverlayBatch(base, device_addr, prim_type, raw);
 }
 
 // Reads the caster pass's projection (VS c0-c3). Returns false if unreadable.
@@ -1574,8 +1701,13 @@ void AppendMorphOffsets(const uint8_t* base, uint32_t device, CapturedDrawItem& 
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
-  (void)caller_lr;
-  if (!t_active_scope.active || prim_count == 0 || prim_count > 500000) {
+  if (!t_active_scope.active) {
+    if (caller_lr == kIm2DIndexedDrawCaller) {
+      RecordIndexedOverlayDraw(base, device_addr, prim_type, base_vertex, start_index, prim_count);
+    }
+    return;
+  }
+  if (prim_count == 0 || prim_count > 500000) {
     return;
   }
   if (t_active_scope.shadow_caster) {
