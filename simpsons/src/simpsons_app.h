@@ -22,6 +22,7 @@
 #include "debug_menu.h"
 #include "saves.h"
 #include "snapshot.h"
+#include "test_script.h"
 #include "game_ui.h"
 #include "overlay.h"
 #include "pause_menu.h"
@@ -172,6 +173,7 @@ class SimpsonsApp : public rex::ReXApp {
     InitPauseMenu(runtime());
     spawner::Init(runtime());
     snapshot::Init(runtime());
+    test_script::Init(runtime());
     saves::Init(runtime());
     canvas::Init(host_memory::Alloc(16), host_memory::Alloc(4096 * 28), 4096,
                  host_memory::AllocPhysical(canvas::kPictureMemory));

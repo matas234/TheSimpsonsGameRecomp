@@ -1,7 +1,7 @@
 #pragma once
 /**
  * @file        native/scene_capture.h
- * @brief       RenderWare 4.5 scene capture above PM4 for The Simpsons Game
+ * @brief       RenderWare 3.7 scene capture above PM4 for The Simpsons Game
  *
  * Captures RenderWare camera state, EA 0x3C43A23D mesh submissions, EA 0xEA2F
  * texture headers, and live animated skinning bone palettes (sub_826FE7C8) on
@@ -67,7 +67,7 @@ struct CapturedDrawItem {
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float alpha_cutout = 0.0f;
   uint32_t object_id = 0;  // Ink id: the game's c40.x or c49.z, doubled
-  uint32_t prim_type = 4;  // 4 = triangle list, 5/6 = triangle strip
+  uint32_t prim_type = 4;  // 4 = triangle list, 5 = triangle fan, 6 = triangle strip
   int32_t base_vertex = 0;
   uint32_t start_index = 0;
   uint32_t prim_count = 0;
@@ -78,7 +78,9 @@ struct CapturedDrawItem {
   uint32_t morph_vertices = 0;
   bool skinned = false;
   bool is_transparent = false;
-  bool two_sided = false;
+  // Reserved to keep sizeof(CapturedDrawItem) stable for snapshot command buffers;
+  // culling is read from PA_SU_SC_MODE_CNTL into cull_back.
+  bool reserved_cull_slot = false;
   // Shop glass (pixel shader 1A994434D48A5E92): texture colour without lighting.
   bool glass = false;
   bool cull_back = false;  // The game's back-face culling for this draw
@@ -138,8 +140,17 @@ struct CapturedOverlay2DVertex {
 };
 static_assert(sizeof(CapturedOverlay2DVertex) == 32);
 
+enum class OverlayBlendMode : uint8_t {
+  kAlpha = 0,        // SrcAlpha / InvSrcAlpha
+  kAdditive = 1,     // SrcAlpha / One
+  kAdditiveOne = 2,  // One / One
+  kPremulAlpha = 3,  // One / InvSrcAlpha
+  kOpaque = 4,       // Blend disabled (One / Zero)
+};
+
 struct CapturedOverlay2DBatch {
   CapturedTextureInfo tex;
+  OverlayBlendMode blend_mode = OverlayBlendMode::kAlpha;
   float raster_width = 1280.0f;
   float raster_height = 720.0f;
   uint32_t first_vertex = 0;
@@ -164,6 +175,9 @@ struct CapturedParticleBatch {
   bool additive = true;  // RB_BLENDCONTROL dest = one; otherwise inverse source alpha
   // Draw only where the particle is behind scene depth (soft-occlusion emitters).
   bool behind_geometry = false;
+  // view holds the game's clip x, y and w; the renderer divides x and y by its
+  // projection scale, so the strip lands where the game draws it.
+  bool clip_space = false;
   uint32_t first_vertex = 0;
   uint32_t vertex_count = 0;
 };
@@ -209,6 +223,12 @@ void PublishCapturedScene();
 void BeginCommandBufferCapture(uint32_t cmdbuf);
 void EndCommandBufferCapture();
 void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t cmdbuf);
+
+// The captured static command buffers, for a snapshot: a restore brings back the
+// guest's buffers from the session that saved it, which native never saw recorded.
+std::vector<uint8_t> SaveCommandBufferCaptures();
+// Replaces the captured buffers; false (and nothing changed) for a bad blob.
+bool RestoreCommandBufferCaptures(const std::vector<uint8_t>& blob);
 
 // Copies the most recently published complete scene into `out`. Returns true if
 // a non-empty valid scene is available.

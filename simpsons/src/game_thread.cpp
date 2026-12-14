@@ -13,6 +13,7 @@
 #include "snapshot.h"
 #include "modkit_game.h"
 #include "spawn_sources.h"
+#include "test_script.h"
 
 #include <deque>
 #include <mutex>
@@ -79,6 +80,7 @@ void TickGameThread(PPCContext& ctx, uint8_t* base) {
   achievements::Tick(ctx, base);
   TickPauseMenu(ctx, base);
   snapshot::Tick(ctx, base);
+  test_script::Tick(ctx, base);
   saves::Tick(ctx, base);
   modkit_game::Tick(ctx, base);
   // Last: loading a save gives the game the save's registers.

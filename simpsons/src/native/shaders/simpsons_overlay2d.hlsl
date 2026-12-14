@@ -1,5 +1,5 @@
 // Clean-room Pass 3 2D HUD / Font / Canvas overlay shader for The Simpsons Game
-// Native RW4.5 Renderer. Renders crisp display-space 2D quads directly onto the
+// Native RW3.7 Renderer. Renders crisp display-space 2D quads directly onto the
 // R10G10B10A2_UNORM guest output after Pass 2 (no ink outlines or tone-mapping)
 // with automatic 16:9 safe-zone centering on ultrawide displays.
 

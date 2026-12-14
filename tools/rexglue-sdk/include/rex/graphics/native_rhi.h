@@ -4,7 +4,7 @@
  *
  * Provides a compact explicit-state graphics interface implemented directly
  * over D3D12CommandProcessor and VulkanCommandProcessor so a native scene
- * renderer (RenderWare 4.5 / Simpsons Game) can render straight into the
+ * renderer (RenderWare 3.7 / Simpsons Game) can render straight into the
  * presenter's guest output texture without touching backend APIs directly.
  *
  * Threading contract:

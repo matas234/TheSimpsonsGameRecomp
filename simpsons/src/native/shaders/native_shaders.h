@@ -37,7 +37,8 @@ cbuffer DrawCB : register(b1) {
   float4 g_toon_params;     // bump toon c46
   float4 g_toon_spec;       // x = c47.x, y = c47.y, z = c50.x, w = 1 toon, 2 character
   float4 g_albedo_params;   // x = PaletteMode, y = receives shadow, z = N.L band
-  float4 g_morph_meta;      // x = first bones entry of the morph offsets, y = vertices
+  float4 g_morph_meta;      // x = first bones entry of the morph offsets, y = vertices,
+                            // z = 1: the shader packs direct color (PackDirectColor)
 };
 
 struct BoneMat {
@@ -149,7 +150,7 @@ VsOutput vs_main(VsInput input) {
   }
   float3 wn = mul(float4(local_nrm, 0.0f), g_world).xyz;
   float len = length(wn);
-  o.world_normal = len > 1e-5f ? (wn / len) : float3(0.0f, 1.0f, 0.0f);
+  o.world_normal = len > 1e-5f ? (wn / len) : float3(0.0f, 0.0f, 0.0f);
   o.uv = input.uv;
   o.uv1 = input.uv1;
   o.vtx_flags = input.color;
@@ -221,9 +222,10 @@ float3 SurfaceTangent(float3 N, float3 world_pos, float2 uv) {
   return len > 1e-8f ? t / len : float3(1.0f, 0.0f, 0.0f);
 }
 
-// The composite reads red and green back from 5-bit fields packed in one
-// 10-bit channel; this reproduces what it gets.
-float3 QuantizeBumpToon(float3 color) {
+// Direct-color shaders (E170, E902, D477, E1C2, FB2D, 0E75) store red, green as
+// 5-bit fields in one 10-bit channel and the composite reads them back; this
+// reproduces what it gets (bands, and green's field leaking into red).
+float3 PackDirectColor(float3 color) {
   float2 q = floor(min(color.rg, 0.96f) * 32.0f);
   float red = (32.0f * q.x + q.y) / 1023.0f;
   color.r = red >= 0.95f ? 1.0f : red;
@@ -249,7 +251,7 @@ float3 ShadeBumpToon(VsOutput input, float3 base_rgb, float base_alpha) {
   float3 v = normalize(g_camera_pos.xyz - input.world_pos);
   float spec = pow(abs(dot(r, v)), g_toon_spec.z) * base_alpha * g_toon_spec.x;
   spec = spec < g_toon_params.z ? 0.0f : spec;
-  float3 color = QuantizeBumpToon(saturate(band * base_rgb + spec * g_toon_params.w));
+  float3 color = PackDirectColor(saturate(band * base_rgb + spec * g_toon_params.w));
   bool shadowed =
       g_toon_spec.y > 0.5f && SampleShadowPcf(input.shadow_clip, 0.0f) < 0.5f;
   return shadowed ? color * 0.75f : color;
@@ -292,6 +294,13 @@ float ShadowVisibility(float3 N, float3 L, float4 shadow_clip, float3 world_pos)
   float4 sun_clip = mul(float4(world_pos, 1.0f), g_sun_view_proj);
   float sun = dot(N, L) > 0.0f ? SampleShadowPcf(sun_clip, 1.0f) : 1.0f;
   return min(top_down, sun);
+}
+
+// The game's GPU keeps a zero normal at zero (0 * inf = 0), so N.L is 0 and the
+// band fires; the hub's brick decals have zero normals.
+float3 NormalizeOrZero(float3 v) {
+  float length_squared = dot(v, v);
+  return length_squared > 0.0f ? v * rsqrt(length_squared) : float3(0.0f, 0.0f, 0.0f);
 }
 
 float CelFactor(float3 N, float3 L, float4 shadow_clip, float3 world_pos, float depth) {
@@ -428,7 +437,7 @@ PsOutput ps_main(VsOutput input) {
     discard;
   }
 
-  float3 N = normalize(input.world_normal);
+  float3 N = NormalizeOrZero(input.world_normal);
   float3 L = normalize(g_sun_dir.xyz);
 
   float3 base_srgb = texel.rgb;
@@ -445,6 +454,9 @@ PsOutput ps_main(VsOutput input) {
   }
   // Shaded in gamma space, as the game does.
   float3 albedo = base_srgb * g_base_color.rgb;
+  if (g_morph_meta.z > 0.5f) {
+    albedo = PackDirectColor(albedo);
+  }
   float depth = input.clip_pos.z;  // Reversed-Z, as the game's depth buffer.
   float2 rim = CharacterRim(N, input.world_pos, input.vtx_flags);
   float3 shaded =
@@ -643,7 +655,7 @@ void main() {
   }
   vec3 wn = (g_world * vec4(local_nrm, 0.0)).xyz;
   float len = length(wn);
-  out_world_normal = len > 1e-5 ? (wn / len) : vec3(0.0, 1.0, 0.0);
+  out_world_normal = len > 1e-5 ? (wn / len) : vec3(0.0);
   out_uv = in_uv;
   out_uv1 = in_uv1;
   out_vtx_flags = in_color;
@@ -678,6 +690,7 @@ layout(set = 0, binding = 1, std140) uniform DrawCB {
   vec4 g_toon_params;
   vec4 g_toon_spec;
   vec4 g_albedo_params;
+  vec4 g_morph_meta;
 };
 
 layout(set = 0, binding = 16) uniform texture2D g_albedo;
@@ -829,6 +842,11 @@ float ShadowVisibility(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos) {
   return min(top_down, sun);
 }
 
+vec3 NormalizeOrZero(vec3 v) {
+  float length_squared = dot(v, v);
+  return length_squared > 0.0 ? v * inversesqrt(length_squared) : vec3(0.0);
+}
+
 float CelFactor(vec3 N, vec3 L, vec4 shadow_clip, vec3 world_pos, float depth) {
   if (g_skin_meta.x > 0.5) {
     return 1.0;
@@ -883,7 +901,7 @@ vec3 WaterColor() {
   return clamp(color * g_toon_params.w, 0.0, 1.0);
 }
 
-vec3 QuantizeBumpToon(vec3 color) {
+vec3 PackDirectColor(vec3 color) {
   vec2 q = floor(min(color.rg, vec2(0.96)) * 32.0);
   float red = (32.0 * q.x + q.y) / 1023.0;
   color.r = red >= 0.95 ? 1.0 : red;
@@ -907,7 +925,7 @@ vec3 ShadeBumpToon(vec3 base_rgb, float base_alpha) {
   float spec = pow(abs(dot(r, v)), g_toon_spec.z) * base_alpha * g_toon_spec.x;
   spec = spec < g_toon_params.z ? 0.0 : spec;
   vec3 lit_rgb = clamp(band * base_rgb + spec * g_toon_params.w, 0.0, 1.0);
-  vec3 color = QuantizeBumpToon(lit_rgb);
+  vec3 color = PackDirectColor(lit_rgb);
   bool shadowed = g_toon_spec.y > 0.5 && SampleShadowPcf(in_shadow_clip, 0.0) < 0.5;
   return shadowed ? color * 0.75 : color;
 }
@@ -924,7 +942,7 @@ void main() {
     discard;
   }
 
-  vec3 N = normalize(in_world_normal);
+  vec3 N = NormalizeOrZero(in_world_normal);
   vec3 L = normalize(g_sun_dir.xyz);
 
   vec3 base_srgb = texel.rgb;
@@ -940,6 +958,9 @@ void main() {
     base_srgb = AddClouds(base_srgb, in_uv);
   }
   vec3 albedo = base_srgb * g_base_color.rgb;
+  if (g_morph_meta.z > 0.5) {
+    albedo = PackDirectColor(albedo);
+  }
   float depth = gl_FragCoord.z;
   vec2 rim = CharacterRim(N, in_world_pos, in_vtx_flags);
   vec3 shaded =
@@ -1331,6 +1352,52 @@ void main() {
   }
   out_color = vec4(flag / float(samples),
                    texelFetch(sampler2DMS(g_edge_ms, g_point), p, 0).gba);
+}
+)GLSL";
+
+// The emulated swap passes the frame through the game's display gamma ramp
+// (darker shadows, brighter midtones). The ramp holds, per 10-bit input, the
+// 10-bit outputs packed as red | green << 10 | blue << 20.
+inline constexpr char kGammaHlsl[] = R"HLSL(
+cbuffer GammaCB : register(b0) {
+  uint4 g_ramp[256];
+};
+
+Texture2D<float4> g_frame : register(t0);
+
+uint RampChannel(uint input, uint shift) {
+  return (g_ramp[input >> 2][input & 3] >> shift) & 1023u;
+}
+
+float4 ps_gamma(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target0 {
+  float4 color = g_frame.Load(int3(pos.xy, 0));
+  uint3 x = uint3(saturate(color.rgb) * 1023.0f + 0.5f);
+  uint3 y = uint3(RampChannel(x.r, 0), RampChannel(x.g, 10), RampChannel(x.b, 20));
+  return float4(float3(y) / 1023.0f, color.a);
+}
+)HLSL";
+
+inline constexpr char kGammaPsGlsl[] = R"GLSL(
+#version 450
+
+layout(set = 0, binding = 0, std140) uniform GammaCB {
+  uvec4 g_ramp[256];
+};
+layout(set = 0, binding = 16) uniform texture2D g_frame;
+layout(set = 1, binding = 0) uniform sampler g_point;
+
+layout(location = 0) in vec2 in_uv;
+layout(location = 0) out vec4 out_color;
+
+uint RampChannel(uint x, uint shift) {
+  return (g_ramp[x >> 2][x & 3u] >> shift) & 1023u;
+}
+
+void main() {
+  vec4 color = texelFetch(sampler2D(g_frame, g_point), ivec2(gl_FragCoord.xy), 0);
+  uvec3 x = uvec3(clamp(color.rgb, 0.0, 1.0) * 1023.0 + 0.5);
+  uvec3 y = uvec3(RampChannel(x.r, 0u), RampChannel(x.g, 10u), RampChannel(x.b, 20u));
+  out_color = vec4(vec3(y) / 1023.0, color.a);
 }
 )GLSL";
 

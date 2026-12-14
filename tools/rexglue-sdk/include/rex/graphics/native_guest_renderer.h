@@ -34,6 +34,9 @@ struct NativeGuestFrameInfo {
   nrhi::Cmd* cmd = nullptr;
   nrhi::Texture* guest_output = nullptr;
   bool guest_output_is_new = false;
+  // The display gamma ramp the emulated output goes through, for each 10-bit
+  // input: 10-bit red | green << 10 | blue << 20. Null for none.
+  const uint32_t* gamma_ramp = nullptr;
 };
 
 class NativeGuestRenderer {

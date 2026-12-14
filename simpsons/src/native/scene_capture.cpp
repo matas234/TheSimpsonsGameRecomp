@@ -1,6 +1,6 @@
 /**
  * @file        native/scene_capture.cpp
- * @brief       RenderWare 4.5 scene capture above PM4 for The Simpsons Game
+ * @brief       RenderWare 3.7 scene capture above PM4 for The Simpsons Game
  */
 
 #include "scene_capture.h"
@@ -13,6 +13,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -28,7 +29,7 @@
 #include "../guest_memory.h"
 #include "particle_shader.h"
 
-// RenderWare 4.5 Xbox 360 mesh draw & skinning palette entry points:
+// EA Xbox 360 mesh draw & skinning palette entry points:
 //  - sub_82701220: primary static/material/alpha mesh draw
 //  - sub_82700318: skinned character mesh draw
 //  - sub_82701448: secondary/variant mesh draw
@@ -48,8 +49,6 @@ REX_EXTERN(__imp__sub_82701638);
 REX_EXTERN(sub_82701638);
 REX_EXTERN(__imp__sub_826FE7C8);
 REX_EXTERN(sub_826FE7C8);
-REX_EXTERN(__imp__sub_82401AF0);
-REX_EXTERN(sub_82401AF0);
 REX_EXTERN(__imp__sub_826BE8C0);
 REX_EXTERN(sub_826BE8C0);
 REX_EXTERN(__imp__sub_824544F0);
@@ -61,28 +60,39 @@ REX_EXTERN(sub_826F4F58);
 REX_EXTERN(__imp__sub_8245C7A0);
 REX_EXTERN(sub_8245C7A0);
 
+// freecam.cpp: the photo mode pauses the level with the game's own pause.
+bool FreecamWorldFrozen();
+
 namespace simpsons::native {
 
 namespace {
 
+// RenderWare 3.7.0.2 core & D3D9 driver globals and struct offsets
+// (verified against rwsrc-v3.7.0.2 and the recompiled game):
 constexpr uint32_t kCameraManagerAddr = 0x82D08B10;
 constexpr uint32_t kMgrCamera0Offset = 20;
 constexpr uint32_t kMgrViewportCountOffset = 300;
-constexpr uint32_t kCameraFrameOffset = 4;
-constexpr uint32_t kCameraRasterOffset = 96;
-constexpr uint32_t kCameraViewWinXOffset = 104;
-constexpr uint32_t kCameraViewWinYOffset = 108;
-constexpr uint32_t kCameraNearPlaneOffset = 128;
-constexpr uint32_t kCameraFarPlaneOffset = 132;
-constexpr uint32_t kRasterWidthOffset = 12;
-constexpr uint32_t kRasterHeightOffset = 16;
-
-constexpr uint32_t kFrameModellingOffset = 16;
-constexpr uint32_t kFrameLtmOffset = 80;
-constexpr uint32_t kAtomicFrameOffset = 4;
-constexpr uint32_t kAtomicGeometryOffset = 24;
-constexpr uint32_t kGeometryMaterialsOffset = 36;
-constexpr uint32_t kMaterialTextureOffset = 0;
+[[maybe_unused]] constexpr uint32_t kRwCurCameraAddr = 0x82E3DD60;          // dgGGlobals.curCamera
+[[maybe_unused]] constexpr uint32_t kRwD3D9ViewTransformAddr = 0x82D0CA70;  // _RwD3D9D3D9ViewTransform
+[[maybe_unused]] constexpr uint32_t kRwD3D9ProjTransformAddr = 0x82CD1AB0;  // _RwD3D9D3D9ProjTransform
+// RwCamera (core/src/bacamera.h):
+constexpr uint32_t kCameraFrameOffset = 4;                  // object.object.parent (RwFrame*)
+constexpr uint32_t kCameraRasterOffset = 96;                // frameBuffer (RwRaster*)
+constexpr uint32_t kCameraViewWinXOffset = 104;             // viewWindow.x
+constexpr uint32_t kCameraViewWinYOffset = 108;             // viewWindow.y
+constexpr uint32_t kCameraNearPlaneOffset = 128;            // nearPlane
+constexpr uint32_t kCameraFarPlaneOffset = 132;             // farPlane
+// RwRaster (core/src/baraster.h):
+constexpr uint32_t kRasterWidthOffset = 12;                 // width
+constexpr uint32_t kRasterHeightOffset = 16;                // height
+// RwFrame (core/src/baframe.h):
+constexpr uint32_t kFrameModellingOffset = 16;              // modelling (RwMatrix)
+constexpr uint32_t kFrameLtmOffset = 80;                    // ltm (RwMatrix)
+// RpAtomic / RpGeometry / RpMaterial (world/baclump.h, bageomet.h, bamateri.h):
+constexpr uint32_t kAtomicFrameOffset = 4;                  // object.object.parent (RwFrame*)
+constexpr uint32_t kAtomicGeometryOffset = 24;              // geometry (RpGeometry*)
+constexpr uint32_t kGeometryMaterialsOffset = 36;           // matList.materials (+36 on Xbox 360)
+constexpr uint32_t kMaterialTextureOffset = 0;              // texture (RwTexture*)
 
 // EA RenderWare material plugin offset global (lis r20,-32041 + lwz -10220(r20)).
 constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
@@ -96,10 +106,23 @@ constexpr size_t kMaxCapturedBonesPerFrame = 16384;
 constexpr size_t kMaxOverlayVerticesPerFrame = 32768;
 constexpr size_t kMaxOverlayBatchesPerFrame = 512;
 constexpr uint32_t kMaxSamplers = 16;
+// _RwD3D9StateCache (RenderWare 3.7.0.2 d3d9rendst.c:90-132):
+// stage[0].curTexRaster is at +72 (used by rxD3D9Im2DRenderFlush sub_82408CC0).
+constexpr uint32_t kRwD3D9StateCacheAddr = 0x82D0E3B0;
+constexpr uint32_t kRwStateStage0RasterOffset = 72;
+// Return addresses inside RwD3D9DrawPrimitive (sub_823F4B60) and
+// RwD3D9DrawIndexedPrimitive (sub_823F49D0) where they call DrawVertices / DrawIndexedVertices.
+constexpr uint32_t kIm2DDrawCaller = 0x823F4C00;
+constexpr uint32_t kIm2DIndexedDrawCaller = 0x823F4A78;
 // sub_82772CA8 draws particles from here, before it fills their records.
 constexpr uint32_t kParticleDrawCaller = 0x82773394;
 constexpr size_t kMaxParticleVerticesPerFrame = 32768;
 constexpr uint32_t kParticleRecordBytes = 64;
+// sub_82751E38 hands out vertex memory and draws from here before the game fills it.
+constexpr uint32_t kStripDrawCaller = 0x82751E7C;
+// Glow strips, such as the light beam over a collectible (VS 458F2C9A0EEB7567).
+constexpr uint64_t kGlowStripShader = 0x1E3D21E625E808ADull;
+constexpr uint32_t kStripVertexBytes = 32;
 
 struct LastSkinPalette {
   uint32_t atomic = 0;
@@ -129,7 +152,6 @@ struct ActiveMeshScope {
 thread_local LastSkinPalette t_last_skin_palette{};
 thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
 thread_local ActiveMeshScope t_active_scope{};
-thread_local uint32_t t_rw_stage0_raster = 0;
 // Command buffer the game is recording on this thread (0 when not recording).
 thread_local uint32_t t_recording_cmdbuf = 0;
 
@@ -153,6 +175,17 @@ struct PendingParticleDraw {
 };
 // Particle draws of the frame being built; their records are read at publish.
 std::vector<PendingParticleDraw> g_pending_particles;
+
+struct PendingStripDraw {
+  uint32_t vertices_phys = 0;
+  uint32_t vertex_count = 0;
+  float color[4] = {};  // VS c4: colour, and the scale of each vertex's alpha
+  float to_clip[4][4] = {};  // VS c0-c3: clip = x c0 + y c1 + z c2 + c3
+  CapturedTextureInfo tex;
+  bool additive = true;
+};
+// Glow strip draws of the frame being built; their vertices are read at publish.
+std::vector<PendingStripDraw> g_pending_strips;
 // Draws recorded into static command buffers at load time, keyed by buffer handle.
 // The game replays these every frame (sky, distant scenery) without re-drawing.
 std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> g_cmdbuf_draws;
@@ -370,7 +403,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     }
   }
 
-  // EA RW4.5 shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
+  // EA shader blocks append D3D render-state pairs at indices [param_count .. total_count-1]
   // (applied in sub_82700B40). Transparent-pass glass shaders (e.g. Ye Olde Chocolate Shoppe)
   // carry rs[6]==0, rs[9]==1, rs[10]==0.
   const uint32_t total_entries = LoadGuestU32(base, shader_blk + 4);
@@ -390,7 +423,7 @@ bool CaptureEaShaderBlockMaterial(const uint8_t* base, uint32_t mesh_section, ui
     item.glass = rs6 == 0u && rs9 == 1u && rs10 == 0u;
   }
 
-  // EA RW4.5 detail layer parameters, verified against the GPU constants of the
+  // EA detail layer parameters, verified against the GPU constants of the
   // detail pixel shader (E170B95B0BC27F3C):
   //   0xC0852CFE = c47: [uv_scale_u, uv_scale_v, 1, 0]
   //   0x72EAB412 = c46: [contrast_r, contrast_g, contrast_b, world_projection]
@@ -833,11 +866,8 @@ void RecordSkinPaletteResult(uint32_t atomic, uint32_t bone_count, uint32_t pale
   t_last_skin_palette = {atomic, bone_count, palette_addr};
 }
 
-void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transparent,
-                       float& alpha_cutout, bool& two_sided) {
+void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transparent) {
   is_transparent = false;
-  alpha_cutout = 0.0f;
-  two_sided = false;
   if (!mat_ptr || !IsGuestRangeReadable(kEaMaterialPluginOffsetAddr, 4)) {
     return;
   }
@@ -851,14 +881,12 @@ void ReadMaterialFlags(const uint8_t* base, uint32_t mat_ptr, bool& is_transpare
   }
   const uint8_t* p = GuestToHost(base, ea_mat);
   const uint16_t flags = uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1]));
-  const uint8_t cull_flag = p[3];
-  // Matches sub_82700B40 & sub_82701220:
+  // Matches sub_82700B40:
   //  - 0x0900 (2304): alpha-blend enable (SRCBLEND / DESTBLEND)
   //  - 0x0008: Z-write disable (transparent/decal)
-  //  - 0x0004: alpha-test / cutout
+  // Bit 0x0004 controls D3DDevice_SetPredication (0x2AAAAAAA) around the draw
+  // in sub_82701220 / sub_82701448, not alpha test.
   is_transparent = ((flags & 0x0900u) != 0) || ((flags & 0x0008u) != 0);
-  alpha_cutout = (!is_transparent && (flags & 0x0004u) != 0) ? 0.5f : 0.0f;
-  two_sided = (cull_flag != 0);
 }
 
 bool BeginActiveMeshScope(const uint8_t* base, uint32_t mesh_section, uint32_t atomic,
@@ -1106,6 +1134,33 @@ void RecordParticleDraw(const uint8_t* base, uint32_t device, uint32_t prim_type
   g_pending_particles.push_back(draw);
 }
 
+// A strip vertex: world position, alpha, then uv (float4, xy used); big-endian.
+void RecordGlowStripDraw(const uint8_t* base, uint32_t device, uint32_t prim_type,
+                         uint32_t start_vertex, uint32_t vertex_count) {
+  constexpr uint32_t kTriangleStrip = 6;
+  if (prim_type != kTriangleStrip || vertex_count < 3u || t_recording_cmdbuf ||
+      !IsGuestRangeReadable(device + 1912u, 8) ||
+      !IsGuestRangeReadable(device + 12520u, 1) ||
+      uint32_t(*GuestToHost(base, device + 12520u)) * 4u != kStripVertexBytes ||
+      PixelShaderHash(base, device) != kGlowStripShader) {
+    return;
+  }
+  PendingStripDraw draw;
+  if (!ReadParticleBlend(base, device, draw.additive) ||
+      !LoadVertexConstant(base, device, 4, draw.color)) {
+    return;
+  }
+  for (uint32_t row = 0; row < 4; ++row) {
+    if (!LoadVertexConstant(base, device, row, draw.to_clip[row])) return;
+  }
+  const uint32_t fetch = LoadGuestU32(base, device + 1912u);
+  draw.vertices_phys = (fetch & 0x1FFFFFFCu) + start_vertex * kStripVertexBytes;
+  draw.vertex_count = vertex_count;
+  CaptureTextureFromDeviceSlot(base, device, 0, draw.tex);
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_pending_strips.push_back(draw);
+}
+
 std::array<uint32_t, 16> LoadParticleRecord(const uint8_t* record) {
   std::array<uint32_t, 16> words{};
   for (uint32_t i = 0; i < words.size(); ++i) {
@@ -1195,6 +1250,287 @@ void BuildParticleBatches(NativeFrameScene& scene) {
   g_pending_particles.clear();
 }
 
+float LoadBigEndianFloat(const uint8_t* p) {
+  uint32_t value;
+  std::memcpy(&value, p, sizeof(value));
+  return std::bit_cast<float>(std::byteswap(value));
+}
+
+// Strip positions are in object space; the vertex keeps the game's clip x, y and
+// w (see CapturedParticleBatch::clip_space). The particle pass doubles colour
+// (its shader is 2 * texture * colour); the strip shader is texture * colour.
+CapturedParticleVertex ToStripVertex(const PendingStripDraw& draw, const uint8_t* v) {
+  const float x = LoadBigEndianFloat(v), y = LoadBigEndianFloat(v + 4);
+  const float z = LoadBigEndianFloat(v + 8);
+  float clip[4];
+  for (int k = 0; k < 4; ++k) {
+    clip[k] = x * draw.to_clip[0][k] + y * draw.to_clip[1][k] + z * draw.to_clip[2][k] +
+              draw.to_clip[3][k];
+  }
+  CapturedParticleVertex out;
+  out.view[0] = clip[0];
+  out.view[1] = clip[1];
+  out.view[2] = clip[3];
+  out.u = LoadBigEndianFloat(v + 16);
+  out.v = LoadBigEndianFloat(v + 20);
+  out.r = 0.5f * draw.color[0];
+  out.g = 0.5f * draw.color[1];
+  out.b = 0.5f * draw.color[2];
+  out.a = 0.5f * draw.color[3] * LoadBigEndianFloat(v + 12);
+  return out;
+}
+
+void AppendStripBatch(const PendingStripDraw& draw, const uint8_t* phys,
+                      NativeFrameScene& scene) {
+  const uint32_t triangles = draw.vertex_count - 2u;
+  if (scene.particle_vertices.size() + triangles * 3u > kMaxParticleVerticesPerFrame)
+    return;
+  CapturedParticleBatch batch;
+  batch.tex = draw.tex;
+  batch.additive = draw.additive;
+  batch.clip_space = true;
+  batch.first_vertex = uint32_t(scene.particle_vertices.size());
+  const uint8_t* vertices = phys + draw.vertices_phys;
+  for (uint32_t t = 0; t < triangles; ++t) {
+    for (uint32_t corner = t; corner < t + 3u; ++corner) {
+      const uint8_t* v = vertices + corner * kStripVertexBytes;
+      scene.particle_vertices.push_back(ToStripVertex(draw, v));
+    }
+  }
+  batch.vertex_count = triangles * 3u;
+  scene.particle_batches.push_back(batch);
+}
+
+// Called under g_scene_mutex at publish, after the game has written the vertices.
+void BuildGlowStripBatches(NativeFrameScene& scene) {
+  const uint8_t* phys = GetPhysicalMemBase();
+  for (const PendingStripDraw& draw : g_pending_strips) {
+    const uint64_t end = uint64_t(draw.vertices_phys) +
+                         uint64_t(draw.vertex_count) * kStripVertexBytes;
+    if (!phys || draw.vertices_phys == 0 || end > 0x20000000ull)
+      continue;
+    AppendStripBatch(draw, phys, scene);
+  }
+  g_pending_strips.clear();
+}
+
+// Reads RB_BLENDCONTROL0 (device + 10552) for 2D overlay draws.
+OverlayBlendMode ReadOverlayBlendMode(const uint8_t* base, uint32_t device) {
+  constexpr uint32_t kBlendControlOffset = 10552;
+  constexpr uint32_t kZero = 0, kOne = 1, kSrcAlpha = 6, kInvSrcAlpha = 7;
+  if (!IsGuestRangeReadable(device + kBlendControlOffset, 4)) {
+    return OverlayBlendMode::kAlpha;
+  }
+  const uint32_t blend = LoadGuestU32(base, device + kBlendControlOffset);
+  const uint32_t src = blend & 0x1Fu;
+  const uint32_t dst = (blend >> 8) & 0x1Fu;
+  if (src == kOne && dst == kZero) {
+    return OverlayBlendMode::kOpaque;
+  }
+  if (src == kSrcAlpha && dst == kOne) {
+    return OverlayBlendMode::kAdditive;
+  }
+  if (src == kOne && dst == kOne) {
+    return OverlayBlendMode::kAdditiveOne;
+  }
+  if (src == kOne && dst == kInvSrcAlpha) {
+    return OverlayBlendMode::kPremulAlpha;
+  }
+  return OverlayBlendMode::kAlpha;
+}
+
+// rxD3D9Im2DRenderFlush (sub_82408CC0) switches between diffuse-only and
+// texture * diffuse based on _RwD3D9StateCache.stage[0].curTexRaster != NULL.
+void CaptureOverlayTexture(const uint8_t* base, uint32_t device,
+                           CapturedTextureInfo& tex_out) {
+  const uint32_t stage0_addr = kRwD3D9StateCacheAddr + kRwStateStage0RasterOffset;
+  if (IsGuestRangeReadable(stage0_addr, 4) && LoadGuestU32(base, stage0_addr) == 0u) {
+    return;
+  }
+  CaptureTextureFromDeviceSlot(base, device, 0, tex_out);
+}
+
+bool DecodeIm2DVertex(const uint8_t* vp, CapturedOverlay2DVertex& ov) {
+  auto rd_be_f = [](const uint8_t* p) -> float {
+    uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+  auto rd_be_u = [](const uint8_t* p) -> uint32_t {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+  };
+  const float x = rd_be_f(vp + 0);
+  const float y = rd_be_f(vp + 4);
+  const uint32_t argb = rd_be_u(vp + 16);
+  const float u = rd_be_f(vp + 20);
+  const float v = rd_be_f(vp + 24);
+  if (!IsFinite(x) || !IsFinite(y) || !IsFinite(u) || !IsFinite(v) || std::fabs(x) > 8192.0f ||
+      std::fabs(y) > 8192.0f) {
+    return false;
+  }
+  ov.x = x;
+  ov.y = y;
+  ov.u = u;
+  ov.v = v;
+  ov.a = float((argb >> 24) & 0xFFu) / 255.0f;
+  ov.r = float((argb >> 16) & 0xFFu) / 255.0f;
+  ov.g = float((argb >> 8) & 0xFFu) / 255.0f;
+  ov.b = float((argb >> 0) & 0xFFu) / 255.0f;
+  return true;
+}
+
+void SubmitOverlayBatch(const uint8_t* base, uint32_t device_addr, uint32_t prim_type,
+                        const std::vector<CapturedOverlay2DVertex>& raw) {
+  if (raw.size() < 3u) {
+    return;
+  }
+  const OverlayBlendMode blend_mode = ReadOverlayBlendMode(base, device_addr);
+  float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f, max_a = 0.0f;
+  for (const auto& ov : raw) {
+    min_x = std::min(min_x, ov.x);
+    max_x = std::max(max_x, ov.x);
+    min_y = std::min(min_y, ov.y);
+    max_y = std::max(max_y, ov.y);
+    max_a = std::max(max_a, ov.a);
+  }
+  // Skip completely transparent (when alpha-blended) or collapsed/zero-area hidden APT elements.
+  const bool uses_src_alpha =
+      blend_mode != OverlayBlendMode::kOpaque && blend_mode != OverlayBlendMode::kAdditiveOne;
+  if ((uses_src_alpha && max_a < 0.004f) || (max_x - min_x) < 0.5f || (max_y - min_y) < 0.5f) {
+    return;
+  }
+
+  const uint32_t vertex_count = uint32_t(raw.size());
+  std::vector<CapturedOverlay2DVertex> tris;
+  if (prim_type == 4u) {
+    const uint32_t tri_v = vertex_count - (vertex_count % 3u);
+    if (tri_v < 3u) return;
+    tris.assign(raw.begin(), raw.begin() + tri_v);
+  } else if (prim_type == 5u) {
+    // Xbox 360 Xenos PrimitiveType::kTriangleFan = 5.
+    tris.reserve((vertex_count - 2u) * 3u);
+    for (uint32_t i = 1u; i + 1u < vertex_count; ++i) {
+      tris.push_back(raw[0]);
+      tris.push_back(raw[i]);
+      tris.push_back(raw[i + 1u]);
+    }
+  } else if (prim_type == 6u) {
+    // Xbox 360 Xenos PrimitiveType::kTriangleStrip = 6.
+    tris.reserve((vertex_count - 2u) * 3u);
+    for (uint32_t i = 0; i + 2u < vertex_count; ++i) {
+      tris.push_back(raw[i]);
+      tris.push_back(raw[i + 1u]);
+      tris.push_back(raw[i + 2u]);
+    }
+  } else if (prim_type == 13u) {
+    const uint32_t quads = vertex_count / 4u;
+    tris.reserve(quads * 6u);
+    for (uint32_t q = 0; q < quads; ++q) {
+      tris.push_back(raw[q * 4u + 0u]);
+      tris.push_back(raw[q * 4u + 1u]);
+      tris.push_back(raw[q * 4u + 2u]);
+      tris.push_back(raw[q * 4u + 0u]);
+      tris.push_back(raw[q * 4u + 2u]);
+      tris.push_back(raw[q * 4u + 3u]);
+    }
+  }
+  if (tris.size() < 3u) {
+    return;
+  }
+
+  CapturedTextureInfo tex_info{};
+  CaptureOverlayTexture(base, device_addr, tex_info);
+
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
+      g_accumulating.overlay_vertices.size() + tris.size() > kMaxOverlayVerticesPerFrame) {
+    return;
+  }
+  const float rw = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_width) : 1280.0f;
+  const float rh = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_height) : 720.0f;
+  const uint32_t first_v = uint32_t(g_accumulating.overlay_vertices.size());
+  g_accumulating.overlay_vertices.insert(g_accumulating.overlay_vertices.end(), tris.begin(),
+                                         tris.end());
+  CapturedOverlay2DBatch batch{};
+  batch.tex = tex_info;
+  batch.blend_mode = blend_mode;
+  batch.raster_width = rw;
+  batch.raster_height = rh;
+  batch.first_vertex = first_v;
+  batch.vertex_count = uint32_t(tris.size());
+  g_accumulating.overlay_batches.push_back(batch);
+}
+
+// Captures indexed 28-byte RwIm2DVertex draws from _rwD3D9Im2DRenderIndexedPrimitive
+// (sub_82409570 -> RwD3D9DrawIndexedPrimitive sub_823F49D0, lr=0x823F4A78).
+void RecordIndexedOverlayDraw(const uint8_t* base, uint32_t device_addr, uint32_t prim_type,
+                              int32_t base_vertex, uint32_t start_index, uint32_t index_count) {
+  if (!g_capture_ready.load(std::memory_order_acquire) || !base || ConsoleAccurateMode() ||
+      !rex::graphics::IsNativeRenderActive()) {
+    return;
+  }
+  if (index_count < 3u || index_count > 32768u ||
+      (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u)) {
+    return;
+  }
+  if (ColorWritesOff(base, device_addr)) {
+    return;
+  }
+  constexpr uint32_t kBoundIndexBufferOffset = 12428;
+  if (!IsGuestRangeReadable(device_addr + 12520u, 1) ||
+      !IsGuestRangeReadable(device_addr + 1912u, 8) ||
+      !IsGuestRangeReadable(device_addr + kBoundIndexBufferOffset, 4)) {
+    return;
+  }
+  const uint32_t stride_b = uint32_t(*GuestToHost(base, device_addr + 12520u)) * 4u;
+  if (stride_b != 28u) {
+    return;
+  }
+  const uint32_t vb_w0 = LoadGuestU32(base, device_addr + 1912u);
+  const uint32_t vb_w1 = LoadGuestU32(base, device_addr + 1916u);
+  const uint32_t vb_phys = vb_w0 & 0x1FFFFFFCu;
+  const uint32_t vb_bytes = ((vb_w1 >> 2) & 0xFFFFFFu) * 4u;
+  const uint8_t* phys_base = GetPhysicalMemBase();
+  if (!phys_base || vb_phys == 0 || vb_bytes < 28u ||
+      uint64_t(vb_phys) + vb_bytes > 0x20000000ull) {
+    return;
+  }
+  const uint32_t max_verts = vb_bytes / 28u;
+
+  const uint32_t ib_ptr = LoadGuestU32(base, device_addr + kBoundIndexBufferOffset);
+  if (!ib_ptr || !IsGuestRangeReadable(ib_ptr, 28)) {
+    return;
+  }
+  const bool index32 = (LoadGuestU32(base, ib_ptr + 0) & 0x80000000u) != 0;
+  const uint32_t ib_addr = LoadGuestU32(base, ib_ptr + 24);
+  const uint32_t idx_stride = index32 ? 4u : 2u;
+  const uint64_t ib_read_addr = uint64_t(ib_addr) + uint64_t(start_index) * idx_stride;
+  const uint64_t ib_read_bytes = uint64_t(index_count) * idx_stride;
+  if (!ib_addr || ib_read_addr + ib_read_bytes > 0x100000000ull ||
+      !IsGuestRangeReadable(uint32_t(ib_read_addr), uint32_t(ib_read_bytes))) {
+    return;
+  }
+
+  std::vector<CapturedOverlay2DVertex> raw;
+  raw.reserve(index_count);
+  for (uint32_t k = 0; k < index_count; ++k) {
+    const uint32_t idx_addr = uint32_t(ib_read_addr + uint64_t(k) * idx_stride);
+    const uint32_t idx = index32 ? LoadGuestU32(base, idx_addr) : LoadGuestU16(base, idx_addr);
+    const int64_t v_idx = int64_t(idx) + int64_t(base_vertex);
+    if (v_idx < 0 || v_idx >= int64_t(max_verts)) {
+      return;
+    }
+    CapturedOverlay2DVertex ov{};
+    const uint8_t* vp = phys_base + vb_phys + uint64_t(v_idx) * 28ull;
+    if (!DecodeIm2DVertex(vp, ov)) {
+      return;
+    }
+    raw.push_back(ov);
+  }
+  SubmitOverlayBatch(base, device_addr, prim_type, raw);
+}
+
 }  // namespace
 
 void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
@@ -1207,9 +1543,14 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
     RecordParticleDraw(base, device_addr, prim_type, start_vertex, vertex_count);
     return;
   }
-  // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts all submit 28-byte RwIm2DVertex
-  // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via sub_823F4B60 (lr=0x823F4C00).
-  if (caller_lr != 0x823F4C00u || vertex_count < 3u || vertex_count > 16384u) {
+  if (caller_lr == kStripDrawCaller) {
+    RecordGlowStripDraw(base, device_addr, prim_type, start_vertex, vertex_count);
+    return;
+  }
+  // APT/Flash 2D HUD & RenderWare RwIm2D text/prompts submit 28-byte RwIm2DVertex
+  // draws (x, y, z, rhw, ARGB, u, v in 1280x720 screen space) via RwD3D9DrawPrimitive
+  // (sub_823F4B60, lr=0x823F4C00).
+  if (caller_lr != kIm2DDrawCaller || vertex_count < 3u || vertex_count > 16384u) {
     return;
   }
   if (prim_type != 4u && prim_type != 5u && prim_type != 6u && prim_type != 13u) {
@@ -1235,104 +1576,14 @@ void RecordNonIndexedDraw(const uint8_t* base, uint32_t device_addr, uint32_t ca
     return;
   }
 
-  auto rd_be_f = [](const uint8_t* p) -> float {
-    uint32_t u = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
-  };
-  auto rd_be_u = [](const uint8_t* p) -> uint32_t {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
-  };
-
   std::vector<CapturedOverlay2DVertex> raw(vertex_count);
-  float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f, max_a = 0.0f;
-  bool any_nonzero_uv = false;
   for (uint32_t i = 0; i < vertex_count; ++i) {
     const uint8_t* vp = phys_base + vb_phys + uint64_t(start_vertex + i) * 28ull;
-    const float x = rd_be_f(vp + 0);
-    const float y = rd_be_f(vp + 4);
-    const uint32_t argb = rd_be_u(vp + 16);
-    const float u = rd_be_f(vp + 20);
-    const float v = rd_be_f(vp + 24);
-    if (!IsFinite(x) || !IsFinite(y) || !IsFinite(u) || !IsFinite(v) || std::fabs(x) > 8192.0f ||
-        std::fabs(y) > 8192.0f) {
+    if (!DecodeIm2DVertex(vp, raw[i])) {
       return;
     }
-    CapturedOverlay2DVertex& ov = raw[i];
-    ov.x = x;
-    ov.y = y;
-    ov.u = u;
-    ov.v = v;
-    ov.a = float((argb >> 24) & 0xFFu) / 255.0f;
-    ov.r = float((argb >> 16) & 0xFFu) / 255.0f;
-    ov.g = float((argb >> 8) & 0xFFu) / 255.0f;
-    ov.b = float((argb >> 0) & 0xFFu) / 255.0f;
-    min_x = std::min(min_x, x);
-    max_x = std::max(max_x, x);
-    min_y = std::min(min_y, y);
-    max_y = std::max(max_y, y);
-    max_a = std::max(max_a, ov.a);
-    if (std::fabs(u) > 1e-5f || std::fabs(v) > 1e-5f) {
-      any_nonzero_uv = true;
-    }
   }
-  // Skip completely transparent or collapsed/zero-area hidden APT elements.
-  if (max_a < 0.004f || (max_x - min_x) < 0.5f || (max_y - min_y) < 0.5f) {
-    return;
-  }
-
-  // Expand strip / quadlist to triangle list vertices.
-  std::vector<CapturedOverlay2DVertex> tris;
-  if (prim_type == 4u) {
-    const uint32_t tri_v = vertex_count - (vertex_count % 3u);
-    if (tri_v < 3u) return;
-    tris.assign(raw.begin(), raw.begin() + tri_v);
-  } else if (prim_type == 5u || prim_type == 6u) {
-    tris.reserve((vertex_count - 2u) * 3u);
-    for (uint32_t i = 0; i + 2u < vertex_count; ++i) {
-      tris.push_back(raw[i]);
-      tris.push_back(raw[i + 1u]);
-      tris.push_back(raw[i + 2u]);
-    }
-  } else if (prim_type == 13u) {
-    const uint32_t quads = vertex_count / 4u;
-    tris.reserve(quads * 6u);
-    for (uint32_t q = 0; q < quads; ++q) {
-      tris.push_back(raw[q * 4u + 0u]);
-      tris.push_back(raw[q * 4u + 1u]);
-      tris.push_back(raw[q * 4u + 2u]);
-      tris.push_back(raw[q * 4u + 0u]);
-      tris.push_back(raw[q * 4u + 2u]);
-      tris.push_back(raw[q * 4u + 3u]);
-    }
-  }
-  if (tris.size() < 3u) {
-    return;
-  }
-
-  CapturedTextureInfo tex_info{};
-  if (any_nonzero_uv) {
-    CaptureTextureFromDeviceSlot(base, device_addr, 0, tex_info);
-  }
-
-  std::lock_guard<std::mutex> lock(g_scene_mutex);
-  if (g_accumulating.overlay_batches.size() >= kMaxOverlayBatchesPerFrame ||
-      g_accumulating.overlay_vertices.size() + tris.size() > kMaxOverlayVerticesPerFrame) {
-    return;
-  }
-  const float rw = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_width) : 1280.0f;
-  const float rh = g_accumulating.camera.valid ? float(g_accumulating.camera.raster_height) : 720.0f;
-  const uint32_t first_v = uint32_t(g_accumulating.overlay_vertices.size());
-  g_accumulating.overlay_vertices.insert(g_accumulating.overlay_vertices.end(), tris.begin(),
-                                         tris.end());
-  CapturedOverlay2DBatch batch{};
-  batch.tex = tex_info;
-  batch.raster_width = rw;
-  batch.raster_height = rh;
-  batch.first_vertex = first_v;
-  batch.vertex_count = uint32_t(tris.size());
-  g_accumulating.overlay_batches.push_back(batch);
+  SubmitOverlayBatch(base, device_addr, prim_type, raw);
 }
 
 // Reads the caster pass's projection (VS c0-c3). Returns false if unreadable.
@@ -1431,12 +1682,6 @@ uint32_t LoadMorphTargets(const uint8_t* base, uint32_t device, MorphTarget targ
   return count;
 }
 
-float LoadBigEndianFloat(const uint8_t* p) {
-  uint32_t value;
-  std::memcpy(&value, p, sizeof(value));
-  return std::bit_cast<float>(std::byteswap(value));
-}
-
 // Blends the draw's morph targets on the CPU and stores the offsets in the bone
 // buffer, four float4 offsets per entry, for the scene vertex shader.
 void AppendMorphOffsets(const uint8_t* base, uint32_t device, CapturedDrawItem& item) {
@@ -1470,8 +1715,13 @@ void AppendMorphOffsets(const uint8_t* base, uint32_t device, CapturedDrawItem& 
 void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, uint32_t caller_lr,
                                     uint32_t prim_type, int32_t base_vertex, uint32_t start_index,
                                     uint32_t prim_count) {
-  (void)caller_lr;
-  if (!t_active_scope.active || prim_count == 0 || prim_count > 500000) {
+  if (!t_active_scope.active) {
+    if (caller_lr == kIm2DIndexedDrawCaller) {
+      RecordIndexedOverlayDraw(base, device_addr, prim_type, base_vertex, start_index, prim_count);
+    }
+    return;
+  }
+  if (prim_count == 0 || prim_count > 500000) {
     return;
   }
   if (t_active_scope.shadow_caster) {
@@ -1536,7 +1786,7 @@ void RecordIndexedDrawInActiveScope(const uint8_t* base, uint32_t device_addr, u
       if (!item.albedo_tex.valid) {
         CaptureMaterialTexture(base, mat_ptr, item.albedo_tex);
       }
-      ReadMaterialFlags(base, mat_ptr, item.is_transparent, item.alpha_cutout, item.two_sided);
+      ReadMaterialFlags(base, mat_ptr, item.is_transparent);
       // RenderWare RpMaterial stores RwRGBA diffuse color at offset +4 (r,g,b,a bytes).
       const uint8_t* rgba = GuestToHost(base, mat_ptr + 4);
       if (rgba[3] > 0 && rgba[3] < 250) {
@@ -1718,10 +1968,13 @@ void PublishCapturedScene() {
     return;
   }
   const uint8_t* base = GetGuestMemBase();
+  // The photo mode pauses the clock too, but the level stays on screen.
   const bool paused_menu = base && IsGuestRangeReadable(kClockPausedAddr, 4) &&
-                           LoadGuestU32(base, kClockPausedAddr) == 1u;
+                           LoadGuestU32(base, kClockPausedAddr) == 1u &&
+                           !FreecamWorldFrozen();
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   BuildParticleBatches(g_accumulating);
+  BuildGlowStripBatches(g_accumulating);
   if (!paused_menu && !g_accumulating.draws.empty() && g_accumulating.camera.valid) {
     g_empty_publish_streak = 0;
     g_published.sequence = ++g_sequence;
@@ -1803,6 +2056,73 @@ void ReplayCommandBufferCapture(const uint8_t* base, uint32_t device, uint32_t c
   }
 }
 
+namespace {
+
+static_assert(std::is_trivially_copyable_v<CapturedDrawItem>);
+
+void AppendBytes(std::vector<uint8_t>& blob, const void* data, size_t size) {
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  blob.insert(blob.end(), bytes, bytes + size);
+}
+
+bool TakeBytes(const std::vector<uint8_t>& blob, size_t& at, void* out, size_t size) {
+  if (blob.size() - at < size) {
+    return false;
+  }
+  std::memcpy(out, blob.data() + at, size);
+  at += size;
+  return true;
+}
+
+// One buffer: its handle, the item count and the items.
+bool TakeBuffer(const std::vector<uint8_t>& blob, size_t& at,
+                std::unordered_map<uint32_t, std::vector<CapturedDrawItem>>& out) {
+  uint32_t handle = 0;
+  uint32_t count = 0;
+  if (!TakeBytes(blob, at, &handle, 4) || !TakeBytes(blob, at, &count, 4) ||
+      count > (blob.size() - at) / sizeof(CapturedDrawItem)) {
+    return false;
+  }
+  auto& items = out[handle];
+  items.resize(count);
+  return TakeBytes(blob, at, items.data(), count * sizeof(CapturedDrawItem));
+}
+
+}  // namespace
+
+std::vector<uint8_t> SaveCommandBufferCaptures() {
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  std::vector<uint8_t> blob;
+  // The item size marks the layout: a build with another one ignores the blob.
+  const uint32_t item_size = sizeof(CapturedDrawItem);
+  AppendBytes(blob, &item_size, 4);
+  for (const auto& [handle, items] : g_cmdbuf_draws) {
+    const uint32_t count = uint32_t(items.size());
+    AppendBytes(blob, &handle, 4);
+    AppendBytes(blob, &count, 4);
+    AppendBytes(blob, items.data(), items.size() * sizeof(CapturedDrawItem));
+  }
+  return blob;
+}
+
+bool RestoreCommandBufferCaptures(const std::vector<uint8_t>& blob) {
+  size_t at = 0;
+  uint32_t item_size = 0;
+  if (!TakeBytes(blob, at, &item_size, 4) || item_size != sizeof(CapturedDrawItem)) {
+    return false;
+  }
+  std::unordered_map<uint32_t, std::vector<CapturedDrawItem>> restored;
+  while (at < blob.size()) {
+    if (!TakeBuffer(blob, at, restored)) {
+      return false;
+    }
+  }
+  std::lock_guard<std::mutex> lock(g_scene_mutex);
+  g_cmdbuf_draws = std::move(restored);
+  g_cmdbufs_replayed_this_frame.clear();
+  return true;
+}
+
 bool ConsumeCapturedScene(NativeFrameScene& out) {
   std::lock_guard<std::mutex> lock(g_scene_mutex);
   out = g_published;
@@ -1874,17 +2194,10 @@ REX_FUNC(sub_82701638) {
   simpsons::native::EndActiveMeshScope(prev);
 }
 
-REX_FUNC(sub_82401AF0) {
-  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive() &&
-      ctx.r4.u32 == 0) {
-    simpsons::native::t_rw_stage0_raster = ctx.r3.u32;
-  }
-  __imp__sub_82401AF0(ctx, base);
-}
-
 REX_FUNC(sub_826BE8C0) {
-  // Font/prompt flushes go through RwIm2DRenderPrimitive -> sub_823F4B60 (lr=0x823F4C00),
-  // which RecordNonIndexedDraw captures in exact painter's order alongside APT/Flash 2D HUD.
+  // Font/prompt flushes go through RwIm2DRenderPrimitive -> RwD3D9DrawPrimitive
+  // (sub_823F4B60, lr=0x823F4C00), which RecordNonIndexedDraw captures in exact
+  // painter's order alongside APT/Flash 2D HUD.
   __imp__sub_826BE8C0(ctx, base);
 }
 
