@@ -700,11 +700,13 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     return LoadBe16(p);
   };
   const uint32_t restart_idx = index32 ? 0xFFFFFFFFu : 0xFFFFu;
-  const bool is_strip = (draw.prim_type == 5 || draw.prim_type == 6);
+  // Xbox 360 Xenos PrimitiveType: 4 = TriangleList, 5 = TriangleFan, 6 = TriangleStrip, 13 = QuadList.
+  const bool is_fan = (draw.prim_type == 5);
+  const bool is_strip = (draw.prim_type == 6);
   const bool is_quad = (draw.prim_type == 13);
 
   indices_out.clear();
-  indices_out.reserve(needed_indices * (is_strip ? 3u : 1u));
+  indices_out.reserve(needed_indices * ((is_strip || is_fan) ? 3u : 1u));
 
   auto push_tri = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
     if (i0 == i1 || i1 == i2 || i0 == i2) return;
@@ -714,7 +716,30 @@ bool DecodeEaMesh(const CapturedDrawItem& draw, std::vector<NativeVertex>& verts
     indices_out.push_back(i2);
   };
 
-  if (is_strip) {
+  if (is_fan) {
+    uint32_t run = 0;
+    uint32_t hub = 0, prev = 0;
+    for (uint32_t k = 0; k < needed_indices; ++k) {
+      const uint32_t raw = read_index(draw.start_index + k);
+      if (raw == restart_idx) {
+        run = 0;
+        continue;
+      }
+      const int64_t adj = int64_t(raw) + int64_t(draw.base_vertex);
+      if (adj < 0 || adj >= int64_t(vert_count)) {
+        run = 0;
+        continue;
+      }
+      const uint32_t idx = uint32_t(adj);
+      if (run == 0) {
+        hub = idx;
+      } else if (run >= 2) {
+        push_tri(hub, prev, idx);
+      }
+      prev = idx;
+      ++run;
+    }
+  } else if (is_strip) {
     bool parity = false;
     uint32_t run = 0;
     uint32_t prev2 = 0, prev1 = 0;
@@ -1597,11 +1622,12 @@ class SimpsonsNativeRenderer final : public rex::graphics::NativeGuestRenderer {
         total_tris += gpu_mesh->index_count / 3;
         ++draw_slot;
       }
-      // Sort transparent draws back-to-front by distance from camera.
-      std::sort(alpha_draws.begin(), alpha_draws.end(),
-                [](const PreparedDraw& a, const PreparedDraw& b) {
-                  return a.view_depth_sq > b.view_depth_sq;
-                });
+      // Sort transparent draws back-to-front by distance from camera, preserving
+      // the game's submission order when meshes share an origin.
+      std::stable_sort(alpha_draws.begin(), alpha_draws.end(),
+                       [](const PreparedDraw& a, const PreparedDraw& b) {
+                         return a.view_depth_sq > b.view_depth_sq;
+                       });
     } else {
       texture_cache_.GetOrUpload(cmd, {});
       if (test_vb_ && test_ib_) {

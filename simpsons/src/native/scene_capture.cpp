@@ -1402,7 +1402,16 @@ void SubmitOverlayBatch(const uint8_t* base, uint32_t device_addr, uint32_t prim
     const uint32_t tri_v = vertex_count - (vertex_count % 3u);
     if (tri_v < 3u) return;
     tris.assign(raw.begin(), raw.begin() + tri_v);
-  } else if (prim_type == 5u || prim_type == 6u) {
+  } else if (prim_type == 5u) {
+    // Xbox 360 Xenos PrimitiveType::kTriangleFan = 5.
+    tris.reserve((vertex_count - 2u) * 3u);
+    for (uint32_t i = 1u; i + 1u < vertex_count; ++i) {
+      tris.push_back(raw[0]);
+      tris.push_back(raw[i]);
+      tris.push_back(raw[i + 1u]);
+    }
+  } else if (prim_type == 6u) {
+    // Xbox 360 Xenos PrimitiveType::kTriangleStrip = 6.
     tris.reserve((vertex_count - 2u) * 3u);
     for (uint32_t i = 0; i + 2u < vertex_count; ++i) {
       tris.push_back(raw[i]);

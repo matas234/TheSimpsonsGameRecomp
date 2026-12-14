@@ -67,7 +67,7 @@ struct CapturedDrawItem {
   float base_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   float alpha_cutout = 0.0f;
   uint32_t object_id = 0;  // Ink id: the game's c40.x or c49.z, doubled
-  uint32_t prim_type = 4;  // 4 = triangle list, 5/6 = triangle strip
+  uint32_t prim_type = 4;  // 4 = triangle list, 5 = triangle fan, 6 = triangle strip
   int32_t base_vertex = 0;
   uint32_t start_index = 0;
   uint32_t prim_count = 0;
