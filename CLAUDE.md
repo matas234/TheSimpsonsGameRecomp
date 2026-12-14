@@ -127,15 +127,36 @@ the PC 3.7 SDK does not contain. No model uses the SDK's toon plugin (`0x12E`).
 XDK addresses (from `simpsons/re/native_renderer_plan.md`, confirmed in use):
 `D3DDevice_Clear 82453C30`, `Resolve 82455570`, `Swap 824544F0`,
 `DrawIndexedVertices 8244D360`, `DrawVertices 8244CF78`, `SetTexture 824408E0`,
-`SetPixelShader 82445278`, `RunCommandBuffer 8245C7A0`. The hook named
-`RecordClearColor` sits on `sub_824529C0`, which is not Clear. All gameplay clears
-are black; the sky is a mesh.
+`SetPixelShader 82445278`, `SetIndices 8243C768`, `SetPredication 82467450`,
+`RunCommandBuffer 8245C7A0`. The hook named `RecordClearColor` sits on
+`sub_824529C0`, which is not Clear. All gameplay clears are black; the sky is a
+mesh.
+
+RenderWare 3.7.0.2 addresses & globals (verified against `rwsrc-v3.7.0.2`):
+`RwD3D9SetStreamSource 823EEBD8`, `RwD3D9SetTransform 823EF028`,
+`_rwD3D9CameraBeginUpdate 823F00C0`, `RwCameraSetViewWindow 823F1C98`,
+`RwFrameUpdateObjects 823F2460`, `RwFrameGetLTM 823F2540`,
+`RwMatrixInvert 823F3DC8`, `RwD3D9DrawIndexedPrimitive 823F49D0` (calls
+`DrawIndexedVertices` with `lr = 0x823F4A78`), `RwD3D9DrawPrimitive 823F4B60`
+(`lr = 0x823F4C00`), `RwD3D9DynamicVertexBufferLock 823FC848`,
+`_rwD3D9RenderStateFlushCache 82400040`, `RwD3D9SetRenderState 82400170`,
+`RwD3D9SetTextureStageState 824001E0`, `RwD3D9SetTexture 82401AF0`,
+`rxD3D9Im2DRenderFlush 82408CC0`, `_rwD3D9Im2DRenderLine 82408EB0`,
+`_rwD3D9Im2DRenderTriangle 824090A8`, `_rwD3D9Im2DRenderPrimitive 82409308`,
+`_rwD3D9Im2DRenderIndexedPrimitive 82409570`. Globals: `dgGGlobals.curCamera`
+`0x82E3DD60`, `_RwD3D9D3D9ViewTransform` `0x82D0CA70`,
+`_RwD3D9D3D9ProjTransform` `0x82CD1AB0`, `_RwD3D9StateCache` `0x82D0E3B0`
+(`stage[0].curTexRaster` at `+72`, matching `d3d9rendst.c:90-132`). EA material
+flag bit `0x0004` toggles `D3DDevice_SetPredication(0x2AAAAAAA)` around draws in
+`sub_82701220`/`sub_82701448`, not alpha cutout.
 
 Device state (device pointer is `r3` of the draw calls):
 
 - Constant shadows: vertex `device + 0x780`, pixel `device + 0x1780`, 16 bytes per
   register. They hold the values for the draw being issued.
-- Bound shader objects: pixel `device + 12684`, vertex `device + 12688`.
+- Bound objects: index buffer `device + 12428` (`+0` flags bit 31 = index32,
+  `+24` guest index data address), pixel shader `device + 12684`, vertex shader
+  `device + 12688`.
 - `sub_8245EC68(device, dirty_mask, first_register, shadow)` uploads constants in
   groups of four registers, mask bit 63 = group 0; `first_register` 0x4000 = VS,
   0x4400 = PS.

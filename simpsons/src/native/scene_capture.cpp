@@ -49,8 +49,6 @@ REX_EXTERN(__imp__sub_82701638);
 REX_EXTERN(sub_82701638);
 REX_EXTERN(__imp__sub_826FE7C8);
 REX_EXTERN(sub_826FE7C8);
-REX_EXTERN(__imp__sub_82401AF0);
-REX_EXTERN(sub_82401AF0);
 REX_EXTERN(__imp__sub_826BE8C0);
 REX_EXTERN(sub_826BE8C0);
 REX_EXTERN(__imp__sub_824544F0);
@@ -69,24 +67,32 @@ namespace simpsons::native {
 
 namespace {
 
+// RenderWare 3.7.0.2 core & D3D9 driver globals and struct offsets
+// (verified against rwsrc-v3.7.0.2 and the recompiled game):
 constexpr uint32_t kCameraManagerAddr = 0x82D08B10;
 constexpr uint32_t kMgrCamera0Offset = 20;
 constexpr uint32_t kMgrViewportCountOffset = 300;
-constexpr uint32_t kCameraFrameOffset = 4;
-constexpr uint32_t kCameraRasterOffset = 96;
-constexpr uint32_t kCameraViewWinXOffset = 104;
-constexpr uint32_t kCameraViewWinYOffset = 108;
-constexpr uint32_t kCameraNearPlaneOffset = 128;
-constexpr uint32_t kCameraFarPlaneOffset = 132;
-constexpr uint32_t kRasterWidthOffset = 12;
-constexpr uint32_t kRasterHeightOffset = 16;
-
-constexpr uint32_t kFrameModellingOffset = 16;
-constexpr uint32_t kFrameLtmOffset = 80;
-constexpr uint32_t kAtomicFrameOffset = 4;
-constexpr uint32_t kAtomicGeometryOffset = 24;
-constexpr uint32_t kGeometryMaterialsOffset = 36;
-constexpr uint32_t kMaterialTextureOffset = 0;
+[[maybe_unused]] constexpr uint32_t kRwCurCameraAddr = 0x82E3DD60;          // dgGGlobals.curCamera
+[[maybe_unused]] constexpr uint32_t kRwD3D9ViewTransformAddr = 0x82D0CA70;  // _RwD3D9D3D9ViewTransform
+[[maybe_unused]] constexpr uint32_t kRwD3D9ProjTransformAddr = 0x82CD1AB0;  // _RwD3D9D3D9ProjTransform
+// RwCamera (core/src/bacamera.h):
+constexpr uint32_t kCameraFrameOffset = 4;                  // object.object.parent (RwFrame*)
+constexpr uint32_t kCameraRasterOffset = 96;                // frameBuffer (RwRaster*)
+constexpr uint32_t kCameraViewWinXOffset = 104;             // viewWindow.x
+constexpr uint32_t kCameraViewWinYOffset = 108;             // viewWindow.y
+constexpr uint32_t kCameraNearPlaneOffset = 128;            // nearPlane
+constexpr uint32_t kCameraFarPlaneOffset = 132;             // farPlane
+// RwRaster (core/src/baraster.h):
+constexpr uint32_t kRasterWidthOffset = 12;                 // width
+constexpr uint32_t kRasterHeightOffset = 16;                // height
+// RwFrame (core/src/baframe.h):
+constexpr uint32_t kFrameModellingOffset = 16;              // modelling (RwMatrix)
+constexpr uint32_t kFrameLtmOffset = 80;                    // ltm (RwMatrix)
+// RpAtomic / RpGeometry / RpMaterial (world/baclump.h, bageomet.h, bamateri.h):
+constexpr uint32_t kAtomicFrameOffset = 4;                  // object.object.parent (RwFrame*)
+constexpr uint32_t kAtomicGeometryOffset = 24;              // geometry (RpGeometry*)
+constexpr uint32_t kGeometryMaterialsOffset = 36;           // matList.materials (+36 on Xbox 360)
+constexpr uint32_t kMaterialTextureOffset = 0;              // texture (RwTexture*)
 
 // EA RenderWare material plugin offset global (lis r20,-32041 + lwz -10220(r20)).
 constexpr uint32_t kEaMaterialPluginOffsetAddr = 0x82D6D814;
@@ -146,7 +152,6 @@ struct ActiveMeshScope {
 thread_local LastSkinPalette t_last_skin_palette{};
 thread_local std::array<CapturedTextureInfo, kMaxSamplers> t_bound_textures{};
 thread_local ActiveMeshScope t_active_scope{};
-thread_local uint32_t t_rw_stage0_raster = 0;
 // Command buffer the game is recording on this thread (0 when not recording).
 thread_local uint32_t t_recording_cmdbuf = 0;
 
@@ -2189,17 +2194,10 @@ REX_FUNC(sub_82701638) {
   simpsons::native::EndActiveMeshScope(prev);
 }
 
-REX_FUNC(sub_82401AF0) {
-  if (!simpsons::ConsoleAccurateMode() && rex::graphics::IsNativeRenderActive() &&
-      ctx.r4.u32 == 0) {
-    simpsons::native::t_rw_stage0_raster = ctx.r3.u32;
-  }
-  __imp__sub_82401AF0(ctx, base);
-}
-
 REX_FUNC(sub_826BE8C0) {
-  // Font/prompt flushes go through RwIm2DRenderPrimitive -> sub_823F4B60 (lr=0x823F4C00),
-  // which RecordNonIndexedDraw captures in exact painter's order alongside APT/Flash 2D HUD.
+  // Font/prompt flushes go through RwIm2DRenderPrimitive -> RwD3D9DrawPrimitive
+  // (sub_823F4B60, lr=0x823F4C00), which RecordNonIndexedDraw captures in exact
+  // painter's order alongside APT/Flash 2D HUD.
   __imp__sub_826BE8C0(ctx, base);
 }
 
